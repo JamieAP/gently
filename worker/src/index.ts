@@ -2,7 +2,7 @@ import { flatten } from "./otlp.js";
 import { insertSpans, traces, trace, tracePage, spans, stats } from "./d1.js";
 import type { Env } from "./d1.js";
 import { authenticate, ID_PATTERN } from "./auth.js";
-import { ClientError, jsonResponse, readJson } from "./http.js";
+import { ClientError, jsonResponse, readJson, storageLimitResponse } from "./http.js";
 import { insertRawObject, rawObject, validateRawObject } from "./raw-values.js";
 
 export type { Env };
@@ -141,7 +141,11 @@ export default {
       return jsonResponse({ error: "Not found" }, 404);
     } catch (error) {
       if (error instanceof ClientError) return jsonResponse({ error: error.message }, error.status);
-      return jsonResponse({ error: "Internal server error" }, 500);
+      // The response stays generic. Workers Logs are off in production (URLs
+      // carry IDs), so this line reaches only an operator's `wrangler tail`.
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : "non-Error thrown";
+      console.error(JSON.stringify({ ev: "error", detail: detail.slice(0, 300) }));
+      return storageLimitResponse(error) ?? jsonResponse({ error: "Internal server error" }, 500);
     }
   },
 };
