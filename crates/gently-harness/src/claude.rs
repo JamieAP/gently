@@ -223,6 +223,17 @@ fn claude_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
                 // PostToolUse responses are structured outputs. Do not replay
                 // tool closes: each tool's own post hook has already done that.
                 push_value_length(&mut attrs, "gently.tool_calls", calls);
+                // Content is not sealed for the batch; ids point at the
+                // per-call spans that hold it.
+                let ids: Vec<&str> = calls
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|call| call.get("tool_use_id")?.as_str())
+                    .collect();
+                if !ids.is_empty() {
+                    attrs.push(("gently.tool_calls.ids".into(), ids.join(",")));
+                }
             }
         }
         "StopFailure" => {

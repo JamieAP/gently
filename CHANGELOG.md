@@ -43,6 +43,16 @@ changes appear under Unreleased.
   `schema.sql` and deploy the Worker straight after; see the
   [Worker reference](docs/reference/worker.md#d1-schema-workerschemasql).
 
+- Stop writing redundant data. `PostToolBatch` no longer seals a raw payload
+  (its calls are already sealed by each tool's own hook) and records lengths and
+  `gently.tool_calls.ids` only, counted as `metadata_only` capture. Instant
+  marker events (for example `MessageDisplay`, `CwdChanged`, `Notification`,
+  `PermissionRequest`, compaction) no longer add a duplicate `hook:<Event>`
+  receipt; the marker span carries `gently.hook_payload.bytes` and its raw ref
+  instead. Tool, turn, session and agent events keep their receipts.
+- Disable Worker observability traces in `worker/wrangler.local.toml`; the local
+  collector wrote hundreds of MB nobody reads. Production config is unchanged.
+
 ### Removed
 
 - Drop `idx_spans_trace`, `idx_spans_session` and `idx_spans_tool`. Each is a

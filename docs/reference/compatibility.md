@@ -35,7 +35,8 @@ formats and event vocabulary, and retaining useful observations for queries.
 It includes lifecycle correlation, message batch progress, runtime duration,
 failure categories, context changes and available cache estimates.
 
-Every successfully processed hook gets a separate immutable `hook:<Event>`
+Every successfully processed hook, except instant markers (whose own span carries
+the byte length), gets a separate immutable `hook:<Event>`
 receipt, including tool opens, resumes and events whose fields Gently does not
 yet model. Its byte length describes the complete normalized JSON payload. No public
 content fingerprint is recorded. Receipts parent to the session or executing subagent and use separate

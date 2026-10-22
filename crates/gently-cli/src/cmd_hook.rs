@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::local_raw::{self, PolicyState};
 use crate::HarnessKind;
 use gently_core::{OtlpRequest, Resource, Span, SpanId, SpanKind, Status, TraceId};
-use gently_harness::{apply, ClaudeCode, Codex, Harness, Parsed};
+use gently_harness::{apply, ClaudeCode, Codex, Harness, Parsed, SpanOp};
 use gently_store::{CaptureOutcome, Store, StoreError};
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -162,14 +162,22 @@ fn enqueue_event(
     prepared_raw: Option<local_raw::PreparedRaw>,
 ) -> anyhow::Result<()> {
     let now = now_nanos();
-    let mut spans = apply(store, parsed, now)?;
-    let mut receipt = hook_receipt(parsed, value, now)?;
-    if let Some(raw) = &prepared_raw {
-        receipt
-            .attributes
-            .push(("gently.hook_payload.raw_ref".into(), raw.reference().into()));
-    }
-    spans.push(receipt);
+    let spans = if is_point_event(parsed) {
+        // The modelled span is itself the instant record, so it carries the
+        // payload length/ref a separate `hook:` receipt would have held.
+        let folded = fold_payload_attrs(parsed, value, prepared_raw.as_ref())?;
+        apply(store, &folded, now)?
+    } else {
+        let mut spans = apply(store, parsed, now)?;
+        let mut receipt = hook_receipt(parsed, value, now)?;
+        if let Some(raw) = &prepared_raw {
+            receipt
+                .attributes
+                .push(("gently.hook_payload.raw_ref".into(), raw.reference().into()));
+        }
+        spans.push(receipt);
+        spans
+    };
     if let Some(prepared_raw) = prepared_raw {
         store.raw_object_put(&prepared_raw.seal_for_spans(store, &spans)?)?;
     }
@@ -194,6 +202,38 @@ fn enqueue_event(
         store.outbox_enqueue(&serde_json::to_string(&req)?)?;
     }
     Ok(())
+}
+
+/// True when every op is an instant marker: its span is already the whole
+/// observation, so a `hook:` receipt would duplicate it. Lifecycle ops (tool,
+/// turn, session, agent) update aggregates whose attrs a later event replaces,
+/// so those keep their receipt.
+fn is_point_event(parsed: &Parsed) -> bool {
+    !parsed.ops.is_empty()
+        && parsed
+            .ops
+            .iter()
+            .all(|op| matches!(op, SpanOp::Mark { .. } | SpanOp::MarkContext { .. }))
+}
+
+/// Receipt-only attrs, moved onto the point spans themselves.
+fn fold_payload_attrs(
+    parsed: &Parsed,
+    value: &serde_json::Value,
+    raw: Option<&local_raw::PreparedRaw>,
+) -> anyhow::Result<Parsed> {
+    let bytes = serde_json::to_vec(value)?.len().to_string();
+    let mut folded = parsed.clone();
+    for op in &mut folded.ops {
+        let (SpanOp::Mark { attrs, .. } | SpanOp::MarkContext { attrs, .. }) = op else {
+            continue;
+        };
+        attrs.push(("gently.hook_payload.bytes".into(), bytes.clone()));
+        if let Some(raw) = raw {
+            attrs.push(("gently.hook_payload.raw_ref".into(), raw.reference().into()));
+        }
+    }
+    Ok(folded)
 }
 
 fn hook_receipt(parsed: &Parsed, value: &serde_json::Value, now: u64) -> anyhow::Result<Span> {
