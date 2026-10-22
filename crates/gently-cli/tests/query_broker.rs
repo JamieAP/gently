@@ -292,12 +292,8 @@ fn stale_socket_recovers_and_invalid_queries_do_not_disable_the_broker() {
 }
 
 #[test]
-fn retention_is_default_and_discard_is_explicit_after_authentication_failure() {
-    for (flag, expected) in [
-        (None, 3),
-        (Some("--preserve-backlog"), 3),
-        (Some("--discard-oldest"), 1),
-    ] {
+fn queued_history_survives_authentication_failure_with_or_without_the_compat_flag() {
+    for (flag, expected) in [(None, 3), (Some("--preserve-backlog"), 3)] {
         let dir = tempfile::tempdir_in(if cfg!(target_os = "macos") {
             std::path::PathBuf::from("/private/tmp")
         } else {

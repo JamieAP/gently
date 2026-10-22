@@ -6,6 +6,16 @@ changes appear under Unreleased.
 
 ## [Unreleased]
 
+### Removed
+
+- Remove `gently export --discard-oldest`; Gently never discards captured
+  traces. An envelope leaves the queue only once delivered, or into quarantine.
+  `outbox_cap` is retired: an older config that sets it still loads and the
+  value is ignored. The hidden `--preserve-backlog` is still accepted.
+- Stop reaping open-span bookkeeping after 24 hours. A tool, turn or subagent
+  that closes days later now keeps its original start; a span whose close never
+  arrives costs one small local row.
+
 ### Added
 
 - Add an optional macOS login service with explicit in-memory unlock, separately

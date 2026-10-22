@@ -186,13 +186,11 @@ a watcher continues retrying, with delay capped at 30 seconds. Malformed queued
 JSON and rejected envelopes can be quarantined. An envelope is quarantined as a
 whole, including any valid sibling spans it contains.
 
-All exporters preserve the complete backlog by default. `--discard-oldest` opts
-into permanently dropping oldest excess envelopes above `outbox_cap` (default
-10,000) before each drain, including one that subsequently fails authentication.
-Storage can grow without a limit under an outage; monitor queue depth and disk use.
+Export never discards queued history; there is no trimming option. Storage can
+grow without a limit under an outage; monitor queue depth and disk use.
 
 Earlier versions trimmed to `outbox_cap` unless `--preserve-backlog` was passed.
-The option is hidden but still accepted, and it conflicts with `--discard-oldest`.
+The option is hidden but still accepted and has no effect.
 A launcher that might run an earlier version should keep passing it; the bundled
 hook and local launchers do.
 

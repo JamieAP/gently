@@ -1,7 +1,9 @@
 use assert_cmd::Command;
 use gently_store::Store;
 
-fn export_auth_failure(discard: bool) {
+/// A config written by an earlier version may still set `outbox_cap`; it must
+/// load and be ignored, never trimming the queue.
+fn export_auth_failure(flag: Option<&str>) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.toml"),
@@ -55,9 +57,7 @@ fn export_auth_failure(discard: bool) {
     });
     let mut command = Command::cargo_bin("gently").unwrap();
     command.arg("export");
-    if discard {
-        command.arg("--discard-oldest");
-    }
+    command.args(flag);
     command
         .env("GENTLY_STATE_DIR", dir.path())
         .env("GENTLY_TENANT_ID", "personal")
@@ -71,24 +71,24 @@ fn export_auth_failure(discard: bool) {
             "authentication failed (HTTP 401)",
         ));
     server.join().unwrap();
-    assert_eq!(store.outbox_len().unwrap(), if discard { 1 } else { 3 });
+    assert_eq!(store.outbox_len().unwrap(), 3);
 }
 
 #[test]
-fn destructive_trim_requires_explicit_option_and_conflicts_with_preserve() {
+fn the_removed_discard_option_is_rejected_before_touching_the_queue() {
     Command::cargo_bin("gently")
         .unwrap()
-        .args(["export", "--discard-oldest", "--preserve-backlog"])
+        .args(["export", "--discard-oldest"])
         .assert()
         .failure()
         .code(2);
 }
 
 #[test]
-fn default_export_retains_over_cap_queue_on_authentication_failure() {
-    export_auth_failure(false);
+fn export_retains_the_whole_queue_on_authentication_failure() {
+    export_auth_failure(None);
 }
 #[test]
-fn explicit_discard_trims_even_when_authentication_fails() {
-    export_auth_failure(true);
+fn the_compatibility_flag_still_retains_the_whole_queue() {
+    export_auth_failure(Some("--preserve-backlog"));
 }

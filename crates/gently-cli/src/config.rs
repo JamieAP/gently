@@ -9,8 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Default operational tunables. `outbox_cap`'s default is the store's own
-/// constant so there's a single source of truth for it.
+/// Default operational tunables.
 const DEFAULT_PREFER_QUIC: bool = true;
 const DEFAULT_EXPORT_BATCH: usize = 512;
 const DEFAULT_EXPORT_TIMEOUT_SECS: u64 = 15;
@@ -114,9 +113,6 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// Prefer HTTP/3 (QUIC) for export, falling back to HTTP/2.
     pub prefer_quic: bool,
-    /// Trim threshold used only by `export --discard-oldest`; the default
-    /// export retains every queued row.
-    pub outbox_cap: usize,
     /// OTLP envelope rows coalesced into one export request.
     pub export_batch: usize,
     /// Per-request export timeout.
@@ -140,6 +136,9 @@ struct FileConfig {
     #[serde(default)]
     collector_url: String,
     prefer_quic: Option<bool>,
+    /// Retired: export never trims queued history. Still accepted so a config
+    /// written by an earlier version loads; the value is ignored.
+    #[allow(dead_code)]
     outbox_cap: Option<usize>,
     export_batch: Option<usize>,
     export_timeout_secs: Option<u64>,
@@ -206,7 +205,6 @@ impl Config {
             raw_trust: env_path("GENTLY_RAW_TRUST", file.raw_trust),
             raw_identity: env_path("GENTLY_RAW_IDENTITY", file.raw_identity),
             prefer_quic: file.prefer_quic.unwrap_or(DEFAULT_PREFER_QUIC),
-            outbox_cap: file.outbox_cap.unwrap_or(gently_store::OUTBOX_CAP),
             export_batch: file.export_batch.unwrap_or(DEFAULT_EXPORT_BATCH),
             export_timeout_secs: file
                 .export_timeout_secs
@@ -226,10 +224,6 @@ impl Config {
         anyhow::ensure!(
             valid_id(&self.tenant_id) && valid_id(&self.device_id),
             "tenant_id and device_id must be 1–64 ASCII letters, digits, underscores or hyphens"
-        );
-        anyhow::ensure!(
-            (1..=1_000_000).contains(&self.outbox_cap),
-            "outbox_cap must be between 1 and 1000000"
         );
         anyhow::ensure!(
             (1..=4096).contains(&self.export_batch),
@@ -408,7 +402,6 @@ mod tests {
         assert!(!cfg.capture_raw_values);
         assert!(!cfg.sync_raw_values);
         assert!(!cfg.resolve_raw_values);
-        assert_eq!(cfg.outbox_cap, gently_store::OUTBOX_CAP);
         assert_eq!(cfg.export_batch, DEFAULT_EXPORT_BATCH);
         assert_eq!(cfg.export_timeout_secs, DEFAULT_EXPORT_TIMEOUT_SECS);
         assert_eq!(cfg.query_timeout_secs, DEFAULT_QUERY_TIMEOUT_SECS);

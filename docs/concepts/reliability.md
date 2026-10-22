@@ -53,11 +53,12 @@ the bytes; moving a row there does not mean it reached the collector.
 
 ## Queue capacity and retention
 
-Export preserves the complete backlog by default. `--discard-oldest` explicitly
-drops oldest queued envelopes beyond `outbox_cap` before each drain, even if
-authentication subsequently fails. The hidden `--preserve-backlog` changes
-nothing in this version but keeps a launcher lossless if it runs an earlier one,
-which trims to `outbox_cap` by default. Monitor disk space during outages; encrypted object capture has its own
+Gently never discards queued history. An envelope leaves the queue only once
+the collector acknowledges it, or into quarantine where it is retained. There is
+no trimming option; `outbox_cap` in an older config is accepted and ignored. The
+hidden `--preserve-backlog` changes nothing in this version but keeps a launcher
+lossless if it runs an earlier one, which trims queued history by default.
+Monitor disk space during outages; encrypted object capture has its own
 non-evicting byte budget. Quarantine is retained and may be summarized or retried
 with `gently quarantine`; no automatic local or collector retention is provided.
 
@@ -95,10 +96,9 @@ harness does not resend.
 
 Session, turn, tool and subagent opens emit provisional reports. Missing closes
 leave provisional records with unset status, alongside independent `hook:<Event>`
-receipts of the received events. During later hook
-processing, local open-span bookkeeping with a start more than 24 hours old is
-reaped. This does not remove emitted collector records, but a very long-lived
-span can lose the local timing state needed for a later close.
+receipts of the received events. Local open-span bookkeeping is kept until its
+close arrives, however late, so a long-lived span still closes with its original
+start. A span whose close never arrives costs one small local row.
 
 ## Checking health
 

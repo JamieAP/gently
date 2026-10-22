@@ -17,8 +17,6 @@ fn command(state: &Path) -> Command {
 #[test]
 fn invalid_numeric_tunables_fail_before_runtime_state_or_success_health() {
     for (field, value) in [
-        ("outbox_cap", "0"),
-        ("outbox_cap", "1000001"),
         ("export_batch", "0"),
         ("export_batch", "4097"),
         ("export_timeout_secs", "0"),
@@ -39,6 +37,21 @@ fn invalid_numeric_tunables_fail_before_runtime_state_or_success_health() {
             .stdout(is_empty())
             .stderr(contains(field));
         assert!(!dir.path().join("tenants").exists());
+    }
+}
+
+#[test]
+fn a_retired_outbox_cap_from_an_older_config_still_loads() {
+    // Export never trims history now; any value an earlier version wrote,
+    // even one that used to be out of range, is ignored rather than fatal.
+    for value in ["1", "0", "1000001"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("outbox_cap = {value}\n"),
+        )
+        .unwrap();
+        command(dir.path()).arg("status").assert().success();
     }
 }
 

@@ -29,9 +29,6 @@ pub use space::{AutoVacuum, StorageStats};
 
 use std::path::Path;
 
-/// Default opt-in trim threshold; normal export preserves the entire backlog.
-pub const OUTBOX_CAP: usize = 10_000;
-
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("private state file: {0}")]
