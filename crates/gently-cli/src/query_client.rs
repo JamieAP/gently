@@ -281,11 +281,12 @@ pub enum QueryFailure {
 
 /// Decryption fails locally: a reader prompt not approved in time, a reader
 /// that failed, or an identity that is not a recipient of an older object.
+/// One request is one batch, so a hardware reader prompts once per request.
 fn open_raw(
-    object: &gently_raw::RawObject,
+    objects: &[&gently_raw::RawObject],
     identities: &gently_raw::ReaderIdentities,
-) -> Result<gently_raw::RawPayload> {
-    gently_raw::open(object, &object.context, identities).context(QueryFailure::RawDecrypt)
+) -> Result<Vec<gently_raw::RawPayload>> {
+    gently_raw::open_all(objects, identities).context(QueryFailure::RawDecrypt)
 }
 
 const MAX_RAW_QUERY_BYTES: usize = 8 * 1024 * 1024;
@@ -557,8 +558,8 @@ impl QueryClient {
     }
 
     async fn resolve_raw_values(&self, rows: &mut [SpanRow]) -> Result<()> {
-        self.resolve_raw_values_with_reader(rows, |object| {
-            open_raw(object, self.reader_identities()?)
+        self.resolve_raw_values_with_reader(rows, |objects| {
+            open_raw(objects, self.reader_identities()?)
         })
         .await
     }
@@ -569,7 +570,7 @@ impl QueryClient {
         mut decrypt: F,
     ) -> Result<()>
     where
-        F: FnMut(&gently_raw::RawObject) -> Result<gently_raw::RawPayload>,
+        F: FnMut(&[&gently_raw::RawObject]) -> Result<Vec<gently_raw::RawPayload>>,
     {
         for row in rows.iter() {
             for blob in [row.attrs_json.as_deref(), row.resource_json.as_deref()]
@@ -588,28 +589,50 @@ impl QueryClient {
                     row.resource_json.as_deref().map_or(0, str::len),
                 )?;
             }
-            let mut payloads: BTreeMap<String, Option<CachedRawPayload>> = BTreeMap::new();
+            // Gather every referenced object first so the request decrypts in
+            // one batch: a hardware reader then asks for presence once.
+            let mut objects: BTreeMap<String, Option<gently_raw::RawObject>> = BTreeMap::new();
+            for row in rows.iter() {
+                for reference in local_raw::row_references(row)? {
+                    if !objects.contains_key(&reference) {
+                        let object = match store.raw_object_get(&self.tenant_id, &reference)? {
+                            Some(object) => Some(object),
+                            None => self.fetch_raw(&reference).await?,
+                        };
+                        if let Some(object) = &object {
+                            account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
+                        }
+                        objects.insert(reference.clone(), object);
+                    }
+                    if let Some(Some(object)) = objects.get(&reference) {
+                        local_raw::validate_row_context(&self.tenant_id, row, &object.context)?;
+                    }
+                }
+            }
+            let present: Vec<(&String, &gently_raw::RawObject)> = objects
+                .iter()
+                .filter_map(|(reference, object)| Some((reference, object.as_ref()?)))
+                .collect();
+            let batch: Vec<&gently_raw::RawObject> =
+                present.iter().map(|(_, object)| *object).collect();
+            let payloads: BTreeMap<&String, CachedRawPayload> = if batch.is_empty() {
+                BTreeMap::new()
+            } else {
+                let opened = decrypt(&batch)?;
+                anyhow::ensure!(opened.len() == batch.len(), QueryFailure::RawDecrypt);
+                present
+                    .iter()
+                    .map(|(reference, _)| *reference)
+                    .zip(opened.into_iter().map(CachedRawPayload))
+                    .collect()
+            };
+            for object in &batch {
+                store.raw_object_cache(object)?;
+            }
             for row in rows {
                 for reference in local_raw::row_references(row)? {
-                    if let Some(cached) = payloads.get(&reference) {
-                        if let Some(payload) = cached {
-                            hydrate_cached_payload(&self.tenant_id, row, &payload.0, &mut bytes)?;
-                        }
-                        continue;
-                    }
-                    let object = match store.raw_object_get(&self.tenant_id, &reference)? {
-                        Some(object) => Some(object),
-                        None => self.fetch_raw(&reference).await?,
-                    };
-                    if let Some(object) = object {
-                        local_raw::validate_row_context(&self.tenant_id, row, &object.context)?;
-                        account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
-                        let payload = CachedRawPayload(decrypt(&object)?);
+                    if let Some(payload) = payloads.get(&reference) {
                         hydrate_cached_payload(&self.tenant_id, row, &payload.0, &mut bytes)?;
-                        store.raw_object_cache(&object)?;
-                        payloads.insert(reference, Some(payload));
-                    } else {
-                        payloads.insert(reference, None);
                     }
                 }
             }
@@ -857,9 +880,9 @@ mod raw_guard_tests {
         let mut decryptions = 0;
         let mut rows = vec![first.clone(), second];
         client
-            .resolve_raw_values_with_reader(&mut rows, |object| {
+            .resolve_raw_values_with_reader(&mut rows, |objects| {
                 decryptions += 1;
-                Ok(gently_raw::open(object, &object.context, &identities)?)
+                Ok(gently_raw::open_all(objects, &identities)?)
             })
             .await
             .unwrap();
@@ -871,9 +894,9 @@ mod raw_guard_tests {
             .contains("private repeated fixture")));
         let mut another_request = vec![first.clone()];
         client
-            .resolve_raw_values_with_reader(&mut another_request, |object| {
+            .resolve_raw_values_with_reader(&mut another_request, |objects| {
                 decryptions += 1;
-                Ok(gently_raw::open(object, &object.context, &identities)?)
+                Ok(gently_raw::open_all(objects, &identities)?)
             })
             .await
             .unwrap();
@@ -908,15 +931,19 @@ mod raw_guard_tests {
             let mut rows = vec![first.clone(), unrelated];
             assert!(
                 client
-                    .resolve_raw_values_with_reader(&mut rows, |object| {
+                    .resolve_raw_values_with_reader(&mut rows, |objects| {
                         decryptions += 1;
-                        Ok(gently_raw::open(object, &object.context, &identities)?)
+                        Ok(gently_raw::open_all(objects, &identities)?)
                     })
                     .await
                     .is_err(),
                 "cached payload bypassed {mismatch}"
             );
-            assert_eq!(decryptions, previous + 1);
+            // Row context is checked before the batch decrypts, so those
+            // mismatches never reach a reader prompt; span and field bindings
+            // live inside the payload, so they are only known after it.
+            let prompted = usize::from(matches!(mismatch, "span" | "field"));
+            assert_eq!(decryptions, previous + prompted, "{mismatch}");
             assert_eq!(
                 rows[1].attrs_json, before,
                 "shared ciphertext must not bypass {mismatch}"
@@ -991,8 +1018,8 @@ mod raw_guard_tests {
         let mut client = client();
         client.local_raw_store = Some(store);
         let error = client
-            .resolve_raw_values_with_reader(&mut rows, |object| {
-                Ok(gently_raw::open(object, &object.context, &identities)?)
+            .resolve_raw_values_with_reader(&mut rows, |objects| {
+                Ok(gently_raw::open_all(objects, &identities)?)
             })
             .await
             .unwrap_err();

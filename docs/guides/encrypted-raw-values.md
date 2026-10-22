@@ -43,8 +43,11 @@ Use the public `age1tag1...` recipient in enrollment and `reader-se.txt` as the
 reader identity. Native tag encryption avoids a capture-side plugin. Decryption
 requires the plugin and its normal foreground hardware authorization. The
 [plugin's documentation](https://github.com/remko/age-plugin-se) describes the
-recipient formats and non-transferable keys. Gently's reader integration uses
-a trusted age/rage executable path; test this reader and recovery device before
+recipient formats and non-transferable keys. Gently runs the trusted
+`age-plugin-se` executable directly and unwraps every file key a request needs
+in one plugin session, so a query asks for hardware authorization once rather
+than once per object; payloads are still authenticated natively. Declining the
+prompt ends that session. Test this reader and recovery device before
 relying on it. No existing credential identity is moved or changed.
 
 ## 2. Create the tenant owner key
@@ -176,11 +179,12 @@ uses local ciphertext first and can fetch missing objects from the collector.
 It unlocks the reader only when a query needs referenced raw ciphertext,
 verifies context and span bindings, and adds raw attributes to the in-memory
 result. Metadata trace lists, statistics and MCP initialization work without
-unlocking a reader. A request decrypts each object once and checks its bindings
-for every result row; decrypted values are never cached on disk. For MCP,
-register the opt-in with `gently init --claude --resolve-raw-values` or the
-corresponding Codex command. Decrypted MCP output may be sent to the calling
-agent's model provider. Software identities require an attached private terminal
+unlocking a reader. A request decrypts each object once, as a single batch
+after checking row context, and checks its bindings for every result row;
+decrypted values are never cached on disk. For MCP, register the opt-in with
+`gently init --claude --resolve-raw-values` or the corresponding Codex
+command. Decrypted MCP output may be sent to the calling agent's model
+provider. Software identities require an attached private terminal
 for passphrase entry during reading and signing. A GUI-launched MCP process
 without a terminal cannot unlock that identity: launch its reader process from
 an interactive terminal or use an enrolled Mac hardware reader. Never supply

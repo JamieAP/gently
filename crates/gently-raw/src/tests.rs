@@ -298,64 +298,167 @@ fn tenant_device_key_ids_and_epochs_match_cloud_transport_bounds() {
 
 #[test]
 fn trusted_executable_selection_rejects_repository_and_relative_paths() {
-    assert!(!trusted_binary_path(Path::new("./age")));
-    assert!(!trusted_binary_path(Path::new("/tmp/repository/age")));
-    assert!(trusted_binary_path(Path::new(
-        "/opt/homebrew/Cellar/age/1.3.1/bin/age"
+    assert!(!trusted_binary_path(Path::new("./age-plugin-se")));
+    assert!(!trusted_binary_path(Path::new(
+        "/tmp/repository/age-plugin-se"
     )));
-    assert!(trusted_binary_path(Path::new("/usr/bin/age")));
+    assert!(!trusted_binary_path(Path::new("/usr/bin/age")));
+    assert!(trusted_binary_path(Path::new(
+        "/opt/homebrew/Cellar/age-plugin-se/0.2.1/bin/age-plugin-se"
+    )));
+    assert!(trusted_binary_path(Path::new(
+        "/opt/homebrew/bin/age-plugin-se"
+    )));
 }
 
+/// Sealed fixtures plus each file key, recovered with the native reader so a
+/// synthetic plugin can hand them back over the identity-v1 protocol.
 #[cfg(unix)]
-#[test]
-fn external_reader_is_bounded_concurrent_and_sanitizes_process_environment() {
+fn sealed_with_file_keys(count: usize) -> (Vec<RawObject>, Vec<String>) {
+    use age::secrecy::ExposeSecret;
+    let (ids, manifest, pin, owner) = readers();
+    let verified =
+        VerifiedManifest::verify(&sign_manifest(manifest, &owner).unwrap(), &pin).unwrap();
+    let objects: Vec<RawObject> = (0..count)
+        .map(|_| {
+            let (fields, bindings) = payload_fields();
+            seal(&verified, context(), fields, bindings).unwrap()
+        })
+        .collect();
+    let keys = objects
+        .iter()
+        .map(|object| {
+            let stanzas =
+                header_stanzas(&decode_ciphertext(&object.ciphertext_b64).unwrap()).unwrap();
+            let key = age::Identity::unwrap_stanzas(&ids[0], &stanzas)
+                .unwrap()
+                .unwrap();
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(key.expose_secret())
+        })
+        .collect();
+    (objects, keys)
+}
+
+/// A synthetic identity-v1 plugin: checks its sanitized launch, records it,
+/// consumes phase 1, then runs `phase_two` (shell) and ends the session.
+#[cfg(unix)]
+fn synthetic_plugin(dir: &Path, phase_two: &str) -> ReaderIdentities {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("synthetic-age");
-    // This fixture fails if inherited AGEDEBUG enters the child and emits more
-    // than a pipe buffer before consuming its input to detect write/read stalls.
-    std::fs::write(&script, "#!/bin/sh\n[ -z \"$AGEDEBUG\" ] || exit 3\n[ \"$PATH\" = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin' ] || exit 4\n/usr/bin/head -c 131072 /dev/zero\n/bin/cat >/dev/null\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let external = ExternalReader {
-        executable: script,
-        identity_path: dir.path().join("synthetic.identity"),
-    };
-    let result = decrypt_external(
-        &external,
-        &vec![0; 256 * 1024],
-        200 * 1024,
-        std::time::Duration::from_secs(2),
+    let script = dir.join("age-plugin-se");
+    let launches = dir.join("launches");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n[ -z \"$AGEDEBUG\" ] || exit 3\n[ \"$PATH\" = '{READER_PATH}' ] || exit 4\n\
+             [ \"$1\" = '--age-plugin=identity-v1' ] || exit 5\necho launch >> '{}'\n\
+             while IFS= read -r line; do [ \"$line\" = '-> done' ] && break; done\nIFS= read -r _\n\
+             {phase_two}\nprintf -- '-> done\\n\\n'\n",
+            launches.display()
+        ),
     )
     .unwrap();
-    assert_eq!(result.len(), 131072);
-    assert!(decrypt_external(&external, b"fixture", 5, std::time::Duration::from_secs(2)).is_err());
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ReaderIdentities {
+        native: Vec::new(),
+        external: Some(se_plugin::Plugin {
+            program: script,
+            identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn file_key_replies(keys: &[String]) -> String {
+    keys.iter()
+        .enumerate()
+        .map(|(index, key)| {
+            format!("printf -- '-> file-key {index}\\n{key}\\n'\nIFS= read -r _\nIFS= read -r _")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(unix)]
 #[test]
-fn external_reader_timeout_kills_stalled_process_without_returning_diagnostics() {
+fn hardware_reader_unwraps_a_whole_batch_in_one_plugin_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (objects, keys) = sealed_with_file_keys(5);
+    let identities = synthetic_plugin(dir.path(), &file_key_replies(&keys));
+    let refs: Vec<&RawObject> = objects.iter().collect();
+    let payloads = open_all(&refs, &identities).unwrap();
+    assert_eq!(payloads.len(), 5);
+    for (payload, object) in payloads.iter().zip(&objects) {
+        assert_eq!(payload.context, object.context);
+        assert_eq!(payload.fields["gently.prompt"], "private fixture content");
+    }
+    let launches = std::fs::read_to_string(dir.path().join("launches")).unwrap();
+    assert_eq!(
+        launches.lines().count(),
+        1,
+        "one user-presence prompt per batch"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hardware_reader_rejects_keys_that_do_not_authenticate_the_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let (objects, mut keys) = sealed_with_file_keys(2);
+    keys[1] = keys[0].clone();
+    let identities = synthetic_plugin(dir.path(), &file_key_replies(&keys));
+    let refs: Vec<&RawObject> = objects.iter().collect();
+    assert!(open_all(&refs, &identities).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn hardware_reader_stops_at_the_first_declined_unwrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (objects, keys) = sealed_with_file_keys(3);
+    // A declined prompt surfaces as `msg`; answering it would let the plugin
+    // ask again for every remaining file.
+    let declined = format!(
+        "printf -- '-> msg\\nZGVjbGluZWQ\\n'\nIFS= read -r _ || exit 0\nIFS= read -r _\n{}",
+        file_key_replies(&keys)
+    );
+    let identities = synthetic_plugin(dir.path(), &declined);
+    let refs: Vec<&RawObject> = objects.iter().collect();
+    let start = std::time::Instant::now();
+    let error = open_all(&refs, &identities).err().unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert!(error.to_string().contains("no matching reader identity"));
+}
+
+#[cfg(unix)]
+#[test]
+fn hardware_reader_requires_a_key_for_every_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (objects, keys) = sealed_with_file_keys(2);
+    let identities = synthetic_plugin(dir.path(), &file_key_replies(&keys[..1]));
+    let refs: Vec<&RawObject> = objects.iter().collect();
+    assert!(open_all(&refs, &identities).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn hardware_reader_timeout_kills_stalled_plugin_without_returning_diagnostics() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("synthetic-age");
+    let script = dir.path().join("age-plugin-se");
     std::fs::write(
         &script,
         "#!/bin/sh\necho 'synthetic-sensitive-diagnostic' >&2\nexec /bin/sleep 20\n",
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let external = ExternalReader {
-        executable: script,
-        identity_path: dir.path().join("synthetic.identity"),
+    let plugin = se_plugin::Plugin {
+        program: script,
+        identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
     };
     let start = std::time::Instant::now();
-    let error = decrypt_external(
-        &external,
-        b"fixture",
-        100,
-        std::time::Duration::from_millis(100),
-    )
-    .err()
-    .unwrap();
+    let error = se_plugin::unwrap_file_keys(&plugin, &[], std::time::Duration::from_millis(100))
+        .err()
+        .unwrap();
     assert!(start.elapsed() < std::time::Duration::from_secs(2));
     assert!(error.to_string().contains("timed out"));
     assert!(!error.to_string().contains("synthetic-sensitive-diagnostic"));
@@ -363,25 +466,49 @@ fn external_reader_timeout_kills_stalled_process_without_returning_diagnostics()
 
 #[cfg(unix)]
 #[test]
-fn external_reader_deadline_covers_descendant_pipes_after_parent_exits() {
+fn hardware_reader_deadline_covers_descendant_pipes_after_parent_exits() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("synthetic-age");
+    let script = dir.path().join("age-plugin-se");
     std::fs::write(&script, "#!/bin/sh\n/bin/sleep 2 &\nexec /usr/bin/true\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let external = ExternalReader {
-        executable: script,
-        identity_path: dir.path().join("synthetic.identity"),
+    let plugin = se_plugin::Plugin {
+        program: script,
+        identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
     };
     let start = std::time::Instant::now();
-    let result = decrypt_external(
-        &external,
-        b"fixture",
-        100,
-        std::time::Duration::from_millis(300),
-    );
+    let result = se_plugin::unwrap_file_keys(&plugin, &[], std::time::Duration::from_millis(300));
     assert!(start.elapsed() < std::time::Duration::from_secs(1));
     assert!(result.err().unwrap().to_string().contains("timed out"));
+}
+
+#[test]
+fn mixed_reader_file_opens_software_objects_without_the_plugin() {
+    let (object, ids, _) = object();
+    let identities = ReaderIdentities {
+        native: vec![Box::new(ids[0].clone())],
+        external: Some(se_plugin::Plugin {
+            program: PathBuf::from("/nonexistent/age-plugin-se"),
+            identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+        }),
+    };
+    let payloads = open_all(&[&object], &identities).unwrap();
+    assert_eq!(payloads[0].context, object.context);
+}
+
+#[test]
+fn mixed_reader_file_reports_oversized_software_objects_without_prompting() {
+    let (object, ids, _) = object();
+    let identities = ReaderIdentities {
+        native: vec![Box::new(ids[0].clone())],
+        external: Some(se_plugin::Plugin {
+            program: PathBuf::from("/nonexistent/age-plugin-se"),
+            identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+        }),
+    };
+    // Reaching the plugin would fail to start it; the limit must fail first.
+    let error = decrypt_all(&[object.ciphertext_b64.as_str()], &identities, 1).unwrap_err();
+    assert!(matches!(error, Error::Oversized(_)), "{error}");
 }
 
 #[test]

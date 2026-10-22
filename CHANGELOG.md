@@ -41,6 +41,13 @@ changes appear under Unreleased.
 
 ### Fixed
 
+- Secure Enclave readers ask for hardware authorization once per query rather
+  than once per raw object. Gently unwraps a request's file keys in one
+  `age-plugin-se` session and authenticates payloads natively; the `age`/`rage`
+  CLI is no longer needed for reading. Row context is checked before any prompt.
+  A reader file holding both kinds of identity now keeps its software
+  identities and opens what they can without a prompt; previously a hardware
+  line caused them to be ignored.
 - The Worker reports a D1 plan limit as a storage outage instead of HTTP 500:
   503 with `Retry-After` until 00:00 UTC for the Free plan's daily row limits,
   and 507 when the database is full. Unexpected errors still return a generic
