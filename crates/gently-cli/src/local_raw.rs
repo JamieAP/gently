@@ -115,6 +115,13 @@ pub fn metadata_only(parsed: &mut Parsed) {
     }
 }
 
+/// PostToolBatch repeats every call's input and response, already sealed once
+/// by that call's PostToolUse/PostToolUseFailure. Record lengths only; sealing
+/// again re-encrypted ~28% of all raw bytes.
+fn duplicates_sealed_content(raw: &Value) -> bool {
+    raw.get("hook_event_name").and_then(Value::as_str) == Some("PostToolBatch")
+}
+
 /// Remove unkeyed content hashes unconditionally, then attach opaque refs only
 /// when trusted recipient policy permits encryption. Failed capture preserves
 /// length-only telemetry; it never falls back to plaintext or content hashes.
@@ -125,7 +132,7 @@ pub fn prepare(
     harness: &str,
 ) -> Result<Option<PreparedRaw>> {
     metadata_only(parsed);
-    if !cfg.capture_raw_values {
+    if !cfg.capture_raw_values || duplicates_sealed_content(raw) {
         return Ok(None);
     }
     let mut fields = BTreeMap::from([("gently.hook_payload".into(), serde_json::to_string(raw)?)]);

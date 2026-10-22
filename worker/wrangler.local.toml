@@ -3,6 +3,10 @@ name = "gently-collector-local"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 
+# Nothing reads the local trace store; it grew to hundreds of MB.
+[observability]
+enabled = false
+
 [secrets]
 required = ["GENTLY_HOSTS"]
 

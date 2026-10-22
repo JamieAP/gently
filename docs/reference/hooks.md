@@ -27,7 +27,8 @@ Codex registrations also require the agent's hook trust step.
 A turn marker attaches to the current or inferred turn. Context markers attach
 to the session or executing subagent without inventing a turn. Unknown events
 become turn markers if explicitly wired. Every successfully processed event
-also emits an immutable `hook:<Event>` receipt with a complete payload byte length.
+also emits an immutable `hook:<Event>` receipt with a complete payload byte length,
+except instant markers, whose own span carries `gently.hook_payload.bytes`.
 Opt-in encrypted capture and explicit reader resolution can retain and return
 that normalized JSON.
 Init registers 31 Claude and 12 Codex events. Claude worktree create/remove

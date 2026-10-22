@@ -109,7 +109,9 @@ verifying tenant/session/device and field-to-span bindings. It never adds them
 to exported OTLP. See [security and privacy](../concepts/security-and-privacy.md)
 and [raw enrollment](../guides/encrypted-raw-values.md).
 
-Every received hook also emits an immutable `hook:<Event>` internal span. Its
+Every received hook except instant markers (`Mark`/`MarkContext` ops, whose own
+span carries `gently.hook_payload.bytes` and `.raw_ref`) also emits an immutable
+`hook:<Event>` internal span. Its
 `gently.hook_payload.bytes` describes the complete normalized JSON. Opt-in
 encrypted capture adds an opaque `gently.hook_payload.raw_ref` bound to this
 receipt inside the ciphertext.

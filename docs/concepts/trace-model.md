@@ -28,7 +28,7 @@ to its execution scope, so both main and subagent work can have a `turn:1`.
 | Subagent | `SubagentStart` | `SubagentStop` | A provisional report, then a closing report when observed. |
 | Turn marker | Compaction, permission and other turn events | Same event | An instant span attached to a turn. |
 | Context marker | Setup, configuration, notifications and other context events | Same event | An instant span attached to the session or execution agent. |
-| Hook receipt | Every received event | Same event | An immutable `hook:<Event>` span with complete payload byte length. |
+| Hook receipt | Every received event except instant markers, which carry the byte length themselves | Same event | An immutable `hook:<Event>` span with complete payload byte length. |
 
 Provisional reports have equal start and end timestamps and unset status. The
 closing report uses the same span ID. If a close is missing, an already emitted

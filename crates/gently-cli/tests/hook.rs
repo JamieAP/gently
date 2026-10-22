@@ -614,9 +614,11 @@ fn encrypted_receipt_retains_precise_nested_and_future_payload_fields() {
     let spans = req["resourceSpans"][0]["scopeSpans"][0]["spans"]
         .as_array()
         .unwrap();
+    // Point event: the marker span itself owns the payload ref; no receipt.
+    assert!(spans.iter().all(|span| span["name"] != "hook:PostCompact"));
     let receipt = spans
         .iter()
-        .find(|span| span["name"] == "hook:PostCompact")
+        .find(|span| span["name"] == "PostCompact")
         .unwrap();
     assert!(payload.bindings["gently.hook_payload"]
         .contains(&receipt["spanId"].as_str().unwrap().to_string()));
@@ -738,4 +740,72 @@ fn ciphertext_store_failure_preserves_metadata_and_is_not_a_sealing_failure() {
     assert_eq!(queued.len(), 1);
     assert!(!queued[0].1.contains(".raw_ref"));
     assert!(!queued[0].1.contains("store-failure-canary"));
+}
+
+fn queued_span_names(store: &Store) -> Vec<String> {
+    store
+        .outbox_take_batch(100)
+        .unwrap()
+        .iter()
+        .flat_map(|(_, body)| {
+            let req: serde_json::Value = serde_json::from_str(body).unwrap();
+            req["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .map(|span| span["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn point_events_skip_receipt_but_lifecycle_events_keep_it_because_attrs_get_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    for payload in [
+        r#"{"hook_event_name":"CwdChanged","session_id":"pt","cwd":"/x"}"#,
+        r#"{"hook_event_name":"PermissionRequest","session_id":"pt","tool_name":"Bash"}"#,
+        r#"{"hook_event_name":"PreToolUse","session_id":"pt","tool_name":"Bash","tool_use_id":"u1"}"#,
+        r#"{"hook_event_name":"PostToolUse","session_id":"pt","tool_name":"Bash","tool_use_id":"u1"}"#,
+    ] {
+        run_hook(dir.path(), payload);
+    }
+    let store = Store::open(&runtime(dir.path()).join("state.db")).unwrap();
+    let names = queued_span_names(&store);
+    for point in ["hook:CwdChanged", "hook:PermissionRequest"] {
+        assert!(
+            !names.iter().any(|n| n == point),
+            "{point} duplicates its span"
+        );
+    }
+    for kept in [
+        "CwdChanged",
+        "PermissionRequest",
+        "hook:PreToolUse",
+        "hook:PostToolUse",
+    ] {
+        assert!(
+            names.iter().any(|n| n == kept),
+            "{kept} missing from {names:?}"
+        );
+    }
+}
+
+#[test]
+fn post_tool_batch_records_lengths_but_seals_nothing_because_calls_are_sealed_already() {
+    let dir = tempfile::tempdir().unwrap();
+    enrollment(dir.path());
+    let payload = r#"{"hook_event_name":"PostToolBatch","session_id":"batch","tool_calls":[{"tool_name":"Read","tool_use_id":"tu_a","tool_response":"private response fixture"}]}"#;
+    run_hook_capture(dir.path(), payload, true);
+    let store = Store::open(&runtime(dir.path()).join("state.db")).unwrap();
+    assert_eq!(store.raw_objects_len().unwrap(), 0);
+    let counts = store.capture_snapshot().unwrap().counts;
+    assert_eq!(counts["metadata_only"], 1);
+    assert_eq!(counts["policy_unavailable"], 0);
+    let queued = store.outbox_take_batch(10).unwrap();
+    let body = &queued[0].1;
+    assert!(body.contains("gently.tool_calls.bytes"));
+    assert!(body.contains("gently.tool_calls.ids"));
+    assert!(body.contains("gently.hook_payload.bytes"));
+    assert!(!body.contains("raw_ref"));
+    assert!(!body.contains("private response fixture"));
 }
