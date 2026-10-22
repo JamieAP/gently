@@ -54,5 +54,8 @@ export WRANGLER_SEND_METRICS=false
 # Prevent diagnostics from persisting secret bindings, even on startup failures.
 export WRANGLER_WRITE_LOGS=false
 export WRANGLER_LOG=none
+# Wrangler records every request and D1 call into a local trace store unless
+# this is off; `[observability]` in the config governs deployed Workers only.
+export X_LOCAL_OBSERVABILITY=false
 exec "$python_bin" \
   "$repo_dir/scripts/collector-supervise.py" "$node_bin" "$gently_bin" "$repo_dir"

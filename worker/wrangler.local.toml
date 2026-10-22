@@ -3,7 +3,8 @@ name = "gently-collector-local"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 
-# Nothing reads the local trace store; it grew to hundreds of MB.
+# Parity with deployment only. The local trace store, which grew to hundreds
+# of MB, is switched off by X_LOCAL_OBSERVABILITY in scripts/collector-local.
 [observability]
 enabled = false
 

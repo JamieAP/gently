@@ -52,6 +52,7 @@ class LauncherTests(unittest.TestCase):
             'assert os.environ["WRANGLER_WRITE_LOGS"] == "false"\n'
             'assert os.environ["WRANGLER_SEND_METRICS"] == "false"\n'
             'assert os.environ["WRANGLER_LOG"] == "none"\n'
+            'assert os.environ["X_LOCAL_OBSERVABILITY"] == "false"\n'
             'assert "GENTLY_TOKEN" not in os.environ\n'
             'hosts = json.loads(os.environ["GENTLY_HOSTS"])\n'
             'setup = json.loads(os.environ["FIXTURE_PUBLIC_SETUP"])\n'

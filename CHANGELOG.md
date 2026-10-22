@@ -66,8 +66,11 @@ changes appear under Unreleased.
   `PermissionRequest`, compaction) no longer add a duplicate `hook:<Event>`
   receipt; the marker span carries `gently.hook_payload.bytes` and its raw ref
   instead. Tool, turn, session and agent events keep their receipts.
-- Disable Worker observability traces in `worker/wrangler.local.toml`; the local
-  collector wrote hundreds of MB nobody reads. Production config is unchanged.
+- `scripts/collector-local` sets `X_LOCAL_OBSERVABILITY=false`, which stops
+  Wrangler recording every request and D1 call into a local trace store that
+  grew to hundreds of MB. The `[observability]` setting in
+  `worker/wrangler.local.toml` does not control that store. Production config is
+  unchanged.
 
 ### Removed
 
