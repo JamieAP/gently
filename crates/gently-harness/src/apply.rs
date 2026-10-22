@@ -755,6 +755,46 @@ mod tests {
     }
 
     #[test]
+    fn codex_subagent_tool_nests_under_its_agent_span_not_the_root_turn() {
+        let (_d, s) = store();
+        let ev = |v: serde_json::Value| Codex.parse(&v).unwrap();
+        let root = "root-thread";
+        let prompt = apply(
+            &s,
+            &ev(json!({"hook_event_name":"UserPromptSubmit",
+                "session_id":root,"turn_id":"t-root","prompt":"go"})),
+            100,
+        )
+        .unwrap();
+        let agent = apply(
+            &s,
+            &ev(json!({"hook_event_name":"SubagentStart","session_id":root,
+                "turn_id":"t-root","agent_id":"child-thread","agent_type":"worker"})),
+            200,
+        )
+        .unwrap();
+        assert_eq!(agent[0].name, "agent:child-thread");
+        let spans = apply(
+            &s,
+            &ev(json!({"hook_event_name":"PreToolUse","session_id":root,
+                "turn_id":"t-child","agent_id":"child-thread","agent_type":"worker",
+                "tool_name":"Bash","tool_use_id":"c1"})),
+            300,
+        )
+        .unwrap();
+        let (turn, tool) = (&spans[0], &spans[1]);
+        assert_eq!(
+            turn.parent_span_id,
+            Some(agent[0].span_id),
+            "turn sits under the agent"
+        );
+        assert_eq!(tool.parent_span_id, Some(turn.span_id));
+        assert_ne!(turn.parent_span_id, Some(prompt[0].span_id));
+        let id = ("gently.agent_id".to_string(), "child-thread".to_string());
+        assert!(tool.attributes.contains(&id));
+    }
+
+    #[test]
     fn no_id_turns_remain_scoped_and_closed_turns_are_not_reopened() {
         for adapter in [&ClaudeCode as &dyn Harness, &Codex as &dyn Harness] {
             let (_d, s) = store();

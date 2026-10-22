@@ -16,6 +16,15 @@ changes appear under Unreleased.
   verified upload completion markers. It requires operator provisioning and
   restore validation; it does not prune D1 or provide online archived queries.
 
+### Fixed
+
+- Record the executing subagent's id as `gently.agent_id` on Codex spans, matching
+  Claude Code, so queries can filter by subagent. Checked against Codex 0.160.0
+  and 0.163.0, which send the child thread id as `agent_id` (with `agent_type`)
+  on tool and turn hooks inside thread-spawned subagents; those hooks nest under
+  the subagent's `agent:<id>` span. Spans captured by earlier builds stay
+  attached to the root turn.
+
 ### Security
 
 - Support a separately scoped read credential, reject non-loopback plaintext

@@ -1,14 +1,17 @@
-//! Codex CLI hook adapter, checked against Codex 0.160.0.
+//! Codex CLI hook adapter, checked against Codex 0.160.0 and 0.163.0.
 //!
 //! The command-input contract is documented at <https://learn.chatgpt.com/docs/hooks>
-//! and versioned in `openai/codex`, tag `rust-v0.160.0`, under
-//! `codex-rs/hooks/src/schema.rs`. SessionEnd closes the session; Interrupt
+//! and versioned in `openai/codex`, tags `rust-v0.160.0` and `rust-v0.163.0`, under
+//! `codex-rs/hooks/src/schema.rs` (identical agent fields in both). SessionEnd closes the session; Interrupt
 //! closes the active main-agent turn without treating cancellation as failure.
 //! Compaction hooks remain markers within their current turn.
 //!
 //! Normal turn/tool hooks inside a subagent keep the root session_id and carry
 //! the current agent_id. SubagentStart/Stop instead identify the child whose
 //! lifecycle is changing. Keep those two identities separate for parenting.
+//! `agent_id` is the child's thread id (`hook_runtime.rs`, `sess.thread_id()`),
+//! always sent together with `agent_type`, only for thread-spawned subagents.
+//! Hooks from guardian (auto-review) threads are not emitted at all.
 //!
 //! Codex has no universal tool-success field or failure hook. In this release,
 //! unified exec reports only output text through PostToolUse, even for nonzero
@@ -170,6 +173,11 @@ impl Harness for Codex {
 /// Codex-only metadata with bounded values; arbitrary content stays out of attrs.
 fn codex_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
     let mut attrs = common_attrs(raw, event);
+    // Same key as Claude's adapter, so queries can filter by subagent. On
+    // SubagentStart/Stop this is the child itself; elsewhere the executing agent.
+    if let Some(id) = str_field(raw, "agent_id").filter(|id| !id.is_empty()) {
+        attrs.push(("gently.agent_id".into(), id));
+    }
     if matches!(event, "Stop" | "SubagentStop") {
         if let Some(active) = raw
             .get("stop_hook_active")
@@ -642,6 +650,77 @@ mod tests {
             assert_eq!(parsed.agent_id.as_deref(), Some("child-agent"), "{event}");
             assert_eq!(parsed.turn_id.as_deref(), Some("child-turn"));
         }
+    }
+
+    // Shape of real subagent tool hooks. Codex 0.160.0 and 0.163.0 share the
+    // agent fields (schema.rs is identical there); the id is the child thread id.
+    fn subagent_tool_payload(event: &str, with_model: bool) -> serde_json::Value {
+        let mut v = json!({
+            "hook_event_name": event, "session_id": "019e0000-0000-7000-8000-00000000root",
+            "turn_id": "019e0000-0000-7000-8000-0000000turn1", "transcript_path": null,
+            "cwd": "/w", "permission_mode": "default", "tool_name": "Bash",
+            "tool_input": {"command": "ls"}, "tool_use_id": "call_child_1",
+            "agent_id": "019e0000-0000-7000-8000-0000000child", "agent_type": "worker",
+        });
+        if with_model {
+            v["model"] = json!("gpt-5.5");
+        }
+        if event == "PostToolUse" {
+            v["tool_response"] = json!("ok");
+        }
+        v
+    }
+
+    #[test]
+    fn subagent_tool_hooks_record_agent_id_for_both_codex_versions() {
+        for with_model in [false, true] {
+            for event in ["PreToolUse", "PostToolUse"] {
+                let parsed = Codex
+                    .parse(&subagent_tool_payload(event, with_model))
+                    .unwrap();
+                assert_eq!(
+                    parsed.agent_id.as_deref(),
+                    Some("019e0000-0000-7000-8000-0000000child")
+                );
+                let (SpanOp::OpenTool { attrs, .. } | SpanOp::CloseTool { attrs, .. }) =
+                    &parsed.ops[0]
+                else {
+                    panic!("expected tool op");
+                };
+                assert!(attrs.contains(&(
+                    "gently.agent_id".into(),
+                    "019e0000-0000-7000-8000-0000000child".into()
+                )));
+                assert!(attrs.contains(&("gently.agent_type".into(), "worker".into())));
+            }
+        }
+    }
+
+    #[test]
+    fn agent_type_without_agent_id_is_recorded_but_never_invents_a_parent() {
+        // Not seen in Codex source (both fields are set together), but if a
+        // future release splits them we keep root parenting rather than guess.
+        let mut payload = subagent_tool_payload("PreToolUse", true);
+        payload.as_object_mut().unwrap().remove("agent_id");
+        let parsed = Codex.parse(&payload).unwrap();
+        assert_eq!(parsed.agent_id, None);
+        let SpanOp::OpenTool { attrs, .. } = &parsed.ops[0] else {
+            panic!("expected OpenTool");
+        };
+        assert!(attrs.contains(&("gently.agent_type".into(), "worker".into())));
+        assert!(!attrs.iter().any(|(k, _)| k == "gently.agent_id"));
+    }
+
+    #[test]
+    fn lifecycle_events_record_the_child_as_agent_id_attr() {
+        let parsed = Codex
+            .parse(&json!({"hook_event_name":"SubagentStart","session_id":"s",
+                "agent_id":"ag1","agent_type":"worker"}))
+            .unwrap();
+        let [SpanOp::OpenAgent { attrs, .. }] = &parsed.ops[..] else {
+            panic!("expected OpenAgent");
+        };
+        assert!(attrs.contains(&("gently.agent_id".into(), "ag1".into())));
     }
 
     #[test]
