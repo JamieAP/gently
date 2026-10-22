@@ -15,6 +15,12 @@ changes appear under Unreleased.
 - Add a separate scheduled D1-to-private-R2 SQL backup Workflow template with
   verified upload completion markers. It requires operator provisioning and
   restore validation; it does not prune D1 or provide online archived queries.
+- Create new state databases with incremental auto-vacuum, and add
+  `gently state compact` to reclaim free pages and convert an existing database
+  with a full `VACUUM`. It is explicit, never implicit, and deletes no rows.
+  `gently status` now reports database size, free space and auto-vacuum mode, and
+  states that raw retention is keep-forever. Gently never deletes captured traces
+  or raw values.
 
 ### Security
 

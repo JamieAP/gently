@@ -236,9 +236,12 @@ reader.
 `--json` prints one object with `capture`, `policy`, `export` and `raw` sections,
 without raw payloads or exporter error strings. `raw` contains `objects`,
 `bytes`, `pending`, `pending_bytes`, `quarantined`, `quarantined_bytes`,
-`last_rejection_status` (HTTP status or `null`) and `budget_bytes` (`null`,
-meaning no fixed total limit). Text output reports `raw_budget_bytes` as
-`unlimited`. Existing ciphertext is retained, and capture continues while disk
+`last_rejection_status` (HTTP status or `null`), `budget_bytes` (`null`,
+meaning no fixed total limit) and `retention` (always `keep_forever`; Gently
+never deletes captured data). A `database` section reports `file_bytes`,
+`free_bytes` and `auto_vacuum` (`incremental` or `none`). Text output reports
+`raw_budget_bytes` as `unlimited`, `raw_retention` as `keep forever`, and
+`db_bytes`, `db_free_bytes` and `db_auto_vacuum`. Existing ciphertext is retained, and capture continues while disk
 space is available. Historical `raw_capacity` counts remain visible after an
 upgrade; the fixed 64 MiB admission limit is no longer enforced.
 
@@ -367,7 +370,11 @@ Tools, examples, local `jq` behavior, and raw-value resolution are documented in
 including live WAL state; `state restore PATH` accepts supported encrypted backups
 into a missing database in the same tenant/device namespace. Both operate without
 unlocking a reader. Backups contain private metadata and require private storage.
-Backup reports private temporaries left by an interrupted backup in the
+`state compact` rebuilds `state.db` with a full `VACUUM` to return free pages to
+the filesystem and switch an older database to incremental auto-vacuum. It
+deletes no rows. It blocks all hook writes while it runs and needs free disk
+about the size of the database, so stop agents first; it refuses to run while an
+exporter is active. Backup reports private temporaries left by an interrupted backup in the
 destination directory; `state backup --remove-stale PATH` deletes only exact
 owner-only Gently temporaries and leaves lookalikes for review.
 

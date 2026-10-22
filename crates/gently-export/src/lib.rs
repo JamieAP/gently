@@ -184,8 +184,19 @@ pub async fn drain<T: Transport>(
             }
         }
     }
+    // Delivered rows leave free pages behind. Return a bounded slice to the
+    // filesystem so the write lock stays short against concurrent hooks; a
+    // legacy (non-incremental) database treats this as a no-op.
+    if delivered > 0 {
+        if let Err(error) = store.incremental_vacuum(VACUUM_PAGES_PER_DRAIN) {
+            tracing::warn!(%error, "incremental vacuum skipped");
+        }
+    }
     Ok(delivered)
 }
+
+/// 1 MiB at the default 4 KiB page size: each drain frees at most this much.
+const VACUUM_PAGES_PER_DRAIN: u32 = 256;
 
 fn apply_retention(store: &Store, retention: Retention) -> Result<(), ExportError> {
     match retention {
