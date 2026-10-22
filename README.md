@@ -207,9 +207,9 @@ drains the queue continuously and reuses connections. Remote export can use
 HTTP/3, with a TCP fallback.
 
 The exporter drains the outbox with retry and backoff.
-All exports preserve queued history by default. `--discard-oldest` explicitly
-opts into dropping excess oldest envelopes at the configured `outbox_cap` before
-each drain. Queue storage can grow without a limit when history is preserved.
+Export never discards queued history: an envelope leaves the queue only once
+the collector acknowledges it, or into quarantine. Queue storage can grow
+without a limit during an outage.
 Authentication failures stop export
 immediately; transient failures use backoff, and unprocessable envelopes can be
 quarantined.

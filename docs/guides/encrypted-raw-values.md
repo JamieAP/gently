@@ -202,7 +202,7 @@ This is a data-admission bound, rather than a measurement of total process memor
 launchers use the same resolution as hooks and queries, including file
 tenant/device settings and environment overrides. Raw policy and identity
 paths must be absolute; `~` inside TOML is not expanded. Numeric settings are
-bounded: `export_batch` 1–4096, `outbox_cap` 1–1000000, and export/query timeouts
+bounded: `export_batch` 1–4096 and export/query timeouts
 1–3600 seconds. Invalid settings fail before export changes queues or health.
 Run `gently config --check` or the local launcher's `--check` before starting:
 these check public capture policy, configured reader path and an existing

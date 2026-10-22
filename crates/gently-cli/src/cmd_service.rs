@@ -573,7 +573,6 @@ mod tests {
             read_token: "synthetic-reader-fixture".into(),
             state_dir: PathBuf::from("/tmp/gently-service-fixture"),
             prefer_quic: false,
-            outbox_cap: 1,
             export_batch: 1,
             export_timeout_secs: 1,
             query_timeout_secs: 1,

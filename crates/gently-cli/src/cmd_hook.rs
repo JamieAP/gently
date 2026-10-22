@@ -16,12 +16,6 @@ use gently_store::{CaptureOutcome, Store, StoreError};
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// How long a provisional open span lingers before the reaper drops its local
-/// bookkeeping. Sized well past any real session (a day) so a live but quiet
-/// session is never reaped out from under itself; the provisional span already
-/// lives in the collector regardless.
-const OPEN_SPAN_TTL_NANOS: u64 = 24 * 3600 * 1_000_000_000;
-
 /// Run the hook. Never returns an error to the caller; never touches stdout.
 pub fn run(harness: HarnessKind) {
     // Catch every panic so a bug in our span logic cannot ever break the
@@ -114,15 +108,8 @@ fn process(harness: HarnessKind) -> anyhow::Result<()> {
         }
     }
 
-    // Reap provisional spans after crashes, older harness releases or missing
-    // lifecycle hooks so the local table cannot grow without bound. Cheap single
-    // DELETE; best-effort so it never disrupts the hook.
-    let cutoff = now_nanos().saturating_sub(OPEN_SPAN_TTL_NANOS);
-    match store.reap_open_spans(cutoff) {
-        Ok(n) if n > 0 => tracing::info!(reaped = n, "reaped stale open spans"),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(error = %e, "open-span reap failed"),
-    }
+    // Provisional spans whose close never arrives stay in `open_spans`: one
+    // small row each, so a close that arrives days later still has its start.
 
     // Terminal events flush unconditionally so the last spans always ship;
     // other events throttle (skip the spawn if an exporter is already running).

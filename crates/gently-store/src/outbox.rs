@@ -54,17 +54,6 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-
-    /// Drop oldest rows beyond `cap`, returning how many were dropped.
-    pub fn outbox_trim(&self, cap: usize) -> Result<usize> {
-        let dropped = self.conn.execute(
-            "DELETE FROM outbox WHERE id IN (
-               SELECT id FROM outbox ORDER BY id DESC LIMIT -1 OFFSET ?1
-             )",
-            rusqlite::params![cap as i64],
-        )?;
-        Ok(dropped)
-    }
 }
 
 #[cfg(test)]
@@ -102,19 +91,5 @@ mod tests {
             .collect();
         s.outbox_bump_attempts(&ids).unwrap();
         assert_eq!(s.outbox_len().unwrap(), 1);
-    }
-
-    #[test]
-    fn trim_drops_oldest_beyond_cap() {
-        let (_d, s) = store();
-        for i in 0..10 {
-            s.outbox_enqueue(&format!("{{\"n\":{i}}}")).unwrap();
-        }
-        let dropped = s.outbox_trim(4).unwrap();
-        assert_eq!(dropped, 6);
-        assert_eq!(s.outbox_len().unwrap(), 4);
-        // the 4 NEWEST survive
-        let remaining = s.outbox_take_batch(10).unwrap();
-        assert!(remaining[0].1.contains("\"n\":6"));
     }
 }

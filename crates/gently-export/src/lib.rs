@@ -2,10 +2,9 @@
 //!
 //! The exporter sends queued OTLP envelopes to the collector, including any
 //! provisional spans. Failed retryable sends leave rows queued for a later drain.
-//! By default a drain keeps every queued row; only an explicit
-//! [`Retention::DiscardOldest`] trims history, and it does so before delivery,
-//! so an outage then loses data. Queueing and delivery do not prove capture
-//! completeness. Delivery uses the Worker's tenant/span upsert with immutable
+//! A drain never discards queued history: a row leaves the outbox only once the
+//! collector has acknowledged it, or into quarantine where it is retained.
+//! Queueing and delivery do not prove capture completeness. Delivery uses the Worker's tenant/span upsert with immutable
 //! source-device ownership.
 
 mod http2;
@@ -67,16 +66,6 @@ impl ExportError {
     }
 }
 
-/// What a drain may do with queued history before delivery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Retention {
-    /// Keep every queued envelope. Storage grows during an outage.
-    Preserve,
-    /// Permanently drop the oldest envelopes above `cap` before each drain,
-    /// even if the delivery that follows fails.
-    DiscardOldest { cap: usize },
-}
-
 /// A pluggable wire transport for OTLP batches. The HTTP/2 implementation ships
 /// today; an HTTP/3 implementation can be added behind this trait without
 /// touching the drain loop.
@@ -90,20 +79,15 @@ pub trait Transport {
 
 /// Drain the outbox into `transport` until it is empty or a batch fails.
 ///
-/// Returns the number of spans successfully delivered. Applies `retention`
-/// first: [`Retention::Preserve`] keeps every row, while
-/// [`Retention::DiscardOldest`] trims to its cap and logs any drops (queue
-/// length can exceed the cap between drains). Coalesces up to `batch_size`
+/// Returns the number of spans successfully delivered. Every queued row is kept
+/// until delivered; storage grows during an outage. Coalesces up to `batch_size`
 /// envelopes per wire request, with a 1 MiB aggregation limit. A larger
 /// individual envelope is sent alone.
 pub async fn drain<T: Transport>(
     store: &Store,
     transport: &T,
-    retention: Retention,
     batch_size: usize,
 ) -> Result<usize, ExportError> {
-    apply_retention(store, retention)?;
-
     let mut delivered = 0usize;
     loop {
         let stored = store.outbox_take_batch(batch_size)?;
@@ -187,23 +171,6 @@ pub async fn drain<T: Transport>(
     Ok(delivered)
 }
 
-fn apply_retention(store: &Store, retention: Retention) -> Result<(), ExportError> {
-    match retention {
-        Retention::Preserve => Ok(()),
-        Retention::DiscardOldest { cap } => {
-            let dropped = store.outbox_trim(cap)?;
-            if dropped > 0 {
-                tracing::warn!(
-                    dropped,
-                    cap,
-                    "retention discarded oldest envelopes above cap"
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
 /// Merge parsed envelopes and count the actual spans in the serialized request.
 fn coalesce(batch: &[PendingEnvelope]) -> (Vec<u8>, usize) {
     let merged = OtlpRequest::merge(batch.iter().map(|row| row.request.clone()).collect());
@@ -280,7 +247,7 @@ mod tests {
             fail_n: 0,
             spans_received: AtomicUsize::new(0),
         };
-        assert_eq!(drain(&s, &t, Retention::Preserve, 512).await.unwrap(), 5);
+        assert_eq!(drain(&s, &t, 512).await.unwrap(), 5);
         assert_eq!(t.spans_received.load(Ordering::SeqCst), 5);
         assert_eq!(t.calls.load(Ordering::SeqCst), 1);
         assert_eq!(s.outbox_len().unwrap(), 0);
@@ -299,12 +266,7 @@ mod tests {
             fail_n: 0,
             spans_received: AtomicUsize::new(0),
         };
-        assert_eq!(
-            drain(&store, &transport, Retention::Preserve, 512)
-                .await
-                .unwrap(),
-            3
-        );
+        assert_eq!(drain(&store, &transport, 512).await.unwrap(), 3);
         assert_eq!(store.outbox_len().unwrap(), 0);
         assert_eq!(store.quarantine_len().unwrap(), 1);
         assert_eq!(transport.spans_received.load(Ordering::SeqCst), 3);
@@ -332,12 +294,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             largest_body: AtomicUsize::new(0),
         };
-        assert_eq!(
-            drain(&store, &transport, Retention::Preserve, 512)
-                .await
-                .unwrap(),
-            2
-        );
+        assert_eq!(drain(&store, &transport, 512).await.unwrap(), 2);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
         assert!(transport.largest_body.load(Ordering::SeqCst) <= 1024 * 1024);
         assert_eq!(store.outbox_len().unwrap(), 0);
@@ -362,7 +319,7 @@ mod tests {
             calls: AtomicUsize::new(0),
         };
         assert!(matches!(
-            drain(&s, &t, Retention::Preserve, 512).await,
+            drain(&s, &t, 512).await,
             Err(ExportError::Authentication(401))
         ));
         assert_eq!(t.calls.load(Ordering::SeqCst), 1);
@@ -398,9 +355,7 @@ mod tests {
 
         // One batch contains the poison span -> drain bisects, quarantines it,
         // and delivers the two good spans, returning Ok (not an error).
-        let delivered = drain(&s, &PoisonRejector(400), Retention::Preserve, 512)
-            .await
-            .unwrap();
+        let delivered = drain(&s, &PoisonRejector(400), 512).await.unwrap();
         assert_eq!(delivered, 2);
         assert_eq!(s.outbox_len().unwrap(), 0, "queue drained");
         assert_eq!(s.quarantine_len().unwrap(), 1, "poison span quarantined");
@@ -410,12 +365,7 @@ mod tests {
     async fn rejected_multispan_envelope_is_retained_as_one_quarantine_item() {
         let (_directory, store) = store();
         enqueue_envelope(&store, &["good1", "poison", "good2"]);
-        assert_eq!(
-            drain(&store, &PoisonRejector(400), Retention::Preserve, 512)
-                .await
-                .unwrap(),
-            0
-        );
+        assert_eq!(drain(&store, &PoisonRejector(400), 512).await.unwrap(), 0);
         assert_eq!(store.outbox_len().unwrap(), 0);
         assert_eq!(store.quarantine_len().unwrap(), 1);
     }
@@ -433,13 +383,13 @@ mod tests {
         };
 
         // first two drains fail -> rows survive for a later retry
-        assert!(drain(&s, &t, Retention::Preserve, 512).await.is_err());
+        assert!(drain(&s, &t, 512).await.is_err());
         assert_eq!(s.outbox_len().unwrap(), 2);
-        assert!(drain(&s, &t, Retention::Preserve, 512).await.is_err());
+        assert!(drain(&s, &t, 512).await.is_err());
         assert_eq!(s.outbox_len().unwrap(), 2);
 
         // third drain succeeds -> rows gone, 2 spans delivered in one batch
-        let delivered = drain(&s, &t, Retention::Preserve, 512).await.unwrap();
+        let delivered = drain(&s, &t, 512).await.unwrap();
         assert_eq!(delivered, 2);
         assert_eq!(s.outbox_len().unwrap(), 0);
         assert_eq!(t.spans_received.load(Ordering::SeqCst), 2);
@@ -453,12 +403,7 @@ mod tests {
             .unwrap();
         enqueue_span(&store, "poison");
         enqueue_span(&store, "good");
-        assert_eq!(
-            drain(&store, &PoisonRejector(413), Retention::Preserve, 512)
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(drain(&store, &PoisonRejector(413), 512).await.unwrap(), 1);
         let reasons: Vec<_> = store
             .quarantine_summaries(0, 10)
             .unwrap()
@@ -475,23 +420,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preserve_keeps_history_and_discard_trims_before_failed_delivery() {
-        for (retention, expected) in [
-            (Retention::Preserve, 3),
-            (Retention::DiscardOldest { cap: 1 }, 1),
-        ] {
-            let (_directory, store) = store();
-            for key in ["one", "two", "three"] {
-                enqueue_span(&store, key);
-            }
-            let transport = AuthenticationRejector {
-                calls: AtomicUsize::new(0),
-            };
-            assert!(matches!(
-                drain(&store, &transport, retention, 512).await,
-                Err(ExportError::Authentication(401))
-            ));
-            assert_eq!(store.outbox_len().unwrap(), expected, "{retention:?}");
+    async fn failed_delivery_keeps_every_queued_row() {
+        let (_directory, store) = store();
+        for key in ["one", "two", "three"] {
+            enqueue_span(&store, key);
         }
+        let transport = AuthenticationRejector {
+            calls: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            drain(&store, &transport, 512).await,
+            Err(ExportError::Authentication(401))
+        ));
+        assert_eq!(store.outbox_len().unwrap(), 3);
     }
 }

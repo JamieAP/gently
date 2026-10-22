@@ -202,7 +202,6 @@ mod tests {
             read_token: "synthetic-read-value".into(),
             state_dir: "/tmp/state with 'quotes'".into(),
             prefer_quic: false,
-            outbox_cap: 1,
             export_batch: 1,
             export_timeout_secs: 1,
             query_timeout_secs: 1,
