@@ -10,6 +10,18 @@ use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
 use jaq_json::{read, write, Val};
 use serde_json::Value;
 
+/// Native filters with effects outside the filter's output. `env` would expose
+/// the process environment (including credentials), `halt` would end the MCP
+/// server, and the logging hooks would copy (possibly decrypted) values into
+/// process logs. The standard library's `debug`, `stderr` and `halt` reach them
+/// through these names, so `STUBS` redefines the hooks; `env` stays undefined.
+const WITHHELD_NATIVES: &[&str] = &["env", "halt", "debug_empty", "stderr_empty"];
+const STUBS: &str = r#"
+    def debug_empty: empty;
+    def stderr_empty: empty;
+    def halt($exit_code): error("halt is not available");
+"#;
+
 pub fn apply(payload: Value, jq: Option<&str>) -> Result<Value> {
     let Some(program) = jq.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(payload);
@@ -22,20 +34,14 @@ pub fn apply(payload: Value, jq: Option<&str>) -> Result<Value> {
         path: (),
     };
 
-    let local_defs = jaq_core::load::parse(
-        r#"
-        def null: [][0];
-        def keys: keys_unsorted | sort;
-        def isboolean: . == true or . == false;
-        def isnumber: . > true and . < "";
-        def max: reduce max_by_or_empty(.) as $x (null; $x);
-        "#,
-        |p| p.defs(),
-    )
-    .expect("valid jq defs");
-    let defs = jaq_core::defs().chain(local_defs).chain(jaq_json::defs());
+    let stubs = jaq_core::load::parse(STUBS, |p| p.defs()).expect("valid jq defs");
+    let defs = jaq_core::defs()
+        .chain(stubs)
+        .chain(jaq_std::defs())
+        .chain(jaq_json::defs());
     let funs = jaq_core::funs()
         .chain(jaq_std::base_funs())
+        .chain(jaq_std::extra_funs().filter(|(name, ..)| !WITHHELD_NATIVES.contains(name)))
         .chain(jaq_json::funs());
     let loader = Loader::new(defs);
     let arena = Arena::default();
@@ -115,9 +121,50 @@ mod tests {
     }
 
     #[test]
-    fn environment_access_is_not_available() {
-        let err = apply(json!({}), Some("env")).unwrap_err().to_string();
+    fn standard_library_filters_are_available() {
+        let rows = json!([
+            {"harness": "codex", "span_count": 3},
+            {"harness": "claude-code", "span_count": 1},
+            {"harness": "codex", "span_count": 2}
+        ]);
+        for (filter, expected) in [
+            ("type", json!("array")),
+            ("map(.harness) | unique", json!(["claude-code", "codex"])),
+            ("map(.span_count) | add", json!(6)),
+            ("map(.span_count) | min", json!(1)),
+            ("max_by(.span_count).span_count", json!(3)),
+            (
+                "map(select(.harness | test(\"^claude\"))) | length",
+                json!(1),
+            ),
+            ("group_by(.harness) | map(length)", json!([1, 2])),
+            ("null", json!(null)),
+        ] {
+            assert_eq!(
+                apply(rows.clone(), Some(filter)).unwrap(),
+                expected,
+                "{filter}"
+            );
+        }
+    }
 
-        assert!(err.contains("jq compile failed"));
+    #[test]
+    fn environment_access_is_not_available() {
+        for filter in ["env", "$ENV"] {
+            let err = apply(json!({}), Some(filter)).unwrap_err().to_string();
+
+            assert!(err.contains("jq compile failed"), "{filter}: {err}");
+        }
+    }
+
+    #[test]
+    fn effectful_filters_are_inert() {
+        assert_eq!(apply(json!(1), Some("debug")).unwrap(), json!(1));
+        assert_eq!(apply(json!(1), Some("stderr")).unwrap(), json!(1));
+        for filter in ["halt", "halt_error", "halt_error(0)"] {
+            let err = apply(json!(1), Some(filter)).unwrap_err().to_string();
+
+            assert!(err.contains("jq execution failed"), "{filter}: {err}");
+        }
     }
 }

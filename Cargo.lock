@@ -1033,6 +1033,7 @@ name = "gently-raw"
 version = "1.0.0"
 dependencies = [
  "age",
+ "age-core",
  "base64",
  "blake3",
  "ed25519-dalek",

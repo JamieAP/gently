@@ -17,15 +17,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 mod private_prompt;
+mod se_plugin;
 pub use private_prompt::prompt_reader_passphrase;
 
 pub const VERSION: u32 = 1;
@@ -37,7 +34,7 @@ const READER_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/s
 const MANIFEST_DOMAIN: &[u8] = b"gently.recipient-manifest.v1\0";
 pub struct ReaderIdentities {
     native: Vec<Box<dyn age::Identity + Send + Sync>>,
-    external: Option<ExternalReader>,
+    external: Option<se_plugin::Plugin>,
 }
 impl ReaderIdentities {
     pub fn from_native(identities: Vec<DeviceIdentity>) -> Self {
@@ -46,10 +43,6 @@ impl ReaderIdentities {
             external: None,
         }
     }
-}
-struct ExternalReader {
-    executable: PathBuf,
-    identity_path: PathBuf,
 }
 fn trusted_binary_path(path: &Path) -> bool {
     use std::path::Component;
@@ -60,10 +53,7 @@ fn trusted_binary_path(path: &Path) -> bool {
     {
         return false;
     }
-    if !matches!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some("age" | "rage" | "age-plugin-se")
-    ) {
+    if path.file_name().and_then(|name| name.to_str()) != Some("age-plugin-se") {
         return false;
     }
     READER_PATH
@@ -73,126 +63,22 @@ fn trusted_binary_path(path: &Path) -> bool {
         || path.starts_with("/usr/local/Cellar")
 }
 
-fn trusted_program(names: &[&str]) -> Result<PathBuf> {
-    for name in names {
-        for directory in READER_PATH.split(':') {
-            let candidate = Path::new(directory).join(name);
-            if candidate.is_file() {
-                let canonical = candidate.canonicalize()?;
-                if !trusted_binary_path(&canonical) {
-                    return Err(Error::Invalid(
-                        "age reader or plugin resolves outside trusted installation directories",
-                    ));
-                }
-                return Ok(canonical);
+fn trusted_program(name: &str) -> Result<PathBuf> {
+    for directory in READER_PATH.split(':') {
+        let candidate = Path::new(directory).join(name);
+        if candidate.is_file() {
+            let canonical = candidate.canonicalize()?;
+            if !trusted_binary_path(&canonical) {
+                return Err(Error::Invalid(
+                    "secure enclave plugin resolves outside trusted installation directories",
+                ));
             }
+            return Ok(canonical);
         }
     }
     Err(Error::Invalid(
-        "install age or rage and age-plugin-se in a system or Homebrew bin directory",
+        "install age-plugin-se in a system or Homebrew bin directory",
     ))
-}
-
-fn decrypt_external(
-    external: &ExternalReader,
-    ciphertext: &[u8],
-    max_bytes: usize,
-    timeout: Duration,
-) -> Result<Zeroizing<Vec<u8>>> {
-    let mut command = Command::new(&external.executable);
-    command
-        .args(["--decrypt", "--identity"])
-        .arg(&external.identity_path)
-        .env_clear()
-        .env("PATH", READER_PATH)
-        .env("LC_ALL", "C")
-        .current_dir("/")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // The hardware plugin uses its own native user-presence dialog. No secret
-    // environment or AGEDEBUG protocol logging is forwarded to the child.
-    if let Some(home) = std::env::var_os("HOME") {
-        if Path::new(&home).is_absolute() {
-            command.env("HOME", home);
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|_| Error::Crypto("could not start trusted age reader"))?;
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or(Error::Crypto("reader input pipe unavailable"))?;
-    let output = child
-        .stdout
-        .take()
-        .ok_or(Error::Crypto("reader output pipe unavailable"))?;
-    let ciphertext = ciphertext.to_vec();
-    let writer = std::thread::spawn(move || input.write_all(&ciphertext));
-    let overflow = Arc::new(AtomicBool::new(false));
-    let overflow_signal = Arc::clone(&overflow);
-    let reader = std::thread::spawn(move || {
-        let mut plaintext = Zeroizing::new(Vec::new());
-        output
-            .take(max_bytes as u64 + 1)
-            .read_to_end(&mut plaintext)?;
-        if plaintext.len() > max_bytes {
-            overflow_signal.store(true, Ordering::Release);
-        }
-        Ok::<_, std::io::Error>(plaintext)
-    });
-    let deadline = Instant::now() + timeout;
-    let mut parent_status = None;
-    let status = loop {
-        if overflow.load(Ordering::Acquire) {
-            kill_reader(&mut child);
-            break Err(Error::Oversized("decrypted data"));
-        }
-        if parent_status.is_none() {
-            match child.try_wait() {
-                Ok(status) => parent_status = status,
-                Err(_) => {
-                    kill_reader(&mut child);
-                    break Err(Error::Crypto("trusted age reader failed"));
-                }
-            }
-        }
-        // A plugin or other descendant can hold either pipe after the CLI has
-        // exited. Keep the deadline active until the threads have both stopped.
-        if writer.is_finished() && reader.is_finished() {
-            if let Some(status) = parent_status {
-                break Ok(status);
-            }
-        }
-        if Instant::now() >= deadline {
-            kill_reader(&mut child);
-            break Err(Error::Crypto("trusted age reader timed out"));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let write_result = writer
-        .join()
-        .map_err(|_| Error::Crypto("reader input failed"));
-    let read_result = reader
-        .join()
-        .map_err(|_| Error::Crypto("reader output failed"));
-    if !status?.success() {
-        return Err(Error::Crypto(
-            "trusted age reader could not decrypt ciphertext",
-        ));
-    }
-    write_result?.map_err(|_| Error::Crypto("reader input failed"))?;
-    let plaintext = read_result?.map_err(|_| Error::Crypto("reader output failed"))?;
-    if plaintext.len() > max_bytes {
-        return Err(Error::Oversized("decrypted data"));
-    }
-    Ok(plaintext)
 }
 
 fn kill_reader(child: &mut std::process::Child) {
@@ -462,7 +348,29 @@ pub fn open(
         ));
     }
     let bytes = decrypt_bytes(&object.ciphertext_b64, identities, MAX_PLAINTEXT_BYTES)?;
-    let payload: RawPayload = serde_json::from_slice(&bytes)
+    authenticated_payload(&bytes, expected)
+}
+
+/// Open each object against its own context in one decryption batch, so a
+/// hardware reader asks for user presence once per call, not once per object.
+pub fn open_all(objects: &[&RawObject], identities: &ReaderIdentities) -> Result<Vec<RawPayload>> {
+    for object in objects {
+        object.validate()?;
+        validate_context(&object.context)?;
+    }
+    let ciphertexts: Vec<&str> = objects
+        .iter()
+        .map(|object| object.ciphertext_b64.as_str())
+        .collect();
+    decrypt_all(&ciphertexts, identities, MAX_PLAINTEXT_BYTES)?
+        .iter()
+        .zip(objects)
+        .map(|(bytes, object)| authenticated_payload(bytes, &object.context))
+        .collect()
+}
+
+fn authenticated_payload(bytes: &[u8], expected: &RawContext) -> Result<RawPayload> {
+    let payload: RawPayload = serde_json::from_slice(bytes)
         .map_err(|_| Error::Invalid("decrypted raw payload is invalid"))?;
     validate_payload(&payload)?;
     if &payload.context != expected {
@@ -498,22 +406,101 @@ pub fn decrypt_bytes(
     identities: &ReaderIdentities,
     max_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    decrypt_all(&[ciphertext_b64], identities, max_bytes)?
+        .pop()
+        .ok_or(Error::Crypto("reader could not decrypt ciphertext"))
+}
+
+/// All-or-nothing batch decryption. A Secure Enclave reader unwraps every file
+/// key in one plugin session; payloads are then authenticated natively.
+pub fn decrypt_all(
+    ciphertexts_b64: &[&str],
+    identities: &ReaderIdentities,
+    max_bytes: usize,
+) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     if max_bytes > MAX_PLAINTEXT_BYTES {
         return Err(Error::Invalid("decryption limit exceeds supported maximum"));
     }
-    let bytes = decode_ciphertext(ciphertext_b64)?;
-    let decryptor = age::Decryptor::new(bytes.as_slice())
-        .map_err(|_| Error::Crypto("invalid age ciphertext"))?;
+    let ciphertexts = ciphertexts_b64
+        .iter()
+        .map(|ciphertext| decode_ciphertext(ciphertext))
+        .collect::<Result<Vec<_>>>()?;
+    let native = |bytes: &[u8]| {
+        decrypt_with(
+            bytes,
+            identities.native.iter().map(|i| &**i as &dyn age::Identity),
+            max_bytes,
+        )
+    };
+    let Some(plugin) = &identities.external else {
+        return ciphertexts.iter().map(|bytes| native(bytes)).collect();
+    };
+    // Software identities in the same file need no prompt; only what they
+    // cannot open goes to the enclave. An oversized payload fails the batch
+    // here: the enclave would unwrap the same key and hit the same limit.
+    let mut plaintexts: Vec<Option<Zeroizing<Vec<u8>>>> = ciphertexts
+        .iter()
+        .map(|bytes| match identities.native.is_empty() {
+            true => Ok(None),
+            false => match native(bytes) {
+                Ok(plaintext) => Ok(Some(plaintext)),
+                Err(Error::Oversized(what)) => Err(Error::Oversized(what)),
+                Err(_) => Ok(None),
+            },
+        })
+        .collect::<Result<_>>()?;
+    let pending: Vec<usize> = (0..ciphertexts.len())
+        .filter(|&index| plaintexts[index].is_none())
+        .collect();
+    if !pending.is_empty() {
+        let headers = pending
+            .iter()
+            .map(|&index| header_stanzas(&ciphertexts[index]))
+            .collect::<Result<Vec<_>>>()?;
+        let keys = se_plugin::unwrap_file_keys(
+            plugin,
+            &headers,
+            se_plugin::session_timeout(headers.len()),
+        )?;
+        for (&index, key) in pending.iter().zip(&keys) {
+            plaintexts[index] = Some(decrypt_with(
+                &ciphertexts[index],
+                std::iter::once(key as &dyn age::Identity),
+                max_bytes,
+            )?);
+        }
+    }
+    plaintexts
+        .into_iter()
+        .map(|plaintext| plaintext.ok_or(Error::Crypto("reader could not decrypt ciphertext")))
+        .collect()
+}
+
+fn decryptor(bytes: &[u8]) -> Result<age::Decryptor<&[u8]>> {
+    let decryptor =
+        age::Decryptor::new(bytes).map_err(|_| Error::Crypto("invalid age ciphertext"))?;
     if decryptor.is_scrypt() {
         return Err(Error::Invalid(
             "encrypted data requires enrolled public recipients",
         ));
     }
-    if let Some(external) = &identities.external {
-        return decrypt_external(external, &bytes, max_bytes, Duration::from_secs(60));
-    }
-    let reader = decryptor
-        .decrypt(identities.native.iter().map(|i| &**i as &dyn age::Identity))
+    Ok(decryptor)
+}
+
+fn header_stanzas(bytes: &[u8]) -> Result<Vec<age_core::format::Stanza>> {
+    let recorder = se_plugin::StanzaRecorder::default();
+    // The recorder never yields a key, so this always fails after the header.
+    let _ = decryptor(bytes)?.decrypt(std::iter::once(&recorder as &dyn age::Identity));
+    recorder.into_stanzas()
+}
+
+fn decrypt_with<'a>(
+    bytes: &[u8],
+    identities: impl Iterator<Item = &'a dyn age::Identity>,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let reader = decryptor(bytes)?
+        .decrypt(identities)
         .map_err(|_| Error::Crypto("reader could not decrypt ciphertext"))?;
     let mut output = Zeroizing::new(Vec::new());
     reader
@@ -528,9 +515,9 @@ pub fn decrypt_bytes(
 
 /// Explicit reader-only operation. Software identities require a private
 /// terminal; no PINENTRY_PROGRAM or inherited-PATH program is used. Secure
-/// Enclave identities use a trusted age child
-/// with a clean environment and the plugin's normal
-/// biometric dialog. Returned identities stay in this reader process's memory.
+/// Enclave identities use a trusted plugin child with a clean environment and
+/// the plugin's normal biometric dialog, once per decryption batch. Returned
+/// identities stay in this reader process's memory.
 pub fn load_identities(path: &Path) -> Result<ReaderIdentities> {
     load_identities_with_callbacks(path, PrivateTerminalCallbacks)
 }
@@ -586,7 +573,7 @@ fn load_identities_with_callbacks<C: age::Callbacks>(
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| Error::Invalid("invalid reader identity encoding"))?;
         let mut native: Vec<Box<dyn age::Identity + Send + Sync>> = Vec::new();
-        let mut hardware = false;
+        let mut hardware = Vec::new();
         for line in text
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -599,19 +586,17 @@ fn load_identities_with_callbacks<C: age::Callbacks>(
                         "only enrolled Secure Enclave plugins are supported",
                     ));
                 }
-                hardware = true;
+                hardware.push(Zeroizing::new(line.to_string()));
             } else {
                 return Err(Error::Invalid("reader file contains non-identity data"));
             }
         }
-        if hardware {
-            let executable = trusted_program(&["age", "rage"])?;
-            trusted_program(&["age-plugin-se"])?;
+        if !hardware.is_empty() {
             return Ok(ReaderIdentities {
-                native: Vec::new(),
-                external: Some(ExternalReader {
-                    executable,
-                    identity_path: path.canonicalize()?,
+                native,
+                external: Some(se_plugin::Plugin {
+                    program: trusted_program("age-plugin-se")?,
+                    identities: hardware,
                 }),
             });
         }

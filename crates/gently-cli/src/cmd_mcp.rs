@@ -745,8 +745,8 @@ mod schema_tests {
     fn reader_failures_name_the_reader_not_the_collector() {
         use crate::query_client::QueryFailure;
         for reason in [
-            "trusted age reader timed out",
-            "trusted age reader failed",
+            "secure enclave reader timed out",
+            "secure enclave reader failed",
             "no matching reader identity",
         ] {
             let error = anyhow::Error::new(gently_raw::Error::Crypto(reason))

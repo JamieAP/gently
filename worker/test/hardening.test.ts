@@ -55,6 +55,33 @@ it("limits authenticated read and ingest separately and fails closed on limiter 
   expect(await failed.text()).not.toContain("sensitive");
 });
 
+it("reports D1 plan limits as retryable storage outages and other faults without detail", async () => {
+  const failing = (message: string) => {
+    const fail = () => { throw new Error(message); };
+    return configured({ GENTLY_HOSTS: JSON.stringify([host({ capabilities: ["ingest"] })]), DB: { prepare: fail, batch: fail } });
+  };
+  const ingest = () => new Request("https://fixture/v1/traces?tenant_id=personal", {
+    method: "POST", headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: [{
+      traceId: "44444444444444444444444444444444", spanId: "4444444444444444", name: "session", startTimeUnixNano: "1700000000000000000",
+    }] }] }] }),
+  });
+  vi.spyOn(console, "error").mockImplementation(() => {});
+
+  const daily = await worker.fetch(ingest(), failing(
+    "D1_ERROR: Your account has exceeded D1's free tier daily row write limit. Upgrade to a paid plan or wait until tomorrow (midnight UTC) to continue."));
+  expect(daily.status).toBe(503);
+  const retryAfter = Number(daily.headers.get("Retry-After"));
+  expect(retryAfter).toBeGreaterThan(0);
+  expect(retryAfter).toBeLessThanOrEqual(86_400);
+  expect((await worker.fetch(ingest(), failing("D1_ERROR: Exceeded maximum DB size"))).status).toBe(507);
+
+  const other = await worker.fetch(ingest(), failing("sensitive backend diagnostic"));
+  expect(other.status).toBe(500);
+  expect(await other.text()).not.toContain("sensitive");
+  vi.restoreAllMocks();
+});
+
 it("fails closed if required production limiters are missing", async () => {
   expect((await worker.fetch(request(), configured({ REQUIRE_RATE_LIMITS: "true" }))).status).toBe(503);
 });
