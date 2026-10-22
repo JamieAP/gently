@@ -17,6 +17,11 @@ pub enum StateCommand {
     },
     /// Restore into missing state.db; stop Gently first. Never replaces state.
     Restore { path: PathBuf },
+    /// Rebuild state.db to reclaim free space and enable incremental
+    /// auto-vacuum on databases created by older versions. Stop agents and the
+    /// exporter first: it blocks hook writes for the duration and needs free
+    /// disk about the size of the database.
+    Compact,
 }
 pub fn run(command: StateCommand) -> Result<()> {
     let cfg = Config::load()?;
@@ -37,7 +42,36 @@ pub fn run(command: StateCommand) -> Result<()> {
             Store::restore_backup(&path, &cfg.state_db(), &cfg.tenant_id, &cfg.device_id)?;
             println!("Restored encrypted state for the configured namespace; verify policy and gently status before restarting.");
         }
+        StateCommand::Compact => compact(&cfg)?,
     }
+    Ok(())
+}
+
+/// Full VACUUM blocks every writer, so it is never implicit. Holding the
+/// exporter lock keeps `export --watch` from running underneath it.
+fn compact(cfg: &Config) -> Result<()> {
+    use fs4::fs_std::FileExt;
+    ensure!(
+        cfg.state_db().exists(),
+        "no local state database to compact"
+    );
+    let lock_path = cfg.runtime_dir().join("export.lock");
+    let lock = gently_store::private_fs::open_private_file(&lock_path, false)?;
+    ensure!(
+        lock.try_lock_exclusive().is_ok(),
+        "an exporter is running; stop it before compacting"
+    );
+    let store = Store::open(&cfg.state_db())?;
+    let before = store.storage_stats()?;
+    store.compact()?;
+    let after = store.storage_stats()?;
+    let _ = FileExt::unlock(&lock);
+    println!(
+        "Compacted state database: {} -> {} bytes (auto_vacuum {}).",
+        before.file_bytes,
+        after.file_bytes,
+        after.auto_vacuum.label()
+    );
     Ok(())
 }
 

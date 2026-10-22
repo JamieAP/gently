@@ -20,6 +20,7 @@ pub fn run(json: bool) -> Result<()> {
     let h = store.health_snapshot()?;
     let raw = store.raw_objects_stats(&cfg.tenant_id)?;
     let capture = store.capture_snapshot()?;
+    let disk = store.storage_stats()?;
     let policy = crate::local_raw::policy_health(&cfg);
     let expires = policy.expires();
     let last_outcome = capture.last_outcome.map(|v| v.label());
@@ -59,7 +60,9 @@ pub fn run(json: bool) -> Result<()> {
                     "quarantined": raw.quarantined_objects,
                     "quarantined_bytes": raw.quarantined_bytes,
                     "last_rejection_status": raw.last_rejection_status,
-                    "budget_bytes": null}
+                    "budget_bytes": null, "retention": "keep_forever"},
+                "database": {"file_bytes": disk.file_bytes, "free_bytes": disk.free_bytes,
+                    "auto_vacuum": disk.auto_vacuum.label()}
             })
         );
         return Ok(());
@@ -123,6 +126,18 @@ pub fn run(json: bool) -> Result<()> {
         ),
     ]);
     t.add_row(vec![Cell::new("raw_budget_bytes"), Cell::new("unlimited")]);
+    t.add_row(vec![Cell::new("raw_retention"), Cell::new("keep forever")]);
+    t.add_row(vec![Cell::new("db_bytes"), Cell::new(disk.file_bytes)]);
+    t.add_row(vec![Cell::new("db_free_bytes"), Cell::new(disk.free_bytes)]);
+    t.add_row(vec![
+        Cell::new("db_auto_vacuum"),
+        Cell::new(match disk.auto_vacuum {
+            gently_store::AutoVacuum::None if disk.free_bytes > 0 => {
+                "none (run `gently state compact` to reclaim)".to_string()
+            }
+            mode => mode.label().to_string(),
+        }),
+    ]);
     t.add_row(vec![
         Cell::new("consecutive_failures"),
         Cell::new(h.consecutive_failures),

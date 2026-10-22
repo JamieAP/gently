@@ -18,12 +18,14 @@ mod outbox;
 pub mod private_fs;
 mod quarantine;
 mod raw_objects;
+mod space;
 
 pub use backup::{recovery_leftovers, remove_recovery_leftovers, Leftover};
 pub use health::{CaptureHealth, CaptureOutcome, Health};
 pub use open_spans::OpenSpan;
 pub use quarantine::{QuarantineReason, QuarantineSummary};
 pub use raw_objects::RawObjectStats;
+pub use space::{AutoVacuum, StorageStats};
 
 use std::path::Path;
 
@@ -86,6 +88,12 @@ impl Store {
         )?;
         if version != SCHEMA_VERSION && (version != 0 || tables != 0) {
             return Err(StoreError::IncompatibleSchema);
+        }
+        if version == 0 && tables == 0 {
+            // Only takes effect before the first table exists. Existing files
+            // keep their mode until an explicit `gently state compact`, since
+            // converting needs a full VACUUM that must not run on a hook path.
+            conn.pragma_update(None, "auto_vacuum", 2)?;
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;

@@ -82,12 +82,28 @@ device_id = "mac-main"
 One hook event queues one envelope, possibly containing several spans. Queue
 caps and batches count envelopes; a tokenless queue can exceed the cap until an
 exporter drains it. Ciphertext retention has no fixed total byte limit and
-never evicts existing objects automatically. Capture continues while local disk
+never evicts or deletes existing objects. Capture continues while local disk
 space is available; inspect `gently status` for storage failures. Per-object
 and reader-resolution limits still apply.
 Rejected raw objects remain encrypted in quarantine and do not block metadata;
 inspect `gently status` and explicitly retry with
 `gently export --retry-raw-quarantine` after correcting the collector issue.
+
+## Local storage and space
+
+Gently never deletes captured traces or raw values: there is no retention
+setting, and the exporter does not prune synced ciphertext. The state database
+only grows. What you can reclaim is SQLite free space, which holds no data.
+
+New databases use `auto_vacuum=INCREMENTAL`, so free pages can be returned to
+the filesystem without rewriting the file. Databases created by earlier versions
+use `auto_vacuum=NONE`; converting one needs a full `VACUUM`, which blocks every
+writer and needs free disk about the size of the database. Gently therefore
+never does it implicitly from a hook or the exporter. `gently status` shows
+`db_bytes`, `db_free_bytes` and `db_auto_vacuum`; to reclaim free pages and
+convert an older database, stop agents and the exporter and run
+`gently state compact` once. It rewrites the file but keeps every row, and it
+refuses to run while an exporter holds the lock.
 
 ## Environment overrides
 
