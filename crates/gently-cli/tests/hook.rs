@@ -32,6 +32,45 @@ fn run_hook_capture(state_dir: &Path, payload: &str, capture: bool) {
         .stdout(predicates::str::is_empty());
 }
 
+fn run_strict_capture(state_dir: &Path, payload: &str) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("gently")
+        .unwrap()
+        .arg("capture")
+        .arg("--harness")
+        .arg("codex")
+        .env("GENTLY_STATE_DIR", state_dir)
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .env_remove("GENTLY_TOKEN")
+        .env("GENTLY_CAPTURE_RAW_VALUES", "1")
+        .env("GENTLY_RAW_MANIFEST", state_dir.join("manifest.json"))
+        .env("GENTLY_RAW_TRUST", state_dir.join("trust.json"))
+        .env_remove("GENTLY_RAW_IDENTITY")
+        .write_stdin(payload)
+        .assert()
+}
+
+fn run_strict_capture_json(state_dir: &Path, payload: &str) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("gently")
+        .unwrap()
+        .arg("capture")
+        .arg("--harness")
+        .arg("codex")
+        .arg("--json")
+        .env("GENTLY_STATE_DIR", state_dir)
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .env_remove("GENTLY_TOKEN")
+        .env("GENTLY_CAPTURE_RAW_VALUES", "1")
+        .env("GENTLY_RAW_MANIFEST", state_dir.join("manifest.json"))
+        .env("GENTLY_RAW_TRUST", state_dir.join("trust.json"))
+        .env_remove("GENTLY_RAW_IDENTITY")
+        .write_stdin(payload)
+        .assert()
+}
+
 fn enrollment(state: &Path) -> DeviceIdentity {
     enrollment_expiry(state, 4_102_444_800)
 }
@@ -64,6 +103,36 @@ fn enrollment_expiry(state: &Path, expires_unix_secs: u64) -> DeviceIdentity {
     .unwrap();
     std::fs::write(state.join("trust.json"), serde_json::to_vec(&pin).unwrap()).unwrap();
     identity
+}
+
+#[test]
+fn strict_capture_json_receipt_matches_committed_encrypted_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    enrollment(dir.path());
+    let payload = r#"{"hook_event_name":"UserPromptSubmit","session_id":"receipt-session","turn_id":"receipt-turn","workspace_id":"personal","role":"capture-host","cwd":"/workspace","prompt":"private receipt fixture"}"#;
+    let output = run_strict_capture_json(dir.path(), payload)
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let receipt: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(receipt["version"], 1);
+    assert_eq!(receipt["captured"], true);
+    assert_eq!(receipt["session_id"], "receipt-session");
+    assert_eq!(receipt["turn_id"], "receipt-turn");
+    assert_eq!(
+        receipt["trace_id"],
+        gently_core::TraceId::from_session("receipt-session").to_hex()
+    );
+    let refs = receipt["raw_refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1);
+    assert!(refs[0].as_str().is_some_and(|value| !value.is_empty()));
+
+    let store = Store::open(&runtime(dir.path()).join("state.db")).unwrap();
+    let queued = store.outbox_take_batch(10).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].1.contains(refs[0].as_str().unwrap()));
+    assert!(!String::from_utf8_lossy(&output).contains("private receipt fixture"));
 }
 
 #[test]
@@ -302,22 +371,55 @@ fn capture_failure_preserves_authenticated_refs_inherited_from_open_tool() {
 }
 
 #[test]
-fn oversized_raw_payload_rolls_back_refs_but_preserves_metadata() {
+fn large_raw_payload_is_chunked_encrypted_and_reassembled() {
     let dir = tempfile::tempdir().unwrap();
-    enrollment(dir.path());
+    let identity = enrollment(dir.path());
     let payload = serde_json::json!({"hook_event_name":"UserPromptSubmit","session_id":"large-fixture","prompt":"large-private-fixture".repeat(20_000)}).to_string();
     run_hook_capture(dir.path(), &payload, true);
     let store = Store::open(&runtime(dir.path()).join("state.db")).unwrap();
-    assert_eq!(store.raw_objects_len().unwrap(), 0);
+    assert!(store.raw_objects_len().unwrap() > 1);
     let queued = store.outbox_take_batch(10).unwrap();
     assert_eq!(queued.len(), 1);
     assert!(queued[0].1.contains("gently.prompt.bytes"));
-    assert!(!queued[0].1.contains(".raw_ref"));
+    assert!(queued[0].1.contains("gently.prompt.raw_ref"));
     assert!(!queued[0].1.contains("large-private-fixture"));
-    assert_eq!(store.capture_snapshot().unwrap().counts["oversized"], 1);
+    assert_eq!(store.capture_snapshot().unwrap().counts["encrypted"], 1);
     let pending = store.open_span_attributes().unwrap();
     assert_eq!(pending.len(), 1);
-    assert!(!pending[0].1.contains(".raw_ref"));
+    assert!(pending[0].1.contains("gently.prompt.raw_ref"));
+
+    let database = rusqlite::Connection::open(runtime(dir.path()).join("state.db")).unwrap();
+    let mut statement = database
+        .prepare("SELECT object_json FROM raw_objects WHERE tenant_id = 'personal'")
+        .unwrap();
+    let objects: Vec<gently_raw::RawObject> = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+        .collect();
+    let refs: Vec<_> = objects.iter().collect();
+    let identities = ReaderIdentities::from_native(vec![identity]);
+    let opened = gently_raw::open_all(&refs, &identities).unwrap();
+    let manifest_index = opened
+        .iter()
+        .position(|value| gently_raw::chunk_manifest(value).unwrap().is_some())
+        .unwrap();
+    let manifest = &opened[manifest_index];
+    let descriptors = gently_raw::chunk_manifest(manifest).unwrap().unwrap();
+    let mut chunk_objects = Vec::new();
+    for descriptor in &descriptors.chunks {
+        let object = objects
+            .iter()
+            .find(|value| value.context.raw_ref == descriptor.raw_ref)
+            .unwrap();
+        chunk_objects.push(object);
+    }
+    let pieces = gently_raw::open_all(&chunk_objects, &identities).unwrap();
+    let assembled = gently_raw::assemble_chunked(manifest, &pieces).unwrap();
+    assert_eq!(
+        assembled.fields["gently.prompt"],
+        "large-private-fixture".repeat(20_000)
+    );
 }
 
 #[test]
@@ -467,6 +569,11 @@ fn tool_invocation_ids_survive_aggregation_without_counting_permission_markers_a
                 Some("invocation-1"),
                 "{harness}: aggregate must expose its invocation ID"
             );
+            assert_eq!(
+                attrs(tool).get("gently.turn_id").map(String::as_str),
+                Some("p"),
+                "{harness}: tool spans are stamped with their turn"
+            );
         }
         assert_eq!(tools[0]["spanId"], tools[1]["spanId"]);
         let permission = spans
@@ -487,6 +594,11 @@ fn tool_invocation_ids_survive_aggregation_without_counting_permission_markers_a
             Some("invocation-1")
         );
         assert!(metadata.contains_key("gently.tool_input.bytes"));
+        assert_eq!(
+            metadata.get("gently.turn_id").map(String::as_str),
+            Some("p"),
+            "{harness}: receipts are stamped with the turn"
+        );
         assert!(!envelopes
             .iter()
             .any(|(_, body)| body.contains("private command")));
@@ -678,6 +790,39 @@ fn missing_policy_is_observable_while_disabled_capture_is_healthy() {
         health.last_outcome,
         Some(gently_store::CaptureOutcome::MetadataOnly)
     );
+}
+
+#[test]
+fn strict_supervisor_capture_failure_is_persisted_for_completeness() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = run_strict_capture(
+        dir.path(),
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"strict-fail","cwd":"/workspace","workspace_id":"personal","role":"capture-host","prompt":"synthetic failure fixture"}"#,
+    );
+    failed
+        .failure()
+        .stderr(predicates::str::contains("encrypted raw policy"));
+
+    let store = Store::open(&runtime(dir.path()).join("state.db")).unwrap();
+    assert_eq!(store.outbox_len().unwrap(), 0);
+    assert_eq!(store.raw_objects_len().unwrap(), 0);
+    let health = store.capture_snapshot().unwrap();
+    assert_eq!(health.counts["policy_unavailable"], 1);
+    assert_eq!(health.counts["encrypted"], 0);
+    assert_eq!(
+        health.last_outcome,
+        Some(gently_store::CaptureOutcome::PolicyUnavailable)
+    );
+
+    let oversized = format!("{{\"fixture\":\"{}\"}}", "x".repeat(8 * 1024 * 1024));
+    run_strict_capture(dir.path(), &oversized)
+        .failure()
+        .stderr(predicates::str::contains("8 MiB limit"));
+    let store = Store::open(&runtime(dir.path()).join("state.db")).unwrap();
+    let health = store.capture_snapshot().unwrap();
+    assert_eq!(health.counts["policy_unavailable"], 1);
+    assert_eq!(health.counts["oversized"], 1);
+    assert_eq!(health.counts["encrypted"], 0);
 }
 
 #[test]

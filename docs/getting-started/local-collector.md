@@ -138,7 +138,11 @@ integration is outside the coding-agent scope.
 
 Gently runtime state defaults to
 `~/.gently/tenants/personal/devices/local/state.db`; local D1 is under
-`worker/.wrangler/state`. Both are ignored by Git. Metadata still includes paths,
+`worker/.wrangler/state`. Both are ignored by Git. Set
+`GENTLY_COLLECTOR_STATE_DIR` to an absolute, normalized path to keep local D1
+elsewhere; the launcher creates it with mode `0700`, requires every component
+to be a real directory you own, and fails closed on a relative path, a
+symlink or a root directory. Metadata still includes paths,
 host information and activity patterns. Optional selected raw fields are
 encrypted before persistence; plaintext full-payload debug capture is removed.
 Disabling capture does not erase

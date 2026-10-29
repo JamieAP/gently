@@ -198,6 +198,14 @@ CREATE TABLE IF NOT EXISTS raw_objects (
   PRIMARY KEY (tenant_id, raw_ref)
 );
 CREATE INDEX IF NOT EXISTS raw_objects_pending ON raw_objects (tenant_id, synced, created_unix_nano);
+CREATE TABLE IF NOT EXISTS raw_object_dependencies (
+  tenant_id TEXT NOT NULL,
+  manifest_ref TEXT NOT NULL,
+  chunk_ref TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, manifest_ref, chunk_ref),
+  UNIQUE (tenant_id, manifest_ref, chunk_index)
+);
 CREATE TABLE IF NOT EXISTS capture_health (
   outcome TEXT PRIMARY KEY,
   count INTEGER NOT NULL,

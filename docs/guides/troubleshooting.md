@@ -28,6 +28,7 @@ authentication.
 | `quarantined` | Envelopes rejected or malformed during export; they are no longer in the active queue. |
 | `raw_bytes`, `raw_budget_bytes` | Encoded ciphertext storage use and `unlimited` total retention (`budget_bytes: null` in JSON); SQLite overhead is additional. Check available disk space if writes fail. |
 | `raw_pending`, `raw_pending_bytes` | Ciphertext objects and bytes not yet acknowledged by the collector. |
+| `raw_delivered`, `raw_delivered_bytes` | Ciphertext objects and bytes the collector has acknowledged; they stay retained locally. `raw_objects` equals delivered plus pending plus quarantined. |
 
 Counts refer to envelopes, not spans. A zero pending count alone does not prove
 capture is working: generate a new tool-using task and confirm that a trace

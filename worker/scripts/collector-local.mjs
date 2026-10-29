@@ -1,6 +1,41 @@
 // Wrangler's CLI enables DevTools; its API can disable the inspector entirely.
 import { unstable_DevEnv as DevEnv } from "wrangler";
+import { lstatSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { isAbsolute, join, resolve } from "node:path";
+
+function collectorStateDirectory() {
+  const configured = process.env.GENTLY_COLLECTOR_STATE_DIR;
+  if (configured === undefined) {
+    return fileURLToPath(new URL("../.wrangler/state", import.meta.url));
+  }
+  if (!isAbsolute(configured) || resolve(configured) !== configured) {
+    throw new Error("collector state directory must be an absolute normalized path");
+  }
+  let current = "/";
+  const components = configured.split("/").filter(Boolean);
+  for (let index = 0; index < components.length; index += 1) {
+    current = join(current, components[index]);
+    try {
+      lstatSync(current);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      mkdirSync(current, { mode: 0o700 });
+    }
+    const metadata = lstatSync(current);
+    if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+      throw new Error("collector state directory contains an unsafe path component");
+    }
+    if (index === components.length - 1 &&
+        (metadata.uid !== process.getuid() || (metadata.mode & 0o777) !== 0o700)) {
+      throw new Error("collector state directory must be private and owned by this user");
+    }
+  }
+  if (components.length === 0) {
+    throw new Error("collector state directory cannot be the filesystem root");
+  }
+  return configured;
+}
 
 const runtime = new DevEnv();
 let signalStopped;
@@ -25,7 +60,7 @@ try {
       remote: false,
       inspector: false,
       server: { hostname: "127.0.0.1", port: 8787 },
-      persist: fileURLToPath(new URL("../.wrangler/state", import.meta.url)),
+      persist: collectorStateDirectory(),
       liveReload: false,
       // Serve the code this process started with: a checkout or edit must not
       // swap the Worker under a database migrated for different code.

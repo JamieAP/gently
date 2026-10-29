@@ -37,17 +37,23 @@ pub fn check_setup() -> Result<()> {
         );
     }
     if cfg.resolve_raw_values {
-        let identity = cfg
-            .raw_identity
-            .as_deref()
-            .context("resolve_raw_values requires raw_identity")?;
-        // Inspect only the protected file's metadata. Setup checks never parse
-        // a private identity, invoke a plugin, or request a passphrase.
-        gently_store::private_fs::harden_existing_file(identity)
-            .context("raw_identity must be a safe regular file owned by this user")?;
-        let metadata = std::fs::symlink_metadata(identity)
-            .context("raw_identity file does not exist or cannot be inspected")?;
-        anyhow::ensure!(metadata.is_file(), "raw_identity must be a regular file");
+        if let Some(identity) = cfg.raw_identity.as_deref() {
+            // Inspect only the protected file's metadata. Setup checks never
+            // parse a private identity, invoke a plugin, or request a passphrase.
+            gently_store::private_fs::harden_existing_file(identity)
+                .context("raw_identity must be a safe regular file owned by this user")?;
+            let metadata = std::fs::symlink_metadata(identity)
+                .context("raw_identity file does not exist or cannot be inspected")?;
+            anyhow::ensure!(metadata.is_file(), "raw_identity must be a regular file");
+        } else if let Some(socket) = std::env::var_os("GENTLY_QUERY_SOCKET") {
+            #[cfg(unix)]
+            crate::query_broker::validate_socket(&PathBuf::from(socket))
+                .context("GENTLY_QUERY_SOCKET must name an owner-only query socket")?;
+            #[cfg(not(unix))]
+            anyhow::bail!("broker-only raw resolution requires Unix sockets");
+        } else {
+            anyhow::bail!("resolve_raw_values requires raw_identity or GENTLY_QUERY_SOCKET");
+        }
     }
     cfg.ensure_state_dir()?;
     let database = cfg.state_db();

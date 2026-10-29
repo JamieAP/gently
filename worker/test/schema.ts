@@ -31,3 +31,11 @@ export async function applyMigrations(db: D1Database): Promise<void> {
   if (migrations.length === 0) throw new Error("no migrations found");
   for (const [name, sql] of migrations) await applySql(db, sql, name);
 }
+
+// Re-run one migration by file name, for tests of a corrective migration whose
+// effect is invisible when the earlier migrations already produce the right rows.
+export async function applyMigration(db: D1Database, fileName: string): Promise<void> {
+  const found = migrations.find(([name]) => name.endsWith(`/${fileName}`));
+  if (!found) throw new Error(`migration ${fileName} not found`);
+  await applySql(db, found[1], fileName);
+}

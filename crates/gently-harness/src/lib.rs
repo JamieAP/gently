@@ -125,6 +125,15 @@ impl SpanOp {
             | Self::MarkContext { attrs, .. } => attrs,
         }
     }
+
+    /// Whether spans produced by this op are members of the current turn.
+    /// Session lifecycle and context observers are not.
+    pub fn belongs_to_turn(&self) -> bool {
+        !matches!(
+            self,
+            Self::OpenSession { .. } | Self::CloseSession { .. } | Self::MarkContext { .. }
+        )
+    }
 }
 
 /// String-valued span attributes, kept as ordered pairs for stable encoding.

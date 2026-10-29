@@ -8,7 +8,7 @@ use crate::local_raw;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use zeroize::Zeroize;
 
@@ -23,6 +23,9 @@ pub struct TraceSummary {
     pub last_activity: Option<String>,
     pub span_count: i64,
     pub error_count: Option<i64>,
+    /// Distinct turns in the trace; `None` from a collector that predates turns.
+    #[serde(default)]
+    pub turn_count: Option<i64>,
 }
 
 /// One span row as returned by `op=trace` / `op=spans`.
@@ -40,6 +43,10 @@ pub struct SpanRow {
     pub harness: Option<String>,
     pub tool_name: Option<String>,
     pub tool_use_id: Option<String>,
+    /// The turn (one user prompt and everything it caused) this span belongs
+    /// to; `None` for session roots, counter-keyed turns and older collectors.
+    #[serde(default)]
+    pub turn_id: Option<String>,
     /// Raw OTLP resource attributes as a JSON array string, as the collector
     /// stores them (carries `gently.tmux_pane`, `gently.transcript_path`,
     /// `gently.cwd`, …). `None` if the collector omits it. Parse with
@@ -100,11 +107,93 @@ fn is_old_watcher(_: &anyhow::Error) -> bool {
     false
 }
 
-#[derive(Deserialize)]
-struct TracePage {
-    rows: Vec<SpanRow>,
-    next_cursor: Option<String>,
-    complete: bool,
+/// One bounded page of a trace (or of one turn of it), oldest first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TracePage {
+    pub rows: Vec<SpanRow>,
+    pub next_cursor: Option<String>,
+    pub complete: bool,
+}
+
+/// Whether raw values are requested for one call. The configured
+/// `resolve_raw_values` flag is the permission; this is the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RawMode {
+    #[default]
+    Metadata,
+    Resolve,
+}
+
+/// One turn of a trace as summarized by the collector's `op=turns`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TurnSummary {
+    pub turn_id: String,
+    #[serde(default)]
+    pub turn_span_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub parent_span_id: Option<String>,
+    #[serde(default)]
+    pub ordinal: Option<i64>,
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub end: Option<String>,
+    pub span_count: i64,
+    #[serde(default)]
+    pub tool_count: Option<i64>,
+    #[serde(default)]
+    pub error_count: Option<i64>,
+    #[serde(default)]
+    pub prompt_bytes: Option<i64>,
+}
+
+/// Filters for `op=turns`.
+#[derive(Clone, Debug, Default)]
+pub struct TurnFilters {
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: Option<u32>,
+    pub order: Option<String>,
+}
+
+/// Scope for `op=stats`.
+#[derive(Clone, Debug, Default)]
+pub struct StatsFilters {
+    pub trace_id: Option<String>,
+    pub turn_id: Option<String>,
+}
+
+/// The collector's hard cap on rows per trace page.
+pub const MAX_PAGE_LIMIT: u32 = 100;
+
+/// One page request. Only the bare first page has a pre-paging equivalent.
+#[derive(Clone, Copy, Debug)]
+struct PageRequest<'a> {
+    trace_id: &'a str,
+    turn_id: Option<&'a str>,
+    cursor: Option<&'a str>,
+    limit: Option<u32>,
+}
+impl PageRequest<'_> {
+    fn has_legacy_equivalent(&self) -> bool {
+        self.cursor.is_none() && self.turn_id.is_none() && self.limit.is_none()
+    }
+}
+
+impl TracePage {
+    /// Validate the pagination shape: what to read next, if anything.
+    fn next(&self) -> Result<TraceNext> {
+        match (self.complete, &self.next_cursor, self.rows.is_empty()) {
+            (true, None, _) => Ok(TraceNext::Done),
+            (false, Some(_), true) => anyhow::bail!("empty unfinished trace page"),
+            (false, Some(cursor), false) => Ok(TraceNext::Continue(cursor.clone())),
+            (true, Some(_), _) | (false, None, _) => {
+                anyhow::bail!("inconsistent trace pagination response")
+            }
+        }
+    }
 }
 const MAX_TRACE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TRACE_ROWS: usize = 100_000;
@@ -124,6 +213,7 @@ pub struct ToolStat {
 #[derive(Clone, Debug, Default)]
 pub struct SpanFilters {
     pub trace_id: Option<String>,
+    pub turn_id: Option<String>,
     pub session_id: Option<String>,
     pub harness: Option<String>,
     pub tool_name: Option<String>,
@@ -156,6 +246,7 @@ enum TraceNext {
 /// Rows accepted so far in one paged read, with the limits that bound it.
 struct TraceAssembly<'a> {
     trace_id: &'a str,
+    turn_id: Option<&'a str>,
     byte_limit: usize,
     over_limit: QueryFailure,
     rows: Vec<SpanRow>,
@@ -164,9 +255,15 @@ struct TraceAssembly<'a> {
     bytes: usize,
 }
 impl<'a> TraceAssembly<'a> {
-    fn new(trace_id: &'a str, byte_limit: usize, over_limit: QueryFailure) -> Self {
+    fn new(
+        trace_id: &'a str,
+        turn_id: Option<&'a str>,
+        byte_limit: usize,
+        over_limit: QueryFailure,
+    ) -> Self {
         Self {
             trace_id,
+            turn_id,
             byte_limit,
             over_limit,
             rows: Vec::new(),
@@ -177,14 +274,7 @@ impl<'a> TraceAssembly<'a> {
     }
 
     fn accept(&mut self, page: TracePage) -> Result<TraceNext> {
-        let next = match (page.complete, page.next_cursor, page.rows.is_empty()) {
-            (true, None, _) => TraceNext::Done,
-            (false, Some(_), true) => anyhow::bail!("empty unfinished trace page"),
-            (false, Some(cursor), false) => TraceNext::Continue(cursor),
-            (true, Some(_), _) | (false, None, _) => {
-                anyhow::bail!("inconsistent trace pagination response")
-            }
-        };
+        let next = page.next()?;
         for row in page.rows {
             self.push(row)?;
         }
@@ -202,6 +292,7 @@ impl<'a> TraceAssembly<'a> {
             row.trace_id == self.trace_id,
             "collector returned a different trace"
         );
+        ensure_in_turn(&row, self.turn_id)?;
         // A repeated span means its position moved during the read.
         if !self.spans.insert(row.span_id.clone()) {
             return Err(crate::collector::TraceChanged.into());
@@ -216,10 +307,38 @@ impl<'a> TraceAssembly<'a> {
     }
 }
 
+fn turns_params(trace_id: &str, f: &TurnFilters) -> Vec<(&'static str, String)> {
+    let mut p = vec![("op", "turns".to_string()), ("trace_id", trace_id.into())];
+    if let Some(v) = &f.since {
+        p.push(("since", v.clone()));
+    }
+    if let Some(v) = &f.until {
+        p.push(("until", v.clone()));
+    }
+    if let Some(v) = f.limit {
+        p.push(("limit", v.to_string()));
+    }
+    if let Some(v) = &f.order {
+        p.push(("order", v.clone()));
+    }
+    p
+}
+
+/// A turn-scoped read must only contain that turn's rows; a collector that
+/// predates turns ignores `turn_id` and returns the whole trace.
+fn ensure_in_turn(row: &SpanRow, turn_id: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        turn_id.is_none_or(|turn| row.turn_id.as_deref() == Some(turn)),
+        QueryFailure::TurnsUnsupported
+    );
+    Ok(())
+}
+
 /// HTTP client for the collector query API.
 pub struct QueryClient {
     collector: crate::collector::CollectorClient,
     tenant_id: String,
+    resolve_raw_values: bool,
     local_raw_store: Option<gently_store::Store>,
     #[cfg(unix)]
     query_socket: Option<PathBuf>,
@@ -263,15 +382,25 @@ pub enum QueryFailure {
     )]
     WatcherRelayed,
     #[error(
-        "trace exceeds the 8 MiB raw-resolution budget; \
-         read it without raw values (GENTLY_RESOLVE_RAW_VALUES=0)"
+        "trace exceeds the 8 MiB raw-resolution budget; read it without raw values \
+         (omit raw=1 / --raw) or one turn at a time (list_turns, get_turn)"
     )]
     TraceRawBudget,
     #[error(
-        "trace exceeds local assembly limits (100,000 rows or 32 MiB); \
-         use the collector cursor API for bounded pages"
+        "trace exceeds local assembly limits (100,000 rows or 32 MiB); read one turn \
+         (get_turn, gently trace --turn) or bounded cursor pages (get_trace_page, --cursor)"
     )]
     TraceTooLarge,
+    #[error(
+        "raw values were requested but this reader is not enabled for raw resolution; \
+         run gently init --resolve-raw-values and configure a reader identity"
+    )]
+    RawNotEnabled,
+    #[error(
+        "collector returned rows outside the requested turn; \
+         it predates turn-scoped reads, upgrade the collector"
+    )]
+    TurnsUnsupported,
     #[error(
         "trace changed during pagination on {TRACE_READ_ATTEMPTS} attempts; \
          repeat the query once capture for it is idle"
@@ -319,7 +448,12 @@ impl QueryClient {
     pub fn new(cfg: &Config) -> Result<Self> {
         cfg.require_collector_url()?;
         #[cfg(unix)]
-        let query_socket = if cfg.read_token.is_empty()
+        let query_socket = if let Some(path) = std::env::var_os("GENTLY_QUERY_SOCKET") {
+            let path = PathBuf::from(path);
+            crate::query_broker::validate_socket(&path)
+                .context("GENTLY_QUERY_SOCKET is not a protected query socket")?;
+            Some(path)
+        } else if cfg.read_token.is_empty()
             && crate::query_broker::validate_socket(&cfg.runtime_dir().join("query.sock")).is_ok()
         {
             Some(cfg.runtime_dir().join("query.sock"))
@@ -337,7 +471,17 @@ impl QueryClient {
         if !cfg.query_token().is_empty() {
             cfg.require_reader()?;
         }
-        let local_raw_store = if cfg.resolve_raw_values {
+        #[cfg(unix)]
+        anyhow::ensure!(
+            !cfg.resolve_raw_values || cfg.raw_identity.is_some() || query_socket.is_some(),
+            QueryFailure::ReaderUnavailable
+        );
+        #[cfg(not(unix))]
+        anyhow::ensure!(
+            !cfg.resolve_raw_values || cfg.raw_identity.is_some(),
+            QueryFailure::ReaderUnavailable
+        );
+        let local_raw_store = if cfg.resolve_raw_values && cfg.raw_identity.is_some() {
             cfg.ensure_state_dir()?;
             Some(gently_store::Store::open(&cfg.state_db())?)
         } else {
@@ -351,6 +495,7 @@ impl QueryClient {
                 cfg.query_timeout_secs,
             )?,
             tenant_id: cfg.tenant_id.clone(),
+            resolve_raw_values: cfg.resolve_raw_values,
             raw_identity_path: cfg.raw_identity.clone(),
             raw_identities: OnceCell::new(),
             local_raw_store,
@@ -433,44 +578,89 @@ impl QueryClient {
         self.get(&p).await
     }
 
+    /// Requesting raw values needs the reader to be enabled for them; the
+    /// config flag is the permission, [`RawMode`] the per-call request.
+    fn check_raw(&self, raw: RawMode) -> Result<()> {
+        anyhow::ensure!(
+            raw == RawMode::Metadata || self.resolve_raw_values,
+            QueryFailure::RawNotEnabled
+        );
+        Ok(())
+    }
+
     /// Raw resolution charges every assembled row against its 8 MiB budget,
-    /// so with it enabled the read stops there rather than after every page.
-    fn trace_assembly<'a>(&self, trace_id: &'a str) -> TraceAssembly<'a> {
-        match self.local_raw_store {
-            Some(_) => {
-                TraceAssembly::new(trace_id, MAX_RAW_QUERY_BYTES, QueryFailure::TraceRawBudget)
-            }
-            None => TraceAssembly::new(trace_id, MAX_TRACE_BYTES, QueryFailure::TraceTooLarge),
+    /// so with it requested the read stops there rather than after every page.
+    fn trace_assembly<'a>(
+        &self,
+        trace_id: &'a str,
+        turn_id: Option<&'a str>,
+        raw: RawMode,
+    ) -> TraceAssembly<'a> {
+        match raw {
+            RawMode::Resolve => TraceAssembly::new(
+                trace_id,
+                turn_id,
+                MAX_RAW_QUERY_BYTES,
+                QueryFailure::TraceRawBudget,
+            ),
+            RawMode::Metadata => TraceAssembly::new(
+                trace_id,
+                turn_id,
+                MAX_TRACE_BYTES,
+                QueryFailure::TraceTooLarge,
+            ),
         }
     }
 
-    async fn fetch_trace_page(&self, trace_id: &str, cursor: Option<&str>) -> Result<TracePage> {
+    async fn fetch_trace_page(&self, req: PageRequest<'_>) -> Result<TracePage> {
+        anyhow::ensure!(
+            req.limit
+                .is_none_or(|limit| (1..=MAX_PAGE_LIMIT).contains(&limit)),
+            "page limit must be between 1 and {MAX_PAGE_LIMIT}"
+        );
+        // Order matters: request-line tests pin it.
         let mut params = vec![
             ("op", "trace".into()),
-            ("trace_id", trace_id.into()),
+            ("trace_id", req.trace_id.into()),
             ("page", "1".into()),
         ];
-        if let Some(cursor) = cursor {
+        if let Some(turn_id) = req.turn_id {
+            params.push(("turn_id", turn_id.into()));
+        }
+        if let Some(cursor) = req.cursor {
             params.push(("cursor", cursor.into()))
         }
-        let response = match (self.get(&params).await, cursor) {
-            (Ok(response), _) => response,
-            (Err(error), None) if is_old_watcher(&error) => {
-                self.fetch_legacy_trace(trace_id).await?
+        if let Some(limit) = req.limit {
+            params.push(("limit", limit.to_string()))
+        }
+        let response = match self.get(&params).await {
+            Ok(response) => response,
+            Err(error) if is_old_watcher(&error) && req.has_legacy_equivalent() => {
+                self.fetch_legacy_trace(req.trace_id).await?
             }
-            (Err(error), _) => return Err(error),
+            Err(error) if is_old_watcher(&error) => {
+                return Err(error).context(
+                    "the local query watcher predates turn-scoped and bounded trace pages; \
+                     restart gently export --watch --serve-queries after upgrading",
+                )
+            }
+            Err(error) => return Err(error),
         };
-        match (response, cursor) {
-            (TraceResponse::Page(page), _) => Ok(page),
-            (TraceResponse::Legacy(rows), None) => Ok(TracePage {
+        let page = match response {
+            TraceResponse::Page(page) => page,
+            TraceResponse::Legacy(rows) if req.has_legacy_equivalent() => TracePage {
                 rows,
                 next_cursor: None,
                 complete: true,
-            }),
-            (TraceResponse::Legacy(_), Some(_)) => {
+            },
+            TraceResponse::Legacy(_) => {
                 anyhow::bail!("legacy trace response after pagination started")
             }
+        };
+        for row in &page.rows {
+            ensure_in_turn(row, req.turn_id)?;
         }
+        Ok(page)
     }
 
     /// A watcher started before paged queries rejects `page`; ask it for the
@@ -484,11 +674,23 @@ impl QueryClient {
             )
     }
 
-    async fn read_trace(&self, trace_id: &str) -> Result<Vec<SpanRow>> {
-        let mut assembly = self.trace_assembly(trace_id);
-        let mut cursor = None;
+    async fn read_trace(
+        &self,
+        trace_id: &str,
+        turn_id: Option<&str>,
+        raw: RawMode,
+    ) -> Result<Vec<SpanRow>> {
+        let mut assembly = self.trace_assembly(trace_id, turn_id, raw);
+        let mut cursor: Option<String> = None;
         loop {
-            let page = self.fetch_trace_page(trace_id, cursor.as_deref()).await?;
+            let page = self
+                .fetch_trace_page(PageRequest {
+                    trace_id,
+                    turn_id,
+                    cursor: cursor.as_deref(),
+                    limit: None,
+                })
+                .await?;
             match assembly.accept(page)? {
                 TraceNext::Done => return Ok(assembly.rows),
                 TraceNext::Continue(next) => cursor = Some(next),
@@ -496,10 +698,16 @@ impl QueryClient {
         }
     }
 
-    pub async fn trace(&self, trace_id: &str) -> Result<Vec<SpanRow>> {
+    async fn assemble(
+        &self,
+        trace_id: &str,
+        turn_id: Option<&str>,
+        raw: RawMode,
+    ) -> Result<Vec<SpanRow>> {
+        self.check_raw(raw)?;
         let mut attempt = 1;
         let mut rows = loop {
-            match self.read_trace(trace_id).await {
+            match self.read_trace(trace_id, turn_id, raw).await {
                 Err(error) if is_trace_changed(&error) && attempt < TRACE_READ_ATTEMPTS => {
                     attempt += 1
                 }
@@ -509,14 +717,61 @@ impl QueryClient {
                 result => break result?,
             }
         };
-        self.resolve_raw_values(&mut rows).await?;
+        self.resolve_raw_values(&mut rows, raw).await?;
         Ok(rows)
     }
 
-    pub async fn spans(&self, f: &SpanFilters) -> Result<Vec<SpanRow>> {
+    /// Every span of a trace. Large sessions: read [`Self::turn`] instead.
+    pub async fn trace(&self, trace_id: &str, raw: RawMode) -> Result<Vec<SpanRow>> {
+        self.assemble(trace_id, None, raw).await
+    }
+
+    /// Every span of one turn of a trace.
+    pub async fn turn(&self, trace_id: &str, turn_id: &str, raw: RawMode) -> Result<Vec<SpanRow>> {
+        self.assemble(trace_id, Some(turn_id), raw).await
+    }
+
+    /// One bounded page of a trace or turn; pass `next_cursor` back until
+    /// `complete`. A changed trace is reported, not retried.
+    pub async fn trace_page(
+        &self,
+        trace_id: &str,
+        turn_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        raw: RawMode,
+    ) -> Result<TracePage> {
+        self.check_raw(raw)?;
+        let mut page = self
+            .fetch_trace_page(PageRequest {
+                trace_id,
+                turn_id,
+                cursor,
+                limit,
+            })
+            .await?;
+        page.next()?;
+        anyhow::ensure!(
+            page.rows.iter().all(|row| row.trace_id == trace_id),
+            "collector returned a different trace"
+        );
+        self.resolve_raw_values(&mut page.rows, raw).await?;
+        Ok(page)
+    }
+
+    /// The turns of a trace with span, tool and error counts.
+    pub async fn turns(&self, trace_id: &str, f: &TurnFilters) -> Result<Vec<TurnSummary>> {
+        self.get(&turns_params(trace_id, f)).await
+    }
+
+    pub async fn spans(&self, f: &SpanFilters, raw: RawMode) -> Result<Vec<SpanRow>> {
+        self.check_raw(raw)?;
         let mut p = vec![("op", "spans".to_string())];
         if let Some(v) = &f.trace_id {
             p.push(("trace_id", v.clone()));
+        }
+        if let Some(v) = &f.turn_id {
+            p.push(("turn_id", v.clone()));
         }
         if let Some(v) = &f.session_id {
             p.push(("session_id", v.clone()));
@@ -549,19 +804,71 @@ impl QueryClient {
             p.push(("order", v.clone()));
         }
         let mut rows: Vec<SpanRow> = self.get(&p).await?;
-        self.resolve_raw_values(&mut rows).await?;
+        self.resolve_raw_values(&mut rows, raw).await?;
         Ok(rows)
     }
 
-    pub async fn stats(&self) -> Result<Vec<ToolStat>> {
-        self.get(&[("op", "stats".into())]).await
+    pub async fn stats(&self, f: &StatsFilters) -> Result<Vec<ToolStat>> {
+        let mut p = vec![("op", "stats".to_string())];
+        if let Some(v) = &f.trace_id {
+            p.push(("trace_id", v.clone()));
+        }
+        if let Some(v) = &f.turn_id {
+            p.push(("turn_id", v.clone()));
+        }
+        self.get(&p).await
     }
 
-    async fn resolve_raw_values(&self, rows: &mut [SpanRow]) -> Result<()> {
+    async fn resolve_raw_values(&self, rows: &mut [SpanRow], raw: RawMode) -> Result<()> {
+        if raw == RawMode::Metadata {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if self.query_socket.is_some() && self.raw_identity_path.is_none() {
+            return self.resolve_raw_values_from_broker(rows).await;
+        }
         self.resolve_raw_values_with_reader(rows, |objects| {
             open_raw(objects, self.reader_identities()?)
         })
         .await
+    }
+
+    #[cfg(unix)]
+    async fn resolve_raw_values_from_broker(&self, rows: &mut [SpanRow]) -> Result<()> {
+        let Some(path) = &self.query_socket else {
+            anyhow::bail!(QueryFailure::ReaderUnavailable);
+        };
+        let mut references = BTreeSet::new();
+        for row in rows.iter() {
+            for reference in local_raw::row_references(row)? {
+                references.insert(reference);
+            }
+        }
+        let mut payloads = BTreeMap::new();
+        for reference in references {
+            let payload: gently_raw::RawPayload = crate::query_broker::query(
+                path,
+                &self.broker_base,
+                &self.tenant_id,
+                &[("op", "raw_resolve".into()), ("raw_ref", reference.clone())],
+                self.timeout,
+            )
+            .await?;
+            anyhow::ensure!(
+                payload.context.tenant_id == self.tenant_id && payload.context.raw_ref == reference,
+                "raw resolver returned a different namespace or reference"
+            );
+            payloads.insert(reference, CachedRawPayload(payload));
+        }
+        let mut bytes = 0;
+        for row in rows {
+            for reference in local_raw::row_references(row)? {
+                if let Some(payload) = payloads.get(&reference) {
+                    hydrate_cached_payload(&self.tenant_id, row, &payload.0, &mut bytes)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn resolve_raw_values_with_reader<F>(
@@ -615,19 +922,77 @@ impl QueryClient {
                 .collect();
             let batch: Vec<&gently_raw::RawObject> =
                 present.iter().map(|(_, object)| *object).collect();
-            let payloads: BTreeMap<&String, CachedRawPayload> = if batch.is_empty() {
+            let mut payloads: BTreeMap<String, CachedRawPayload> = if batch.is_empty() {
                 BTreeMap::new()
             } else {
                 let opened = decrypt(&batch)?;
                 anyhow::ensure!(opened.len() == batch.len(), QueryFailure::RawDecrypt);
                 present
                     .iter()
-                    .map(|(reference, _)| *reference)
+                    .map(|(reference, _)| (*reference).clone())
                     .zip(opened.into_iter().map(CachedRawPayload))
                     .collect()
             };
             for object in &batch {
                 store.raw_object_cache(object)?;
+            }
+
+            // A large event has one encrypted manifest ref on the span and
+            // independently encrypted bounded chunks behind it. Fetch and
+            // authenticate the complete set before exposing any raw field.
+            let mut chunk_objects = BTreeMap::new();
+            for payload in payloads.values() {
+                if let Some(manifest) = gently_raw::chunk_manifest(&payload.0)? {
+                    anyhow::ensure!(
+                        manifest.total_bytes <= gently_raw::MAX_CHUNKED_BYTES,
+                        QueryFailure::RawBudget
+                    );
+                    for chunk in manifest.chunks {
+                        if chunk_objects.contains_key(&chunk.raw_ref) {
+                            continue;
+                        }
+                        let object = match store.raw_object_get(&self.tenant_id, &chunk.raw_ref)? {
+                            Some(object) => Some(object),
+                            None => self.fetch_raw(&chunk.raw_ref).await?,
+                        };
+                        if let Some(object) = &object {
+                            account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
+                        }
+                        chunk_objects.insert(chunk.raw_ref, object);
+                    }
+                }
+            }
+            let chunk_batch: Vec<&gently_raw::RawObject> =
+                chunk_objects.values().filter_map(Option::as_ref).collect();
+            let mut opened_chunks: BTreeMap<String, gently_raw::RawPayload> = if chunk_batch
+                .is_empty()
+            {
+                BTreeMap::new()
+            } else {
+                let opened = decrypt(&chunk_batch)?;
+                anyhow::ensure!(opened.len() == chunk_batch.len(), QueryFailure::RawDecrypt);
+                chunk_objects
+                    .iter()
+                    .filter_map(|(reference, object)| object.as_ref().map(|_| reference.clone()))
+                    .zip(opened)
+                    .collect()
+            };
+            for object in &chunk_batch {
+                store.raw_object_cache(object)?;
+            }
+            for payload in payloads.values_mut() {
+                let Some(manifest) = gently_raw::chunk_manifest(&payload.0)? else {
+                    continue;
+                };
+                let mut pieces = Vec::with_capacity(manifest.chunks.len());
+                for descriptor in manifest.chunks {
+                    pieces.push(
+                        opened_chunks
+                            .remove(&descriptor.raw_ref)
+                            .context("raw chunk set is incomplete")?,
+                    );
+                }
+                payload.0 = gently_raw::assemble_chunked(&payload.0, &pieces)?;
             }
             for row in rows {
                 for reference in local_raw::row_references(row)? {
@@ -749,6 +1114,7 @@ mod raw_guard_tests {
             )
             .unwrap(),
             tenant_id: "personal".into(),
+            resolve_raw_values: false,
             #[cfg(unix)]
             query_socket: None,
             #[cfg(unix)]
@@ -786,17 +1152,126 @@ mod raw_guard_tests {
         // Nine 1 MiB rows fail on the first page with raw resolution, so no
         // further pages are fetched; without it the same page is accepted.
         let error = raw
-            .trace_assembly("trace")
+            .trace_assembly("trace", None, RawMode::Resolve)
             .accept(page(0..9))
             .err()
             .unwrap();
         assert!(error.to_string().contains("8 MiB raw-resolution budget"));
-        assert!(client().trace_assembly("trace").accept(page(0..9)).is_ok());
+        assert!(client()
+            .trace_assembly("trace", None, RawMode::Metadata)
+            .accept(page(0..9))
+            .is_ok());
+    }
+
+    fn turn_tagged(id: usize, turn: Option<&str>) -> SpanRow {
+        SpanRow {
+            span_id: format!("{id:016x}"),
+            turn_id: turn.map(str::to_owned),
+            ..row()
+        }
+    }
+
+    #[test]
+    fn scoped_page_requests_have_no_legacy_equivalent() {
+        let req = |turn_id, cursor, limit| PageRequest {
+            trace_id: "t",
+            turn_id,
+            cursor,
+            limit,
+        };
+        assert!(req(None, None, None).has_legacy_equivalent());
+        assert!(!req(Some("x"), None, None).has_legacy_equivalent());
+        assert!(!req(None, None, Some(10)).has_legacy_equivalent());
+        assert!(!req(None, Some("c"), None).has_legacy_equivalent());
+    }
+
+    #[test]
+    fn assembly_rejects_rows_outside_the_requested_turn() {
+        for stray in [None, Some("t2")] {
+            let mut assembly = client().trace_assembly("trace", Some("t1"), RawMode::Metadata);
+            let page = TracePage {
+                rows: vec![turn_tagged(1, Some("t1")), turn_tagged(2, stray)],
+                next_cursor: None,
+                complete: true,
+            };
+            let error = assembly.accept(page).err().unwrap();
+            assert!(
+                error.to_string().contains("predates turn-scoped reads"),
+                "{stray:?}"
+            );
+        }
+        let mut assembly = client().trace_assembly("trace", Some("t1"), RawMode::Metadata);
+        let page = TracePage {
+            rows: vec![turn_tagged(1, Some("t1"))],
+            next_cursor: None,
+            complete: true,
+        };
+        assert!(assembly.accept(page).is_ok());
+    }
+
+    #[test]
+    fn raw_request_without_permission_is_refused_before_any_fetch() {
+        let c = client();
+        let error = c.check_raw(RawMode::Resolve).unwrap_err();
+        assert!(error.to_string().contains("not enabled for raw resolution"));
+        assert!(c.check_raw(RawMode::Metadata).is_ok());
+        let mut permitted = client();
+        permitted.resolve_raw_values = true;
+        assert!(permitted.check_raw(RawMode::Resolve).is_ok());
+    }
+
+    #[tokio::test]
+    async fn page_limit_is_validated_locally() {
+        // The fixture collector is .invalid, so any I/O would fail differently.
+        for limit in [0, 101] {
+            let error = client()
+                .trace_page("t", None, None, Some(limit), RawMode::Metadata)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("between 1 and 100"), "{limit}");
+        }
+    }
+
+    #[test]
+    fn single_page_shape_is_validated_like_assembly() {
+        let page = TracePage {
+            rows: vec![row()],
+            next_cursor: Some("c".into()),
+            complete: true,
+        };
+        let error = page.next().err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("inconsistent trace pagination response"));
+    }
+
+    #[test]
+    fn turns_request_lists_params_in_order_and_summaries_keep_prompt_bytes() {
+        let params = turns_params(
+            "tr",
+            &TurnFilters {
+                since: Some("1".into()),
+                until: Some("2".into()),
+                limit: Some(5),
+                order: Some("start_desc".into()),
+            },
+        );
+        let keys: Vec<&str> = params.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["op", "trace_id", "since", "until", "limit", "order"]);
+        assert_eq!(params[0].1, "turns");
+        let turn: TurnSummary = serde_json::from_value(json!({
+            "turn_id": "p1", "turn_span_id": "0123456789abcdef", "name": "turn:1",
+            "parent_span_id": null, "ordinal": 1, "start": "1", "end": "2",
+            "span_count": 3, "tool_count": 1, "error_count": 0, "prompt_bytes": 42
+        }))
+        .unwrap();
+        assert_eq!(turn.prompt_bytes, Some(42));
+        assert_eq!(turn.ordinal, Some(1));
     }
 
     #[test]
     fn a_repeated_span_is_a_trace_change() {
-        let mut assembly = client().trace_assembly("trace");
+        let mut assembly = client().trace_assembly("trace", None, RawMode::Metadata);
         let page = |cursor: &str| TracePage {
             rows: vec![row()],
             next_cursor: Some(cursor.into()),
@@ -1060,7 +1535,7 @@ mod raw_guard_tests {
                 }
                 let before = row.clone();
                 let error = client
-                    .resolve_raw_values(std::slice::from_mut(&mut row))
+                    .resolve_raw_values(std::slice::from_mut(&mut row), RawMode::Resolve)
                     .await
                     .unwrap_err();
                 assert!(!error.to_string().contains("synthetic-private-canary"));
@@ -1086,12 +1561,14 @@ mod raw_guard_tests {
             let attrs = json!([
                 {"key":"gently.reason","value":{"stringValue":reason}},
                 {"key":"gently.reason.bytes","value":{"stringValue":"12"}},
+                {"key":"gently.turn_id","value":{"stringValue":"prompt-1"}},
+                {"key":"gently.turn_ordinal","value":{"stringValue":"3"}},
                 {"key":"gently.prompt.raw_ref","value":{"stringValue":"00000000000000000000000000000001"}}
             ]).to_string();
             row.resource_json = Some(attrs.clone());
             row.attrs_json = Some(attrs);
             client
-                .resolve_raw_values(std::slice::from_mut(&mut row))
+                .resolve_raw_values(std::slice::from_mut(&mut row), RawMode::Resolve)
                 .await
                 .unwrap();
         }
@@ -1162,7 +1639,7 @@ mod raw_guard_tests {
         let newer = ReaderIdentities::from_native(vec![DeviceIdentity::generate()]);
         assert!(client.raw_identities.set(newer).is_ok());
         let error = client
-            .resolve_raw_values(std::slice::from_mut(&mut row))
+            .resolve_raw_values(std::slice::from_mut(&mut row), RawMode::Resolve)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1250,7 +1727,7 @@ mod raw_guard_tests {
             .set(ReaderIdentities::from_native(vec![identity]))
             .is_ok());
         client
-            .resolve_raw_values(std::slice::from_mut(&mut row))
+            .resolve_raw_values(std::slice::from_mut(&mut row), RawMode::Resolve)
             .await
             .unwrap();
         let attrs: serde_json::Value =

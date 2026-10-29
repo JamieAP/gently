@@ -43,6 +43,19 @@ pub enum RawCommand {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Open a retained export's raw values with an explicit reader identity.
+    /// Reads one JSON request on stdin and writes plaintext fields to stdout.
+    #[cfg(unix)]
+    Open {
+        #[arg(long)]
+        identity: PathBuf,
+    },
+    /// Serve owner-authorized, run-scoped workspace reader enrollment.
+    #[cfg(unix)]
+    Enrollment {
+        #[command(subcommand)]
+        command: crate::cmd_enrollment::Command,
+    },
 }
 
 pub fn run(command: RawCommand) -> anyhow::Result<()> {
@@ -60,6 +73,10 @@ pub fn run(command: RawCommand) -> anyhow::Result<()> {
             owner_public,
             out,
         } => trust(&manifest, &owner_public, &out),
+        #[cfg(unix)]
+        RawCommand::Open { identity } => crate::cmd_raw_open::run(&identity),
+        #[cfg(unix)]
+        RawCommand::Enrollment { command } => crate::cmd_enrollment::run(command),
     }
 }
 

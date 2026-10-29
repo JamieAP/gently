@@ -20,15 +20,21 @@ const WATCH_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Export never discards queued history: rows leave the outbox only once
 /// delivered, or into quarantine where they are retained.
 pub fn run(retry_raw_quarantine: bool) -> Result<()> {
-    run_mode(None, false, retry_raw_quarantine)
+    run_mode(None, false, retry_raw_quarantine, None)
 }
 
 /// Unlock credentials once in a foreground launcher, then drain new hook rows.
-pub fn watch(interval_secs: u64, serve_queries: bool, retry_raw_quarantine: bool) -> Result<()> {
+pub fn watch(
+    interval_secs: u64,
+    serve_queries: bool,
+    retry_raw_quarantine: bool,
+    identity_fd: Option<i32>,
+) -> Result<()> {
     run_mode(
         Some(Duration::from_secs(interval_secs.max(1))),
         serve_queries,
         retry_raw_quarantine,
+        identity_fd,
     )
 }
 
@@ -36,6 +42,7 @@ fn run_mode(
     watch_interval: Option<Duration>,
     serve_queries: bool,
     retry_raw_quarantine: bool,
+    identity_fd: Option<i32>,
 ) -> Result<()> {
     #[cfg(not(unix))]
     anyhow::ensure!(!serve_queries, "local query sockets require Unix");
@@ -47,6 +54,14 @@ fn run_mode(
         !retry_raw_quarantine || cfg.sync_raw_values,
         "--retry-raw-quarantine requires encrypted raw synchronization to be enabled"
     );
+    anyhow::ensure!(
+        identity_fd.is_none() || serve_queries,
+        "--identity-fd requires --watch --serve-queries"
+    );
+    let raw_identities = identity_fd
+        .map(load_identities_from_fd)
+        .transpose()?
+        .map(std::sync::Arc::new);
 
     let lock_path = cfg.runtime_dir().join("export.lock");
     let lock = gently_store::private_fs::open_private_file(&lock_path, false)
@@ -134,7 +149,7 @@ fn run_mode(
             if let Some(broker) = broker {
                 return tokio::select! {
                     result = watch => result,
-                    result = broker.serve(&cfg) => {
+                    result = broker.serve(&cfg, raw_identities) => {
                         Err(ExportError::Unavailable(result.err()
                             .map(|e| e.to_string()).unwrap_or_else(|| "query broker stopped".into())))
                     }
@@ -259,6 +274,21 @@ fn now_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn load_identities_from_fd(fd: i32) -> Result<gently_raw::ReaderIdentities> {
+    use std::os::fd::FromRawFd;
+    let duplicate = unsafe { libc::dup(fd) };
+    anyhow::ensure!(
+        duplicate >= 0,
+        "cannot duplicate inherited reader identity descriptor"
+    );
+    // The duplicate is owned here; the supervisor's original descriptor stays
+    // open and the encrypted identity is consumed only in this process.
+    let file = unsafe { std::fs::File::from_raw_fd(duplicate) };
+    gently_raw::load_identities_from_reader(file)
+        .map_err(|_| anyhow::anyhow!("cannot unlock inherited reader identity"))
 }
 
 struct RawSync {

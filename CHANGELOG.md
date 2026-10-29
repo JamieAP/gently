@@ -18,6 +18,39 @@ changes appear under Unreleased.
 
 ### Added
 
+- Make the turn (one user prompt and everything it caused) a first-class query
+  unit so multi-day sessions can be read turn by turn. Capture stamps
+  `gently.turn_id` on every span in a turn and `gently.turn_ordinal` on turn
+  spans; the collector lifts it to an indexed `spans.turn_id` column (migration
+  `0002_turn_id.sql`, which also backfills existing rows from their attributes
+  and parent links, and `0003_turn_id_hook_prompt.sql`, which re-tags receipts
+  that carry both hook keys from the prompt id), adds `op=turns`, a `turn_id` filter on `spans`, `stats`
+  and paged `trace` reads, and `turn_count` on trace summaries. New CLI:
+  `gently turns <trace>`, `gently trace --turn <ordinal|id>`,
+  `--cursor`/`--page-limit`, `--raw`, `spans --turn-id`, `stats --trace-id
+  --turn-id`, and help text on every query flag. New MCP tools: `list_turns`,
+  `get_turn`, `get_trace_page`; `search_spans` and `span_attr_keys` accept
+  `turn_id`. Historical Codex turn spans carry no turn attribute and stay
+  untagged until a later backfill.
+- Retain raw events larger than one object: up to 8 MiB serialized is split
+  into independently encrypted 128 KiB chunks behind an encrypted manifest,
+  stored as a dependency group whose manifest uploads only after every chunk is
+  accepted, and reassembled completely or not at all by readers.
+- Add `gently raw open --identity PATH`: open a retained export's raw values
+  with an explicit reader, reading one JSON request on stdin and writing
+  plaintext fields to stdout.
+- Add `gently raw enrollment serve|request`: a run-scoped, owner-authorized
+  enrollment service over an owner-only Unix socket that issues disposable
+  workspace readers (or resumes a retained one at the next epoch) and hands them
+  over only on a pipe.
+- Add `gently export --identity-fd N` so a supervisor can hand the serving
+  watcher an encrypted reader identity on a private descriptor; the watcher then
+  resolves raw values for tokenless, identity-less socket clients. `gently
+  config --check` accepts `resolve_raw_values` with `GENTLY_QUERY_SOCKET` in
+  place of `raw_identity`.
+- Add `GENTLY_COLLECTOR_STATE_DIR` to the local collector launcher for a
+  private, owner-only D1 state directory outside the checkout.
+- Report `raw_delivered` and `raw_delivered_bytes` in `gently status`.
 - Add an optional macOS login service with explicit in-memory unlock, separately
   supervised export and read-only broker processes, and an opt-in login reminder
   opening a user-configured unlock command and terminal. Login starts locked; captures
@@ -53,6 +86,13 @@ changes appear under Unreleased.
 
 ### Changed
 
+- Raw-value resolution is now requested per call. The `resolve_raw_values`
+  setting (and `gently init --resolve-raw-values`) is the permission; a read
+  returns decrypted values only when it also asks with `--raw` or `raw: 1`.
+  `get_trace`, `search_spans`, `whoami` and `span_attr_keys` therefore return
+  metadata by default, whole-trace reads use the 32 MiB metadata budget unless
+  raw values are requested, and asking for raw values without the permission
+  fails explicitly instead of silently downgrading.
 - Store each span resource once per tenant and capture device, referenced from
   its spans, instead of repeating it on every span, where it was the largest
   share of D1 storage. Responses are unchanged. Apply `worker/migrations` after

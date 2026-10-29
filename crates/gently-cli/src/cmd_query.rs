@@ -1,7 +1,10 @@
-//! `gently traces|trace|spans|stats` - query the collector and render results.
+//! `gently traces|turns|trace|spans|stats` - query the collector and render results.
 
 use crate::config::Config;
-use crate::query_client::{QueryClient, SpanFilters, SpanRow, TraceFilters};
+use crate::query_client::{
+    QueryClient, RawMode, SpanFilters, SpanRow, StatsFilters, TraceFilters, TurnFilters,
+    TurnSummary,
+};
 use anyhow::{Context, Result};
 use comfy_table::{Cell, Table};
 use std::collections::HashMap;
@@ -52,6 +55,7 @@ pub fn traces(filters: TraceFilters, fmt: Format) -> Result<()> {
         "harness",
         "last_activity",
         "spans",
+        "turns",
         "errors",
     ]);
     for r in &rows {
@@ -61,6 +65,7 @@ pub fn traces(filters: TraceFilters, fmt: Format) -> Result<()> {
             Cell::new(r.harness.as_deref().unwrap_or("-")),
             Cell::new(r.last_activity.as_deref().unwrap_or("-")),
             Cell::new(r.span_count),
+            Cell::new(r.turn_count.map_or_else(|| "-".into(), |n| n.to_string())),
             Cell::new(r.error_count.unwrap_or(0)),
         ]);
     }
@@ -68,17 +73,102 @@ pub fn traces(filters: TraceFilters, fmt: Format) -> Result<()> {
     Ok(())
 }
 
-pub fn trace(trace_id: String, fmt: TraceFormat) -> Result<()> {
+pub fn turns(trace_id: String, filters: TurnFilters, fmt: Format) -> Result<()> {
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
-    let rows = runtime()?.block_on(client.trace(&trace_id))?;
+    let rows = runtime()?.block_on(client.turns(&trace_id, &filters))?;
 
     match fmt {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
+        Format::Table => println!("{}", render_turns(&rows)),
+    }
+    Ok(())
+}
+
+fn render_turns(rows: &[TurnSummary]) -> Table {
+    let mut table = Table::new();
+    table.set_header(vec![
+        "ordinal", "turn_id", "start", "duration", "spans", "tools", "errors",
+    ]);
+    let count = |n: Option<i64>| n.map_or_else(|| "-".to_string(), |n| n.to_string());
+    for t in rows {
+        table.add_row(vec![
+            Cell::new(count(t.ordinal)),
+            Cell::new(&t.turn_id),
+            Cell::new(t.start.as_deref().unwrap_or("-")),
+            Cell::new(duration_label(t.start.as_deref(), t.end.as_deref())),
+            Cell::new(t.span_count),
+            Cell::new(count(t.tool_count)),
+            Cell::new(count(t.error_count)),
+        ]);
+    }
+    table
+}
+
+/// What `gently trace` reads: a whole trace, one turn of it, or one page.
+pub struct TraceRequest {
+    pub trace_id: String,
+    pub turn: Option<String>,
+    pub cursor: Option<String>,
+    pub page_limit: Option<u32>,
+    pub raw: RawMode,
+}
+
+pub fn trace(req: TraceRequest, fmt: TraceFormat) -> Result<()> {
+    let cfg = Config::load()?;
+    let client = QueryClient::new(&cfg)?;
+    let rt = runtime()?;
+    let turn_id = match &req.turn {
+        Some(selector) => Some(rt.block_on(resolve_turn_id(&client, &req.trace_id, selector))?),
+        None => None,
+    };
+    if req.cursor.is_some() || req.page_limit.is_some() {
+        let page = rt.block_on(client.trace_page(
+            &req.trace_id,
+            turn_id.as_deref(),
+            req.cursor.as_deref(),
+            req.page_limit,
+            req.raw,
+        ))?;
+        println!("{}", serde_json::to_string_pretty(&page)?);
+        return Ok(());
+    }
+    let rows = match &turn_id {
+        Some(turn_id) => rt.block_on(client.turn(&req.trace_id, turn_id, req.raw))?,
+        None => rt.block_on(client.trace(&req.trace_id, req.raw))?,
+    };
+    match fmt {
         TraceFormat::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
-        TraceFormat::Tree => print_tree(&rows),
+        TraceFormat::Tree => print!("{}", render_tree(&rows)),
         TraceFormat::Waterfall => print!("{}", crate::waterfall::render(&rows)?),
     }
     Ok(())
+}
+
+/// A decimal selector is an ordinal (harness ids are never purely numeric).
+async fn resolve_turn_id(client: &QueryClient, trace_id: &str, selector: &str) -> Result<String> {
+    if selector.parse::<u64>().is_err() {
+        return Ok(selector.to_string());
+    }
+    select_turn(
+        selector,
+        &client.turns(trace_id, &TurnFilters::default()).await?,
+    )
+}
+
+fn select_turn(selector: &str, turns: &[TurnSummary]) -> Result<String> {
+    let Ok(ordinal) = selector.parse::<i64>() else {
+        return Ok(selector.into());
+    };
+    // Ordinals repeat across subagent scopes; take the first match in collector
+    // order (start ascending). `--turn <turn_id>` is the unambiguous form.
+    turns
+        .iter()
+        .find(|t| t.ordinal == Some(ordinal))
+        .map(|t| t.turn_id.clone())
+        .with_context(|| {
+            format!("trace has no turn with ordinal {ordinal}; run gently turns <trace_id>")
+        })
 }
 
 pub fn waterfall() -> Result<()> {
@@ -88,10 +178,10 @@ pub fn waterfall() -> Result<()> {
     Ok(())
 }
 
-pub fn spans(filters: SpanFilters, fmt: Format) -> Result<()> {
+pub fn spans(filters: SpanFilters, raw: RawMode, fmt: Format) -> Result<()> {
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
-    let rows = runtime()?.block_on(client.spans(&filters))?;
+    let rows = runtime()?.block_on(client.spans(&filters, raw))?;
 
     if let Format::Json = fmt {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -112,10 +202,10 @@ pub fn spans(filters: SpanFilters, fmt: Format) -> Result<()> {
     Ok(())
 }
 
-pub fn stats(fmt: Format) -> Result<()> {
+pub fn stats(filters: StatsFilters, fmt: Format) -> Result<()> {
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
-    let rows = runtime()?.block_on(client.stats())?;
+    let rows = runtime()?.block_on(client.stats(&filters))?;
 
     if let Format::Json = fmt {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -160,10 +250,13 @@ pub fn whoami(pane: String, fmt: Format) -> Result<()> {
     // A pane runs one harness at a time; a generous recent window is plenty to
     // catch the newest span it emitted. Filtering is client-side because the
     // pane lives in the resource-attr blob, not a collector-indexed column.
-    let rows = runtime()?.block_on(client.spans(&SpanFilters {
-        limit: Some(1000),
-        ..Default::default()
-    }))?;
+    let rows = runtime()?.block_on(client.spans(
+        &SpanFilters {
+            limit: Some(1000),
+            ..Default::default()
+        },
+        RawMode::Metadata,
+    ))?;
     let best = rows
         .into_iter()
         .filter(|r| r.resource_attr("gently.tmux_pane").as_deref() == Some(pane.as_str()))
@@ -193,7 +286,9 @@ pub fn whoami(pane: String, fmt: Format) -> Result<()> {
 }
 
 /// Render the spans of one trace as an indented tree by walking parent links.
-fn print_tree(rows: &[SpanRow]) {
+/// Each line: indent, span-id prefix, offset from the earliest start, name,
+/// status, duration and tool.
+fn render_tree(rows: &[SpanRow]) -> String {
     // children keyed by parent span id; roots have no (or unknown) parent.
     let ids: std::collections::HashSet<&str> = rows.iter().map(|r| r.span_id.as_str()).collect();
     let mut children: HashMap<Option<&str>, Vec<&SpanRow>> = HashMap::new();
@@ -201,34 +296,142 @@ fn print_tree(rows: &[SpanRow]) {
         let parent = r.parent_span_id.as_deref().filter(|p| ids.contains(p));
         children.entry(parent).or_default().push(r);
     }
-    fn walk(parent: Option<&str>, children: &HashMap<Option<&str>, Vec<&SpanRow>>, depth: usize) {
-        if let Some(kids) = children.get(&parent) {
-            for r in kids {
-                let dur = span_duration_ms(r);
-                println!(
-                    "{}{} [{}] {}{}",
-                    "  ".repeat(depth),
-                    r.name,
-                    status_label(r.status),
-                    dur,
-                    r.tool_name
-                        .as_deref()
-                        .map(|t| format!(" ({t})"))
-                        .unwrap_or_default()
-                );
-                walk(Some(&r.span_id), children, depth + 1);
-            }
+    let origin = rows
+        .iter()
+        .filter_map(|r| r.start_unix_nano.parse::<u128>().ok())
+        .min();
+    struct Tree<'a> {
+        children: HashMap<Option<&'a str>, Vec<&'a SpanRow>>,
+        origin: Option<u128>,
+    }
+    fn walk(tree: &Tree, parent: Option<&str>, depth: usize, out: &mut String) {
+        use std::fmt::Write;
+        for r in tree.children.get(&parent).into_iter().flatten() {
+            let offset = match (tree.origin, r.start_unix_nano.parse::<u128>()) {
+                (Some(origin), Ok(start)) => format!("{:.1}ms", (start - origin) as f64 / 1e6),
+                _ => "-".into(),
+            };
+            let prefix: String = r.span_id.chars().take(8).collect();
+            let tool = r
+                .tool_name
+                .as_deref()
+                .map(|t| format!(" ({t})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{}{prefix} +{offset:>9} {} [{}] {}{tool}",
+                "  ".repeat(depth),
+                r.name,
+                status_label(r.status),
+                span_duration_ms(r),
+            );
+            walk(tree, Some(&r.span_id), depth + 1, out);
         }
     }
-    walk(None, &children, 0);
+    let mut out = String::new();
+    walk(&Tree { children, origin }, None, 0, &mut out);
+    out
 }
 
 fn span_duration_ms(r: &SpanRow) -> String {
-    match (&r.end_unix_nano, r.start_unix_nano.parse::<u128>()) {
-        (Some(end), Ok(start)) => match end.parse::<u128>() {
-            Ok(e) if e >= start => format!("{:.1}ms", (e - start) as f64 / 1e6),
+    duration_label(Some(&r.start_unix_nano), r.end_unix_nano.as_deref())
+}
+
+/// `{ms}ms` between two decimal nanosecond timestamps, `-` if either is
+/// missing, unparsable or the end precedes the start.
+fn duration_label(start: Option<&str>, end: Option<&str>) -> String {
+    match (start, end) {
+        (Some(start), Some(end)) => match (start.parse::<u128>(), end.parse::<u128>()) {
+            (Ok(s), Ok(e)) if e >= s => format!("{:.1}ms", (e - s) as f64 / 1e6),
             _ => "-".into(),
         },
         _ => "-".into(),
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn span(id: &str, parent: Option<&str>, name: &str, start: &str, end: Option<&str>) -> SpanRow {
+        serde_json::from_value(json!({
+            "span_id": id, "trace_id": "t", "parent_span_id": parent, "name": name, "kind": 1,
+            "start_unix_nano": start, "end_unix_nano": end, "status": 1, "session_id": null,
+            "harness": null, "tool_name": null, "tool_use_id": null,
+        }))
+        .unwrap()
+    }
+
+    fn turn(id: &str, ordinal: Option<i64>) -> TurnSummary {
+        serde_json::from_value(json!({"turn_id": id, "ordinal": ordinal, "span_count": 1})).unwrap()
+    }
+
+    #[test]
+    fn tree_rows_show_span_prefix_and_offset_from_the_earliest_start() {
+        let rows = [
+            span(
+                "aaaaaaaa11111111",
+                None,
+                "turn:1",
+                "2000000",
+                Some("9000000"),
+            ),
+            span(
+                "bbbbbbbb22222222",
+                Some("aaaaaaaa11111111"),
+                "Bash",
+                "3500000",
+                Some("4000000"),
+            ),
+        ];
+        let tree = render_tree(&rows);
+        let lines: Vec<&str> = tree.lines().collect();
+        assert_eq!(lines[0], "aaaaaaaa +    0.0ms turn:1 [ok] 7.0ms");
+        assert_eq!(lines[1], "  bbbbbbbb +    1.5ms Bash [ok] 0.5ms");
+    }
+
+    #[test]
+    fn tree_tolerates_unparsable_timestamps() {
+        let rows = [span("aaaaaaaa11111111", None, "odd", "not-a-number", None)];
+        assert_eq!(render_tree(&rows), "aaaaaaaa +        - odd [ok] -\n");
+    }
+
+    #[test]
+    fn select_turn_maps_ordinals_and_passes_ids_through() {
+        let turns = [turn("a", Some(1)), turn("b", Some(2)), turn("c", Some(2))];
+        assert_eq!(select_turn("2", &turns).unwrap(), "b", "first match wins");
+        assert_eq!(select_turn("prompt-xyz", &turns).unwrap(), "prompt-xyz");
+    }
+
+    #[test]
+    fn select_turn_reports_a_missing_ordinal() {
+        let error = select_turn("9", &[turn("a", Some(1)), turn("r", None)]).unwrap_err();
+        assert!(error.to_string().contains("no turn with ordinal 9"));
+    }
+
+    #[test]
+    fn turns_table_has_the_documented_columns_and_dashes_for_missing_bounds() {
+        let rows = [
+            TurnSummary {
+                start: Some("1000000".into()),
+                end: Some("3500000".into()),
+                tool_count: Some(4),
+                error_count: Some(1),
+                span_count: 6,
+                ordinal: Some(3),
+                ..turn("turn-3", None)
+            },
+            turn("receipt-only", None),
+        ];
+        let text = render_turns(&rows).to_string();
+        for header in [
+            "ordinal", "turn_id", "start", "duration", "spans", "tools", "errors",
+        ] {
+            assert!(text.contains(header), "{header}");
+        }
+        assert!(text.contains("2.5ms"));
+        let receipt_only = text.lines().find(|l| l.contains("receipt-only")).unwrap();
+        assert!(receipt_only.matches(" - ").count() >= 3, "{receipt_only}");
     }
 }

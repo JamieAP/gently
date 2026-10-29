@@ -116,10 +116,15 @@ refuses to run while an exporter holds the lock.
 | `GENTLY_SYNC_RAW_VALUES` | Enables or disables ciphertext upload using the same boolean values. |
 | `GENTLY_RESOLVE_RAW_VALUES` | Enables or disables reader-side resolution using the same boolean values. |
 | `GENTLY_RAW_MANIFEST`, `GENTLY_RAW_TRUST`, `GENTLY_RAW_IDENTITY` | Override the corresponding file paths. |
+| `GENTLY_QUERY_SOCKET` | Unix only: names the private query socket to use instead of the default under the state directory. With `resolve_raw_values` and no `raw_identity`, raw values are resolved by the watcher behind that socket. |
+| `GENTLY_COLLECTOR_STATE_DIR` | Local collector launcher only: absolute, normalized directory for local D1 state instead of `worker/.wrangler/state`. |
 
 Capture, cloud sync and resolution are independent and disabled by default.
 Invalid boolean/numeric values and relative raw paths are configuration errors.
 Raw paths must be absolute; expand `~` before putting a path in TOML.
+`resolve_raw_values` needs either `raw_identity` or, on Unix, a
+`GENTLY_QUERY_SOCKET` served by a watcher that was given a reader with
+`gently export --identity-fd`; `gently config --check` accepts either.
 Register MCP resolution
 explicitly with `gently init --claude --resolve-raw-values` or the equivalent
 Codex command. Reinstalling without that option removes the registration flag;

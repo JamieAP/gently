@@ -118,9 +118,12 @@ watchers to enable this; the bundled local launchers pass the flag.
 | --- | --- | --- |
 | `list_traces` | `limit?`, `harness?`, `session_id?`, `since?`, `until?`, `order?`, `jq?` | Trace summaries |
 | `sessions` | Same as `list_traces` | Alias for `list_traces` |
-| `get_trace` | `trace_id`, `jq?` | All rows for one trace, read in bounded pages |
-| `search_spans` | `trace_id?`, `session_id?`, `harness?`, `tool_name?`, `name?`, `status?`, `kind?`, `since?`, `until?`, `limit?`, `order?`, `jq?` | Matching span rows |
-| `trace_stats` | `jq?` | Per-tool counts, errors, and mean duration |
+| `get_trace` | `trace_id`, `raw?`, `jq?` | All rows for one trace, read in bounded pages; large sessions: use `list_turns` and `get_turn` |
+| `get_trace_page` | `trace_id`, `cursor?`, `limit?` (1-100), `raw?`, `jq?` | One page `{rows, next_cursor, complete}` |
+| `list_turns` | `trace_id`, `since?`, `until?`, `limit?` (1-1000), `order?`, `jq?` | Turns with span, tool and error counts |
+| `get_turn` | `trace_id`, `turn_id`, `cursor?`, `limit?` (1-100), `raw?`, `jq?` | One turn as a page `{rows, next_cursor, complete}` |
+| `search_spans` | `trace_id?`, `turn_id?`, `raw?`, `session_id?`, `harness?`, `tool_name?`, `name?`, `status?`, `kind?`, `since?`, `until?`, `limit?`, `order?`, `jq?` | Matching span rows |
+| `trace_stats` | `trace_id?`, `turn_id?`, `jq?` | Per-tool counts, errors, and mean duration |
 | `response_fields` | `tool?`, `jq?` | Common response fields and filter examples |
 | `span_attr_keys` | Same filters as `search_spans`, plus `jq?` | `span_attrs`, `resource_attrs`, and `spans_scanned` |
 
@@ -128,6 +131,20 @@ watchers to enable this; the bundled local launchers pass the flag.
 requires credentials or a local query socket. `span_attr_keys` inspects only the returned search window;
 it is not an inventory of every attribute ever captured. When the harness emits
 tool hooks for MCP calls, a Gently query can itself appear as a tool span.
+
+### Read a long session turn by turn
+
+One trace is one harness session and can hold over a hundred thousand spans, far
+beyond what `get_trace` can return. Read it turn by turn instead:
+
+1. `list_traces` and pick a `trace_id` (`turn_count` shows how many turns it has).
+2. `list_turns` with that `trace_id` for `turn_id`, ordinal, counts and bounds.
+3. `get_turn` with `trace_id` and `turn_id`. Most turns fit in one page; while
+   `complete` is false, pass `next_cursor` back as `cursor`. A "trace changed"
+   error means restart without a cursor.
+
+`get_trace_page` pages the whole trace the same way. `search_spans` and
+`trace_stats` also accept `turn_id`.
 
 ### Example tool calls
 
@@ -189,6 +206,16 @@ Normal exports contain metadata and byte lengths, with optional random
 `.raw_ref` pointers. Capture, ciphertext cloud sync and reader resolution are
 separate opt-ins, disabled by default. No public raw-content hashes are emitted.
 
+Permission and request are separate. The configuration setting
+(`resolve_raw_values`/`GENTLY_RESOLVE_RAW_VALUES`, or the MCP registration's
+`--resolve-raw-values`) is the permission. Every call must also request raw
+values: `raw: 1` on `get_trace`, `get_trace_page`, `get_turn` and `search_spans`,
+or `--raw` on `gently trace` and `gently spans`. Without it nothing is decrypted,
+including on an enabled reader; `span_attr_keys` and `whoami` never decrypt.
+Requesting raw values without permission fails with "not enabled for raw
+resolution" before any query. A whole-trace raw read stops at 8 MiB of assembled
+text; read one turn instead.
+
 Follow [encrypted raw enrollment](encrypted-raw-values.md) before enabling
 `capture_raw_values` on hooks. Capture uses only signed, locally pinned public
 recipient policy. Exporters can sync ciphertext without a reader identity.
@@ -211,6 +238,12 @@ configuration/environment settings can still enable it. Decrypted output can
 enter the calling agent's model-provider context. Retained ciphertext remains
 after capture is disabled, and new readers cannot automatically decrypt older
 objects. See [security and privacy](../concepts/security-and-privacy.md).
+
+### Compatibility with older collectors
+
+See the [compatibility matrix](../reference/compatibility.md#turn-queries).
+Release note: MCP registrations with `GENTLY_RESOLVE_RAW_VALUES=1` now return
+metadata only unless the call passes `raw: 1`.
 
 ## MCP protocol contract
 

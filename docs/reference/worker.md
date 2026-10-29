@@ -101,9 +101,10 @@ arguments. Use the [CLI](cli.md) for tables and waterfalls, or
 | Operation | Parameters |
 | --- | --- |
 | `traces` | `session_id`, `harness`, `since`, `until`, `limit`, `order` |
-| `trace` | `trace_id`; with `page=1`, also `cursor` and `limit` (1–100) |
-| `spans` | `trace_id`, `session_id`, `harness`, `tool_name`, `name`, `status`, `kind`, `since`, `until`, `limit`, `order` |
-| `stats` | None |
+| `trace` | `trace_id`; with `page=1`, also `cursor`, `limit` (1–100) and `turn_id` (paged only) |
+| `turns` | `trace_id` (required), `since`, `until`, `limit`, `order` |
+| `spans` | `trace_id`, `session_id`, `harness`, `tool_name`, `turn_id`, `name`, `status`, `kind`, `since`, `until`, `limit`, `order` |
+| `stats` | `trace_id`, `turn_id` |
 
 Text filters are exact matches. `since` and `until` are inclusive bounds on raw
 span start, supplied as decimal Unix nanosecond strings. In `traces`, filtering
@@ -115,14 +116,29 @@ canonical decimal timestamps emitted by Gently's hooks.
 `traces` and `spans` default to 50 rows and cap a requested limit at 1,000.
 Missing, non-numeric, or non-positive limits use 50. There is no cursor or offset.
 For `trace`, `limit` is strict and applies only to paged reads (`page=1`); an
-unpaged `trace` query ignores it.
+unpaged `trace` query ignores it. `turns` defaults to and caps at 1,000 rows,
+enough for any session seen so far; its `since` and `until` bound the turn's
+aggregated start (the earliest member, which can precede the turn span).
 
 Trace ordering accepts `start_desc` (default), `start_asc`, `last_activity`,
 `last_activity_desc`, and `last_activity_asc`. `last_activity` is an alias for
-descending activity. Span search accepts `start_desc` (default) and `start_asc`.
-Unknown order values fall back to descending start; ties have no explicit
+descending activity. Span search accepts `start_desc` (default) and `start_asc`;
+`turns` accepts the same two with `start_asc` as the default.
+Unknown order values fall back to the default; ties have no explicit
 secondary sort key. Numeric filters `status` and `kind` use decimal codes.
 Unparseable numeric filters are ignored rather than rejected.
+
+A turn is read as bounded pages only: `op=trace&page=1&turn_id=` returns rows
+whose `turn_id` equals the request, in trace position order, and its cursor
+carries the turn. A cursor used with a different `turn_id`, or without one, is
+`400 Invalid trace cursor`, as is an unscoped cursor used with a `turn_id`.
+An unpaged `trace` query with `turn_id` is `400 turn_id requires page=1`, and
+an empty or over-long (more than 256 characters) `turn_id` is `400`. Trace
+generations are trace-wide, so a scoped page sequence gets `409` on an
+out-of-position insert anywhere in its trace, not only within its turn; repeat
+the read without a cursor. On a collector that predates turn columns, a
+`turn_id` filter on `spans` or `stats` is silently ignored; check for
+`turn_count` on a trace summary first.
 
 ## Query response fields
 
@@ -132,9 +148,10 @@ through JavaScript clients.
 
 | Result | Fields |
 | --- | --- |
-| Trace summary | `trace_id`, `session_id`, `harness`, `start`, `last_activity`, `span_count`, `error_count` |
-| Span row | `span_id`, `trace_id`, `parent_span_id`, `name`, `kind`, `start_unix_nano`, `end_unix_nano`, `status`, `session_id`, `harness`, `tool_name`, `tool_use_id`, `attrs_json`, `resource_json`, `ingested_unix_nano` |
+| Trace summary | `trace_id`, `session_id`, `harness`, `start`, `last_activity`, `span_count`, `error_count`, `turn_count` |
+| Span row | `span_id`, `trace_id`, `parent_span_id`, `name`, `kind`, `start_unix_nano`, `end_unix_nano`, `status`, `session_id`, `harness`, `tool_name`, `tool_use_id`, `turn_id`, `attrs_json`, `resource_json`, `ingested_unix_nano` |
 | Single-trace additions | `effective_start_unix_nano`, `effective_end_unix_nano` |
+| Turn summary | `turn_id`, `turn_span_id`, `name`, `parent_span_id`, `ordinal`, `start`, `end`, `span_count`, `tool_count`, `error_count`, `prompt_bytes` |
 | Tool stats | `tool_name`, `span_count`, `error_count`, `avg_duration_ms` |
 
 Optional context and end fields can be null. `attrs_json` and `resource_json`
@@ -142,6 +159,31 @@ are strings encoding OTLP key/value arrays, not embedded JSON arrays. The Worker
 lifts session and harness fields from resource attributes, with span overrides
 when supplied. It lifts tool name and tool-use ID from span attributes. Lifted
 span keys are removed from `attrs_json`; resource attributes remain intact.
+
+A span's `turn_id` is the id of the turn (one user prompt and everything it
+caused) the span belongs to. Ingest takes the first non-empty of
+`gently.turn_id`, `gently.prompt_id`, `gently.hook.prompt_id` and
+`gently.hook.turn_id`, in that order (Claude Code's turn is its prompt id, and
+some receipts also carry the message turn id); an empty string is no id. Only
+`gently.turn_id` is removed from `attrs_json`; the fallbacks are documented
+receipt and tool attributes and stay. `turn_count` on a trace summary is the
+number of distinct turn ids among the matching spans.
+
+`op=turns` returns one row per distinct `turn_id` in a trace, ascending by
+`start` unless `order=start_desc`. `start` and `end` are the earliest start and
+latest end-or-start over every span of the turn; `span_count` counts them all,
+`tool_count` and `error_count` count tool executions and failed tool executions
+by the same rule as the trace summary. `turn_span_id`, `name` and
+`parent_span_id` describe the turn's `turn:N` span, chosen as the earliest in
+position order when a turn has more than one; `ordinal` is its
+`gently.turn_ordinal` attribute, or the number parsed from `turn:N` when the
+attribute is absent. Ordinals repeat across agent scopes: a subagent's `turn:2`
+and the root's `turn:2` are different turns with different ids, told apart by
+`parent_span_id`. `prompt_bytes` is `gently.prompt.bytes` from the turn's
+`hook:UserPromptSubmit` receipt or turn span. All four of `turn_span_id`,
+`name`, `parent_span_id` and `ordinal` are null for a turn known only from hook
+receipts, which is how historical Codex turns appear (see the migration note
+under [D1 schema](#d1-schema-workerschemasql)). `trace_id` is required.
 
 Trace `error_count` counts status-2 spans with a non-null `tool_name`, excluding
 failed turns, roots and historical permission markers. Tool statistics also
@@ -231,6 +273,25 @@ without the migration, and an earlier Worker returns a null `resource_json`
 for moved rows. `schema.sql` also drops `idx_spans_trace`, `idx_spans_session`
 and `idx_spans_tool`; the `*_start` indexes that begin with the same columns
 serve those lookups.
+
+`spans.turn_id` and its two indexes (`idx_spans_turn_start` and
+`idx_spans_trace_turn_position`, whose trailing key is the trace position
+expression) come from `worker/migrations/0002_turn_id.sql`. The indexes live in
+the migration rather than `schema.sql` because `schema.sql` is re-applied
+before migrations on every start and an index on `turn_id` would fail on a
+database not yet migrated. The migration backfills existing rows in three
+passes: rows carrying a turn attribute take it with the ingest precedence; a
+`turn:N` span takes the most frequent turn of its tagged children; direct
+children of a tagged turn span inherit it. Session roots, `agent:` spans,
+receipts without an id, and Codex turn spans written before the capture side
+stamped `gently.turn_id` (plus their tools) stay untagged; the Codex hook
+receipts are tagged, so `op=turns` lists those turns with a null
+`turn_span_id`. `0003_turn_id_hook_prompt.sql` re-tags receipts that carry both
+`gently.hook.prompt_id` and `gently.hook.turn_id` (older `hook:MessageDisplay`
+rows) from the prompt id, which is Claude Code's turn; it is idempotent and
+touches nothing else. Both backfills change only `turn_id`, so no trace
+generation advances. On a remote D1 with a very large table, chunk the backfill UPDATEs by
+rowid before applying: each must finish within the 30 s statement limit.
 
 `raw_values` keys immutable envelopes by `(tenant_id, raw_ref)`, with capture
 device, key epoch and creation time. D1 stores bounded ciphertext directly;
@@ -358,7 +419,9 @@ Request `op=trace&trace_id=TRACE_ID&page=1` to read a trace in pages. Each page
 is `{"rows":[…],"next_cursor":…,"complete":…}`. Pass `cursor=NEXT_CURSOR` with
 `page=1` for the next page, until `complete` is true and `next_cursor` is null.
 `limit` sets the rows per page, from 1 to 100 (default 100). Other values return
-400. `limit` and `cursor` only apply with `page=1`.
+400. `limit`, `cursor` and `turn_id` only apply with `page=1`; with `turn_id`
+the page sequence covers one turn of the trace (see
+[query parameters](#query-parameters)).
 
 Rows come in order of start time, then span ID. Canonical unsigned decimal
 timestamps sort numerically over the whole u64 range. Any other stored start
@@ -395,7 +458,10 @@ Worker's reason for a 400 or 413.
 
 1. Reapply `worker/schema.sql` to the D1 database. It adds three indexes, the
    `trace_generations` table and its triggers. Every statement is idempotent,
-   and existing traces need no backfill: they start at generation 0.
+   and existing traces need no backfill: they start at generation 0. Then
+   apply migrations: `0002_turn_id.sql` adds `spans.turn_id`, its indexes and
+   the turn backfill that `op=turns` and turn-scoped pages need, and
+   `0003_turn_id_hook_prompt.sql` corrects receipts carrying both hook keys.
 2. Deploy the Worker. Unpaged queries from older CLIs and watchers keep working
    for traces up to 10,000 rows and 8 MiB.
 3. Upgrade the CLI, then restart `gently export --watch --serve-queries`. A

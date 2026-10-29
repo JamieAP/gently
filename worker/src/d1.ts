@@ -15,7 +15,7 @@ export interface Env {
 // silently become query response fields.
 const SPAN_COLUMNS = [
   "span_id", "trace_id", "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano",
-  "status", "session_id", "harness", "tool_name", "tool_use_id", "attrs_json", "resource_json", "ingested_unix_nano",
+  "status", "session_id", "harness", "tool_name", "tool_use_id", "turn_id", "attrs_json", "resource_json", "ingested_unix_nano",
 ];
 
 // A span's resource JSON: its inline copy (rows written before references), or
@@ -44,7 +44,9 @@ function clampLimit(raw: string | null, def = DEFAULT_LIMIT): number {
 }
 
 function startOrder(raw: string | null | undefined, def = START_DESC): string {
-  return raw === START_ASC ? "ASC" : def === START_ASC ? "ASC" : "DESC";
+  if (raw === START_ASC) return "ASC";
+  if (raw === START_DESC) return "DESC";
+  return def === START_ASC ? "ASC" : "DESC";
 }
 
 function traceOrder(raw: string | null | undefined): { column: string; direction: string } {
@@ -144,9 +146,9 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
        INSERT INTO spans
         (tenant_id, span_id, source_device_id, trace_id, parent_span_id, name, kind,
          start_unix_nano, end_unix_nano, status,
-         session_id, harness, tool_name, tool_use_id,
+         session_id, harness, tool_name, tool_use_id, turn_id,
          attrs_json, resource_json, resource_id, ingested_unix_nano)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL,
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?19, ?15, NULL,
          (SELECT id FROM span_resources WHERE tenant_id = ?1 AND device_id = ?3 AND resource_json = ?16), ?17)
        ON CONFLICT(tenant_id, span_id) DO UPDATE SET
          start_unix_nano = CASE
@@ -168,6 +170,7 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
          ${pick("harness")},
          ${pick("tool_name")},
          ${pick("tool_use_id")},
+         ${pick("turn_id")},
          ${pick("attrs_json")},
          ${pick("resource_json")},
          ${pick("resource_id")},
@@ -193,6 +196,7 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
       r.resource_json,
       r.ingested_unix_nano,
       toolReportQuality(r),
+      r.turn_id,
     ),
   );
 
@@ -234,6 +238,7 @@ export interface TraceSummary {
   last_activity: string;
   span_count: number;
   error_count: number;
+  turn_count: number;
 }
 
 // Older producers lifted tool_name onto permission markers. Keep those rows
@@ -290,7 +295,8 @@ export async function traces(
             -- loops) and the session root can too; counting those would drown the
             -- tool-failure signal. The status stays on those spans for rendering;
             -- it just doesn't count here. tool_name IS NOT NULL ⇒ it's a tool span.
-            SUM(status = 2 AND (${TOOL_EXECUTION})) AS error_count
+            SUM(status = 2 AND (${TOOL_EXECUTION})) AS error_count,
+            COUNT(DISTINCT turn_id) AS turn_count
      FROM spans
      ${where}
      GROUP BY trace_id
@@ -300,6 +306,82 @@ export async function traces(
 
   const result = await stmt.all<TraceSummary>();
   return result.results;
+}
+
+// One turn of a trace: a user prompt and everything it caused. `turn_span_id`,
+// `name`, `parent_span_id` and `ordinal` come from the turn:N span and are null
+// for a turn known only from hook receipts (historical Codex turns, see
+// migrations/0002). Bounds and counts aggregate every tagged member.
+export interface TurnSummary {
+  turn_id: string;
+  turn_span_id: string | null;
+  name: string | null;
+  parent_span_id: string | null;
+  ordinal: number | null;
+  start: string;
+  end: string;
+  span_count: number;
+  tool_count: number;
+  error_count: number;
+  prompt_bytes: number | null;
+}
+
+// Both CTEs group by turn_id under the (tenant_id, trace_id, turn_id, position)
+// index, so each is an ordered scan of the trace with no GROUP BY sort; the only
+// sort is the final ORDER BY over one row per turn.
+export function turnsSql(bounds: { since: boolean; until: boolean }, direction: "ASC" | "DESC"): string {
+  return `
+  WITH turn AS MATERIALIZED (
+    SELECT turn_id,
+           MIN(start_unix_nano) AS start,
+           MAX(COALESCE(end_unix_nano, start_unix_nano)) AS end,
+           COUNT(*) AS span_count,
+           SUM(${TOOL_EXECUTION}) AS tool_count,
+           SUM(status = 2 AND (${TOOL_EXECUTION})) AS error_count,
+           MAX(CASE WHEN name = 'hook:UserPromptSubmit' OR name LIKE 'turn:%' THEN
+             (SELECT CAST(json_extract(a.value, '$.value.stringValue') AS INTEGER) FROM json_each(attrs_json) a
+              WHERE json_extract(a.value, '$.key') = 'gently.prompt.bytes') END) AS prompt_bytes
+    FROM spans WHERE tenant_id = ?1 AND trace_id = ?2 AND turn_id IS NOT NULL
+    GROUP BY turn_id
+  ), head AS MATERIALIZED (
+    -- One turn:N row per turn_id. A single MIN() aggregate makes SQLite take the
+    -- bare columns from the minimum row; do not add a second aggregate here.
+    SELECT turn_id, span_id, name, parent_span_id, attrs_json, MIN(${POSITION}) AS first
+    FROM spans WHERE tenant_id = ?1 AND trace_id = ?2 AND turn_id IS NOT NULL AND name LIKE 'turn:%'
+    GROUP BY turn_id
+  )
+  SELECT turn.turn_id, head.span_id AS turn_span_id, head.name, head.parent_span_id,
+         COALESCE(
+           (SELECT CAST(json_extract(a.value, '$.value.stringValue') AS INTEGER) FROM json_each(head.attrs_json) a
+            WHERE json_extract(a.value, '$.key') = 'gently.turn_ordinal'),
+           CASE WHEN head.name LIKE 'turn:%' AND substr(head.name, 6) GLOB '[0-9]*' THEN CAST(substr(head.name, 6) AS INTEGER) END
+         ) AS ordinal,
+         turn.start, turn.end, turn.span_count, turn.tool_count, turn.error_count, turn.prompt_bytes
+  FROM turn LEFT JOIN head ON head.turn_id = turn.turn_id
+  WHERE 1 = 1 ${bounds.since ? "AND turn.start >= ?3" : ""} ${bounds.until ? "AND turn.start <= ?4" : ""}
+  ORDER BY turn.start ${direction}
+  LIMIT ?5`;
+}
+
+export async function turns(
+  env: Env,
+  tenantId: string,
+  params: {
+    trace_id?: string | null;
+    since?: string | null;
+    until?: string | null;
+    limit?: string | null;
+    order?: string | null;
+  },
+): Promise<TurnSummary[]> {
+  const traceId = params.trace_id ?? "";
+  requireTraceId(traceId);
+  const direction = startOrder(params.order, START_ASC) as "ASC" | "DESC";
+  const sql = turnsSql({ since: !!params.since, until: !!params.until }, direction);
+  const res = await env.DB.prepare(sql)
+    .bind(tenantId, traceId, params.since ?? null, params.until ?? null, clampLimit(params.limit ?? null, MAX_LIMIT))
+    .all<TurnSummary>();
+  return res.results;
 }
 
 export interface SpanRow {
@@ -315,6 +397,7 @@ export interface SpanRow {
   harness: string | null;
   tool_name: string | null;
   tool_use_id: string | null;
+  turn_id: string | null;
   attrs_json: string | null;
   resource_json: string | null;
   ingested_unix_nano: string;
@@ -364,7 +447,10 @@ const STORED_BYTES = SPAN_COLUMNS
 // Parentless rows carry those bounds, so admission counts them as row bytes.
 // These observations do not prove capture completeness or actual completion.
 // Raw bounds remain unchanged; TEXT avoids JS integer rounding.
-export function tracePageSql(afterCursor: boolean): string {
+// A turn-scoped page (?7) narrows only the candidate rows: parentless display
+// bounds and child bounds stay trace-wide, so a row reads the same whether it
+// was reached through its turn or through the whole trace.
+export function tracePageSql(afterCursor: boolean, turnScoped = false): string {
   return `WITH agg AS MATERIALIZED (
        SELECT (SELECT start_unix_nano FROM spans WHERE tenant_id = ?1 AND trace_id = ?2
                ORDER BY ${POSITION} LIMIT 1) AS trace_min,
@@ -374,7 +460,7 @@ export function tracePageSql(afterCursor: boolean): string {
        SELECT span_id, ${POSITION} AS position,
               ${STORED_BYTES} + CASE WHEN parent_span_id IS NULL
                 THEN length(CAST(agg.trace_min AS BLOB)) + length(CAST(agg.trace_max AS BLOB)) ELSE 0 END AS stored_bytes
-       FROM spans CROSS JOIN agg WHERE tenant_id = ?1 AND trace_id = ?2
+       FROM spans CROSS JOIN agg WHERE tenant_id = ?1 AND trace_id = ?2 ${turnScoped ? "AND turn_id = ?7" : ""}
          ${afterCursor ? `AND ${POSITION} > ${position("?3", "?4")}` : ""}
        ORDER BY ${POSITION} LIMIT ?5 + 1
      ), ranked AS MATERIALIZED (
@@ -416,9 +502,12 @@ export function tracePageSql(afterCursor: boolean): string {
 
 // A cursor names the last row returned and the trace generation the read began
 // at. Its fields are positions, not credentials: every query stays tenant-scoped.
-interface TraceCursor { v: 1; tenant: string; trace: string; generation: string; start: string; span: string }
+// A turn-scoped read carries its turn, and the cursor is valid only for the
+// same scope: a page sequence never crosses from one turn into another or into
+// the whole trace.
+interface TraceCursor { v: 1; tenant: string; trace: string; generation: string; start: string; span: string; turn?: string }
 
-function decodeCursor(raw: string | null, tenant: string, trace: string): TraceCursor | null {
+function decodeCursor(raw: string | null, tenant: string, trace: string, turn: string | null): TraceCursor | null {
   if (!raw) return null;
   try {
     if (raw.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(raw)) throw new Error();
@@ -426,9 +515,13 @@ function decodeCursor(raw: string | null, tenant: string, trace: string): TraceC
     if (cursor?.v !== 1 || cursor.tenant !== tenant || cursor.trace !== trace
         || typeof cursor.generation !== "string" || !/^[0-9]{1,19}$/.test(cursor.generation)
         || typeof cursor.start !== "string" || cursor.start.length > 128
-        || typeof cursor.span !== "string" || cursor.span.length === 0 || cursor.span.length > 256) throw new Error();
+        || typeof cursor.span !== "string" || cursor.span.length === 0 || cursor.span.length > 256
+        || (cursor.turn !== undefined && typeof cursor.turn !== "string")
+        || (cursor.turn ?? null) !== turn) throw new Error();
     // Rebuild rather than spread: unknown fields never reach the next cursor.
-    return { v: 1, tenant, trace, generation: cursor.generation, start: cursor.start, span: cursor.span };
+    const rebuilt: TraceCursor = { v: 1, tenant, trace, generation: cursor.generation, start: cursor.start, span: cursor.span };
+    if (turn !== null) rebuilt.turn = turn;
+    return rebuilt;
   } catch { throw new ClientError(400, "Invalid trace cursor"); }
 }
 function encodeCursor(cursor: TraceCursor): string {
@@ -447,19 +540,26 @@ function requireTraceId(traceId: string): void {
 // silently truncated array. New clients request page=1 and follow next_cursor.
 export async function trace(env: Env, tenantId: string, traceId: string): Promise<SpanRow[]> {
   requireTraceId(traceId);
-  const slice = await traceSlice(env, tenantId, traceId, null, LEGACY);
+  const slice = await traceSlice(env, tenantId, traceId, null, LEGACY, null);
   if (slice.more) throw new ClientError(413, "Trace requires cursor pagination (page=1)");
   return slice.rows;
 }
 
-export async function tracePage(env: Env, tenantId: string, traceId: string, cursorRaw: string | null, limitRaw: string | null): Promise<TracePage> {
+// A turn-scoped page (turnIdRaw) returns only rows of that turn, in trace
+// position order. Generations are trace-wide, so a scoped read sees 409 on an
+// out-of-position insert anywhere in its trace, not only within its turn.
+export async function tracePage(env: Env, tenantId: string, traceId: string, cursorRaw: string | null, limitRaw: string | null, turnIdRaw: string | null = null): Promise<TracePage> {
   requireTraceId(traceId);
-  const cursor = decodeCursor(cursorRaw, tenantId, traceId);
+  if (turnIdRaw !== null && (turnIdRaw.length === 0 || turnIdRaw.length > 256)) throw new ClientError(400, "Invalid turn_id");
+  const cursor = decodeCursor(cursorRaw, tenantId, traceId, turnIdRaw);
   if (limitRaw !== null && !/^(?:[1-9]|[1-9][0-9]|100)$/.test(limitRaw)) throw new ClientError(400, "Invalid page limit");
-  const slice = await traceSlice(env, tenantId, traceId, cursor, pageBudget(limitRaw === null ? PAGE_ROWS : Number(limitRaw)));
+  const slice = await traceSlice(env, tenantId, traceId, cursor, pageBudget(limitRaw === null ? PAGE_ROWS : Number(limitRaw)), turnIdRaw);
   const last = slice.rows.at(-1);
   const next = slice.more && last
-    ? encodeCursor({ v: 1, tenant: tenantId, trace: traceId, generation: slice.generation, start: last.start_unix_nano, span: last.span_id })
+    ? encodeCursor({
+      v: 1, tenant: tenantId, trace: traceId, generation: slice.generation, start: last.start_unix_nano, span: last.span_id,
+      ...(turnIdRaw === null ? {} : { turn: turnIdRaw }),
+    })
     : null;
   return { rows: slice.rows, next_cursor: next, complete: next === null };
 }
@@ -468,13 +568,14 @@ interface TraceSlice { rows: SpanRow[]; more: boolean; generation: string }
 
 // One page read. The generation and the page come from one D1 batch, which is
 // one transaction, so they describe the same state of the trace.
-async function traceSlice(env: Env, tenantId: string, traceId: string, cursor: TraceCursor | null, budget: Budget): Promise<TraceSlice> {
+async function traceSlice(env: Env, tenantId: string, traceId: string, cursor: TraceCursor | null, budget: Budget, turnId: string | null): Promise<TraceSlice> {
   const state = env.DB.prepare(
     `SELECT CAST(COALESCE((SELECT generation FROM trace_generations WHERE tenant_id = ?1 AND trace_id = ?2), 0) AS TEXT) AS generation,
             (SELECT start_unix_nano FROM spans WHERE tenant_id = ?1 AND trace_id = ?2 AND span_id = ?3) AS cursor_start`,
   ).bind(tenantId, traceId, cursor?.span ?? null);
-  const page = env.DB.prepare(tracePageSql(cursor !== null))
-    .bind(tenantId, traceId, cursor?.start ?? null, cursor?.span ?? null, budget.rows, budget.bytes);
+  // ?7 exists only in the turn-scoped statement; D1 checks the binding count.
+  const page = env.DB.prepare(tracePageSql(cursor !== null, turnId !== null))
+    .bind(tenantId, traceId, cursor?.start ?? null, cursor?.span ?? null, budget.rows, budget.bytes, ...(turnId === null ? [] : [turnId]));
   const [stateResult, pageResult] = await env.DB.batch<Record<string, unknown>>([state, page]);
   const { generation, cursor_start } = stateResult.results[0] as { generation: string; cursor_start: string | null };
   if (cursor && cursor.generation !== generation) {
@@ -510,6 +611,7 @@ export async function spans(
     session_id?: string | null;
     harness?: string | null;
     tool_name?: string | null;
+    turn_id?: string | null;
     name?: string | null;
     status?: string | null;
     kind?: string | null;
@@ -538,6 +640,10 @@ export async function spans(
   if (params.tool_name) {
     conditions.push("tool_name = ?");
     bindings.push(params.tool_name);
+  }
+  if (params.turn_id) {
+    conditions.push("turn_id = ?");
+    bindings.push(params.turn_id);
   }
   if (params.name) {
     conditions.push("name = ?");
@@ -581,7 +687,22 @@ export interface ToolStat {
   // p50/p95 not available in SQLite; see follow-up for approximation
 }
 
-export async function stats(env: Env, tenantId: string): Promise<ToolStat[]> {
+export async function stats(
+  env: Env,
+  tenantId: string,
+  params: { trace_id?: string | null; turn_id?: string | null } = {},
+): Promise<ToolStat[]> {
+  const conditions: string[] = ["tenant_id = ?", `(${TOOL_EXECUTION})`];
+  const bindings: string[] = [tenantId];
+  if (params.trace_id) {
+    requireTraceId(params.trace_id);
+    conditions.push("trace_id = ?");
+    bindings.push(params.trace_id);
+  }
+  if (params.turn_id) {
+    conditions.push("turn_id = ?");
+    bindings.push(params.turn_id);
+  }
   const result = await env.DB.prepare(
     `SELECT
        tool_name,
@@ -605,9 +726,9 @@ export async function stats(env: Env, tenantId: string): Promise<ToolStat[]> {
          END
        ) AS avg_duration_ms
      FROM spans
-     WHERE tenant_id = ? AND (${TOOL_EXECUTION})
+     WHERE ${conditions.join(" AND ")}
      GROUP BY tool_name
      ORDER BY span_count DESC`,
-  ).bind(tenantId).all<ToolStat>();
+  ).bind(...bindings).all<ToolStat>();
   return result.results;
 }

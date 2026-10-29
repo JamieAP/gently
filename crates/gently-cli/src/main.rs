@@ -1,6 +1,8 @@
 //! `gently` - capture OTel traces from coding-harness hooks, ship them to a
 //! Cloudflare collector, and query them from the CLI or over MCP.
 
+#[cfg(unix)]
+mod cmd_enrollment;
 mod cmd_export;
 mod cmd_hook;
 mod cmd_init;
@@ -8,6 +10,8 @@ mod cmd_mcp;
 mod cmd_quarantine;
 mod cmd_query;
 mod cmd_raw;
+#[cfg(unix)]
+mod cmd_raw_open;
 #[cfg(unix)]
 mod cmd_service;
 mod cmd_state;
@@ -28,7 +32,7 @@ mod waterfall;
 use clap::{Parser, Subcommand, ValueEnum};
 use cmd_init::Harness;
 use cmd_query::{Format, TraceFormat};
-use query_client::{SpanFilters, TraceFilters};
+use query_client::{RawMode, SpanFilters, StatsFilters, TraceFilters, TurnFilters};
 
 /// Which coding harness produced the hook event. Selected explicitly because
 /// Claude Code and Codex stdin payloads are too similar to distinguish reliably.
@@ -72,6 +76,15 @@ enum Command {
         #[arg(long, value_enum, default_value_t = HarnessKind::Claude)]
         harness: HarnessKind,
     },
+    /// Ingest one normalized supervisor event. Requires trusted encrypted raw policy.
+    Capture {
+        /// Which harness produced the event.
+        #[arg(long, value_enum, default_value_t = HarnessKind::Codex)]
+        harness: HarnessKind,
+        /// Emit a bounded JSON receipt after the encrypted capture is committed.
+        #[arg(long)]
+        json: bool,
+    },
     /// Drain the local outbox to the collector.
     Export {
         /// Keep draining new hook events after one secret-store unlock.
@@ -89,6 +102,10 @@ enum Command {
         /// Seconds between drains in watch mode.
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=60))]
         interval_secs: u64,
+        /// Inherited file descriptor containing an encrypted reader identity.
+        /// Used only by the local query broker; keys remain in this process.
+        #[arg(long, requires = "serve_queries", value_parser = clap::value_parser!(i32).range(3..))]
+        identity_fd: Option<i32>,
         /// Retry retained ciphertext previously rejected by the collector.
         #[arg(long)]
         retry_raw_quarantine: bool,
@@ -133,24 +150,73 @@ enum Command {
     },
     /// List recent traces.
     Traces {
+        /// Maximum number of traces to return.
         #[arg(long)]
         limit: Option<u32>,
+        /// Only traces from this harness: claude-code or codex.
         #[arg(long)]
         harness: Option<String>,
+        /// Only the trace of this exact session id.
         #[arg(long)]
         session_id: Option<String>,
+        /// Earliest trace start, as a decimal Unix timestamp in nanoseconds.
         #[arg(long)]
         since: Option<String>,
+        /// Latest trace start, as a decimal Unix timestamp in nanoseconds.
         #[arg(long)]
         until: Option<String>,
+        /// Sort order: start_desc (default), start_asc, last_activity,
+        /// last_activity_desc or last_activity_asc.
         #[arg(long)]
         order: Option<String>,
+        /// Print the collector rows as JSON instead of a table.
         #[arg(long)]
         json: bool,
     },
-    /// Show one trace as a span tree, JSON, or a timing waterfall.
-    Trace {
+    /// List the turns (user prompts) of one trace with span, tool and error counts.
+    Turns {
+        /// Trace id from `gently traces`.
         trace_id: String,
+        /// Earliest turn start, as a decimal Unix timestamp in nanoseconds.
+        #[arg(long)]
+        since: Option<String>,
+        /// Latest turn start, as a decimal Unix timestamp in nanoseconds.
+        #[arg(long)]
+        until: Option<String>,
+        /// Maximum number of turns to return.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Sort order: start_asc (default) or start_desc.
+        #[arg(long)]
+        order: Option<String>,
+        /// Print the collector rows as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one trace, or one turn of it, as a span tree, JSON, or a timing waterfall.
+    Trace {
+        /// Trace id from `gently traces`.
+        trace_id: String,
+        /// Read one turn only: its ordinal from `gently turns` (e.g. `3`) or its turn id.
+        #[arg(long)]
+        turn: Option<String>,
+        /// Read a single page starting at this cursor (a previous page's
+        /// next_cursor). Requires --json.
+        #[arg(long, requires = "json", conflicts_with = "waterfall")]
+        cursor: Option<String>,
+        /// Read a single page of at most N rows (1..=100) and print
+        /// {rows,next_cursor,complete}. Requires --json.
+        #[arg(
+            long,
+            requires = "json",
+            conflicts_with = "waterfall",
+            value_parser = clap::value_parser!(u32).range(1..=100)
+        )]
+        page_limit: Option<u32>,
+        /// Decrypt raw prompt/tool values into attrs_json (requires an enabled reader).
+        #[arg(long)]
+        raw: bool,
+        /// Print the span rows as JSON instead of a tree.
         #[arg(long, conflicts_with = "waterfall")]
         json: bool,
         /// Render a timing waterfall and trace integrity checks.
@@ -161,33 +227,59 @@ enum Command {
     Waterfall,
     /// Search spans.
     Spans {
+        /// Only spans of this trace id.
         #[arg(long)]
         trace_id: Option<String>,
+        /// Only spans of this turn id (from `gently turns --json`).
+        #[arg(long)]
+        turn_id: Option<String>,
+        /// Only spans of this exact session id.
         #[arg(long)]
         session_id: Option<String>,
+        /// Only spans from this harness: claude-code or codex.
         #[arg(long)]
         harness: Option<String>,
+        /// Only spans of this tool, e.g. Bash.
         #[arg(long)]
         tool_name: Option<String>,
+        /// Only spans with this exact span name.
         #[arg(long)]
         name: Option<String>,
+        /// Only spans with this OTLP status code: 0 unset, 1 ok, 2 error.
         #[arg(long)]
         status: Option<String>,
+        /// Only spans of this OTLP kind code: 1 internal (session, turn,
+        /// agent), 3 client (tool).
         #[arg(long)]
         kind: Option<String>,
+        /// Earliest span start, as a decimal Unix timestamp in nanoseconds.
         #[arg(long)]
         since: Option<String>,
+        /// Latest span start, as a decimal Unix timestamp in nanoseconds.
         #[arg(long)]
         until: Option<String>,
+        /// Maximum number of spans to return.
         #[arg(long)]
         limit: Option<u32>,
+        /// Sort order: start_desc (default) or start_asc.
         #[arg(long)]
         order: Option<String>,
+        /// Decrypt raw prompt/tool values into attrs_json (requires an enabled reader).
+        #[arg(long)]
+        raw: bool,
+        /// Print the collector rows as JSON instead of a table.
         #[arg(long)]
         json: bool,
     },
     /// Per-tool rollup statistics.
     Stats {
+        /// Limit the rollup to one trace id.
+        #[arg(long)]
+        trace_id: Option<String>,
+        /// Limit the rollup to one turn id; requires --trace-id.
+        #[arg(long, requires = "trace_id")]
+        turn_id: Option<String>,
+        /// Print the rollup as JSON instead of a table.
         #[arg(long)]
         json: bool,
     },
@@ -202,6 +294,12 @@ enum Command {
 }
 
 fn main() {
+    // Query output is routinely piped into `head` or `jq`; a closed pipe should
+    // end the command quietly, not panic in `println!`.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
 
     // The hook path is special: it must never return a non-zero exit nor print
@@ -226,15 +324,22 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Uninstall { codex: true, .. } => cmd_init::run_uninstall(Harness::Codex),
         Command::Uninstall { .. } => anyhow::bail!("choose --claude or --codex"),
         Command::Hook { .. } => unreachable!("handled in main"),
+        Command::Capture { harness, json } => cmd_hook::capture(harness, json),
         Command::Export {
             watch,
             serve_queries,
             preserve_backlog: _,
             interval_secs,
+            identity_fd,
             retry_raw_quarantine,
         } => {
             if watch {
-                cmd_export::watch(interval_secs, serve_queries, retry_raw_quarantine)
+                cmd_export::watch(
+                    interval_secs,
+                    serve_queries,
+                    retry_raw_quarantine,
+                    identity_fd,
+                )
             } else {
                 cmd_export::run(retry_raw_quarantine)
             }
@@ -280,12 +385,39 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             },
             Format::from_json_flag(json),
         ),
+        Command::Turns {
+            trace_id,
+            since,
+            until,
+            limit,
+            order,
+            json,
+        } => cmd_query::turns(
+            trace_id,
+            TurnFilters {
+                since,
+                until,
+                limit,
+                order,
+            },
+            Format::from_json_flag(json),
+        ),
         Command::Trace {
             trace_id,
+            turn,
+            cursor,
+            page_limit,
+            raw,
             json,
             waterfall,
         } => cmd_query::trace(
-            trace_id,
+            cmd_query::TraceRequest {
+                trace_id,
+                turn,
+                cursor,
+                page_limit,
+                raw: raw_mode(raw),
+            },
             if waterfall {
                 TraceFormat::Waterfall
             } else if json {
@@ -297,6 +429,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Waterfall => cmd_query::waterfall(),
         Command::Spans {
             trace_id,
+            turn_id,
             session_id,
             harness,
             tool_name,
@@ -307,10 +440,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             until,
             limit,
             order,
+            raw,
             json,
         } => cmd_query::spans(
             SpanFilters {
                 trace_id,
+                turn_id,
                 session_id,
                 harness,
                 tool_name,
@@ -322,9 +457,25 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 limit,
                 order,
             },
+            raw_mode(raw),
             Format::from_json_flag(json),
         ),
-        Command::Stats { json } => cmd_query::stats(Format::from_json_flag(json)),
+        Command::Stats {
+            trace_id,
+            turn_id,
+            json,
+        } => cmd_query::stats(
+            StatsFilters { trace_id, turn_id },
+            Format::from_json_flag(json),
+        ),
         Command::Whoami { pane, json } => cmd_query::whoami(pane, Format::from_json_flag(json)),
+    }
+}
+
+fn raw_mode(raw: bool) -> RawMode {
+    if raw {
+        RawMode::Resolve
+    } else {
+        RawMode::Metadata
     }
 }

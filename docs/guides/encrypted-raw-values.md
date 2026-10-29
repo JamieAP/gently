@@ -190,9 +190,25 @@ without a terminal cannot unlock that identity: launch its reader process from
 an interactive terminal or use an enrolled Mac hardware reader. Never supply
 passphrases through environment variables or command arguments.
 
-Objects support up to 256 KiB of serialized plaintext and 512 KiB of age
-ciphertext. The collector bounds each JSON request to 1 MiB. Oversized raw
-content is not retained; metadata byte lengths remain visible. Ciphertext
+On Unix, a client can instead leave `raw_identity` unset and rely on the
+private query socket: `resolve_raw_values = true` is accepted when
+`GENTLY_QUERY_SOCKET` names an owner-only socket, and resolution is then
+performed by the unlocked `gently export --watch --serve-queries` watcher,
+provided its supervisor handed it a reader identity with `--identity-fd`. The
+watcher decrypts in memory on behalf of same-user clients and never writes
+plaintext. A watcher started without an identity reports `raw reader is
+unavailable` to such clients while still serving metadata.
+
+A single object holds up to 256 KiB of serialized plaintext and 512 KiB of
+age ciphertext, and the collector bounds each JSON request to 1 MiB. A larger
+event, up to 8 MiB serialized, is split into independently encrypted 128 KiB
+chunks plus one encrypted manifest that lists and authenticates every chunk;
+the span carries only the manifest's reference. The capture host stores the
+chunks and manifest as one dependency group and uploads the manifest only after
+every chunk has been accepted, so a reference never becomes visible remotely
+while its event is incomplete. Readers reassemble the complete set or fail
+explicitly; no partial event is returned. Content over 8 MiB is still recorded
+as `oversized` and not retained; metadata byte lengths remain visible. Ciphertext
 retention has no fixed total byte limit, so capture continues while disk space
 is available. Existing objects, including pending uploads, are never evicted
 automatically. Inspect `gently status` for storage failures and retained and pending object byte
@@ -211,6 +227,49 @@ bounded: `export_batch` 1–4096 and export/query timeouts
 Run `gently config --check` or the local launcher's `--check` before starting:
 these check public capture policy, configured reader path and an existing
 state schema without requesting credentials or unlocking an identity.
+
+## Workspace readers for disposable environments
+
+A test or CI workspace that must decrypt its own raw values should not hold a
+long-lived reader. `gently raw enrollment serve` runs on the owner device for
+the duration of a run: it unlocks the owner key once (from `--identity` or an
+inherited `--identity-fd`), listens on an owner-only Unix socket, and issues
+each requesting tenant a fresh run-scoped reader identity together with a
+signed one-reader manifest and trust pin. The reader identity is also sealed to
+the owner's `--recipient`s so the owner can reopen the workspace's exports
+later with `gently raw open`.
+
+```sh
+# owner device, for one run
+gently raw enrollment serve --socket "$RUN_DIR/enroll.sock" \
+  --owner-key ~/.gently/keys/owner.age --identity ~/.gently/keys/reader.age \
+  --recipient AGE_PUBLIC_READER_RECIPIENT
+
+# workspace, same user: the handoff is private and goes only to a pipe
+gently raw enrollment request --socket "$RUN_DIR/enroll.sock" --tenant ci-run-42 \
+  | workspace-consumer
+```
+
+The handoff is one JSON line with `manifest`, `trust`, `identity_b64` (the
+plaintext age identity, base64) and `encrypted_identity_b64` (the same identity
+sealed to the owner recipients). The consumer writes `manifest` to
+`raw_manifest`, `trust` to `raw_trust`, the decoded identity to a private
+`raw_identity` file, and keeps `encrypted_identity_b64` with the export as
+`telemetry/reader.age`. To continue a retained workspace at a new epoch, pipe
+its retained `{"manifest","trust","encrypted_identity_b64"}` into `request`
+on stdin; the service refuses a different owner, a tenant mismatch, or a reader
+that is not in the retained policy. The service answers each tenant once per
+run, rejects requests over 256 KiB or from another user, and keeps serving
+after a rejection. Workspace readers expire after 24 hours.
+
+To read such an export later, build a request with the export's
+`telemetry/reader.age` as `encrypted_identity`, its signed `manifest` and
+`trust`, and the raw `objects`, then run
+`gently raw open --identity ~/.gently/keys/reader.age < request.json`. The
+owner's reader unseals the run reader once, every object is checked against its
+own context and the verified policy, chunked events are reassembled, and the
+plaintext fields are written to stdout as one JSON document. Objects from a
+different tenant or policy are counted and skipped, never decrypted.
 
 ## Enrollment changes and revocation
 

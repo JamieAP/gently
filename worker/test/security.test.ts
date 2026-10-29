@@ -306,6 +306,7 @@ describe("metadata ingest plaintext guards", () => {
       const response = await SELF.fetch(`https://x/v1/query?tenant_id=personal&op=${op}`, { headers: headers() });
       const rows = await response.json<Array<Record<string, unknown>>>();
       expect(rows).toHaveLength(1);
+      expect(rows[0]).toHaveProperty("turn_id");
       expect(rows[0]).not.toHaveProperty("tenant_id");
       expect(rows[0]).not.toHaveProperty("ciphertext_b64");
       expect(rows[0]).not.toHaveProperty("envelope_json");

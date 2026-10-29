@@ -8,7 +8,9 @@
 
 use crate::config::Config;
 use crate::mcp_jq;
-use crate::query_client::{QueryClient, SpanFilters, TraceFilters};
+use crate::query_client::{
+    QueryClient, RawMode, SpanFilters, StatsFilters, TraceFilters, TurnFilters,
+};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -45,7 +47,7 @@ enum ToolFailure {
     #[error(
         "tool result is {0} bytes, over the {limit}-byte limit; \
          select fields with jq (for example map({{span_id, name, tool_name, status}})) \
-         or use search_spans with trace_id and limit",
+         or use search_spans with trace_id and limit, or read one turn with get_turn",
         limit = MAX_TOOL_RESULT_BYTES
     )]
     ResultTooLarge(usize),
@@ -419,7 +421,7 @@ fn call_tool(params: &Value, client: &QueryClient, rt: &tokio::runtime::Runtime)
     let payload: Value = match name {
         "list_traces" | "sessions" => {
             let f = TraceFilters {
-                limit: args.get("limit").and_then(Value::as_f64).map(|v| v as u32),
+                limit: limit_arg(&args),
                 harness: str_arg(&args, "harness"),
                 session_id: str_arg(&args, "session_id"),
                 since: str_arg(&args, "since"),
@@ -429,45 +431,40 @@ fn call_tool(params: &Value, client: &QueryClient, rt: &tokio::runtime::Runtime)
             serde_json::to_value(rt.block_on(client.traces(&f))?)?
         }
         "get_trace" => {
-            let trace_id = args
-                .get("trace_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            serde_json::to_value(rt.block_on(client.trace(trace_id))?)?
+            serde_json::to_value(rt.block_on(client.trace(&trace_id_arg(&args), raw_arg(&args)))?)?
+        }
+        "get_trace_page" | "get_turn" => {
+            let page = rt.block_on(client.trace_page(
+                &trace_id_arg(&args),
+                str_arg(&args, "turn_id").as_deref(),
+                str_arg(&args, "cursor").as_deref(),
+                limit_arg(&args),
+                raw_arg(&args),
+            ))?;
+            serde_json::to_value(page)?
+        }
+        "list_turns" => {
+            let f = TurnFilters {
+                since: str_arg(&args, "since"),
+                until: str_arg(&args, "until"),
+                limit: limit_arg(&args),
+                order: str_arg(&args, "order"),
+            };
+            serde_json::to_value(rt.block_on(client.turns(&trace_id_arg(&args), &f))?)?
         }
         "search_spans" => {
-            let f = SpanFilters {
-                trace_id: str_arg(&args, "trace_id"),
-                session_id: str_arg(&args, "session_id"),
-                harness: str_arg(&args, "harness"),
-                tool_name: str_arg(&args, "tool_name"),
-                name: str_arg(&args, "name"),
-                status: str_arg(&args, "status"),
-                kind: str_arg(&args, "kind"),
-                since: str_arg(&args, "since"),
-                until: str_arg(&args, "until"),
-                limit: args.get("limit").and_then(Value::as_f64).map(|v| v as u32),
-                order: str_arg(&args, "order"),
-            };
-            serde_json::to_value(rt.block_on(client.spans(&f))?)?
+            serde_json::to_value(rt.block_on(client.spans(&span_filters(&args), raw_arg(&args)))?)?
         }
-        "trace_stats" => serde_json::to_value(rt.block_on(client.stats())?)?,
+        "trace_stats" => {
+            let f = StatsFilters {
+                trace_id: str_arg(&args, "trace_id"),
+                turn_id: str_arg(&args, "turn_id"),
+            };
+            serde_json::to_value(rt.block_on(client.stats(&f))?)?
+        }
         "response_fields" => response_fields(str_arg(&args, "tool").as_deref())?,
         "span_attr_keys" => {
-            let f = SpanFilters {
-                trace_id: str_arg(&args, "trace_id"),
-                session_id: str_arg(&args, "session_id"),
-                harness: str_arg(&args, "harness"),
-                tool_name: str_arg(&args, "tool_name"),
-                name: str_arg(&args, "name"),
-                status: str_arg(&args, "status"),
-                kind: str_arg(&args, "kind"),
-                since: str_arg(&args, "since"),
-                until: str_arg(&args, "until"),
-                limit: args.get("limit").and_then(Value::as_f64).map(|v| v as u32),
-                order: str_arg(&args, "order"),
-            };
-            let rows = rt.block_on(client.spans(&f))?;
+            let rows = rt.block_on(client.spans(&span_filters(&args), RawMode::Metadata))?;
             span_attr_keys(&rows)
         }
         other => anyhow::bail!("unknown tool: {other}"),
@@ -498,24 +495,58 @@ fn str_arg(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+fn trace_id_arg(args: &Value) -> String {
+    str_arg(args, "trace_id").unwrap_or_default()
+}
+
+/// `raw: 1` asks for decrypted raw values; anything else is metadata only.
+fn raw_arg(args: &Value) -> RawMode {
+    if args.get("raw").and_then(Value::as_f64) == Some(1.0) {
+        RawMode::Resolve
+    } else {
+        RawMode::Metadata
+    }
+}
+
+fn limit_arg(args: &Value) -> Option<u32> {
+    args.get("limit").and_then(Value::as_f64).map(|v| v as u32)
+}
+
+fn span_filters(args: &Value) -> SpanFilters {
+    SpanFilters {
+        trace_id: str_arg(args, "trace_id"),
+        turn_id: str_arg(args, "turn_id"),
+        session_id: str_arg(args, "session_id"),
+        harness: str_arg(args, "harness"),
+        tool_name: str_arg(args, "tool_name"),
+        name: str_arg(args, "name"),
+        status: str_arg(args, "status"),
+        kind: str_arg(args, "kind"),
+        since: str_arg(args, "since"),
+        until: str_arg(args, "until"),
+        limit: limit_arg(args),
+        order: str_arg(args, "order"),
+    }
+}
+
 fn response_fields(tool: Option<&str>) -> Result<Value> {
     let all = json!({
         "list_traces": {
-            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count"],
+            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count", "turn_count"],
             "jq_examples": [
                 "map({session_id, harness, last_activity})",
                 ".[] | {trace_id, last_activity}"
             ]
         },
         "sessions": {
-            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count"],
+            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count", "turn_count"],
             "jq_examples": [
                 "map({session_id, harness, last_activity})",
                 ".[] | {trace_id, last_activity}"
             ]
         },
         "get_trace": {
-            "fields": ["span_id", "trace_id", "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "status", "session_id", "harness", "tool_name", "tool_use_id", "resource_json", "attrs_json"],
+            "fields": ["span_id", "trace_id", "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "status", "session_id", "harness", "tool_name", "tool_use_id", "turn_id", "resource_json", "attrs_json", "effective_start_unix_nano", "effective_end_unix_nano"],
             "notes": ["attrs_json and resource_json are JSON-encoded OTLP key/value arrays"],
             "jq_examples": [
                 "map({name, tool_name, status})",
@@ -523,11 +554,35 @@ fn response_fields(tool: Option<&str>) -> Result<Value> {
             ]
         },
         "search_spans": {
-            "fields": ["span_id", "trace_id", "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "status", "session_id", "harness", "tool_name", "tool_use_id", "resource_json", "attrs_json"],
+            "fields": ["span_id", "trace_id", "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "status", "session_id", "harness", "tool_name", "tool_use_id", "turn_id", "resource_json", "attrs_json", "effective_start_unix_nano", "effective_end_unix_nano"],
             "notes": ["attrs_json and resource_json are JSON-encoded OTLP key/value arrays"],
             "jq_examples": [
                 "map({name, tool_name, status})",
                 "map(select(.tool_name == \"Bash\") | {name, start_unix_nano})"
+            ]
+        },
+        "get_trace_page": {
+            "fields": ["rows", "next_cursor", "complete"],
+            "notes": ["rows have the get_trace fields; pass next_cursor back until complete is true"],
+            "jq_examples": [
+                ".rows | map({name, tool_name, status})",
+                "{next_cursor, complete}"
+            ]
+        },
+        "get_turn": {
+            "fields": ["rows", "next_cursor", "complete"],
+            "notes": ["rows have the get_trace fields; most turns fit in one page"],
+            "jq_examples": [
+                ".rows | map({name, tool_name, status})",
+                "{next_cursor, complete}"
+            ]
+        },
+        "list_turns": {
+            "fields": ["turn_id", "turn_span_id", "name", "parent_span_id", "ordinal", "start", "end", "span_count", "tool_count", "error_count", "prompt_bytes"],
+            "notes": ["turn_span_id, name and ordinal are null for turns known only from hook receipts"],
+            "jq_examples": [
+                "map(select(.error_count > 0) | {turn_id, ordinal, error_count})",
+                "max_by(.span_count)"
             ]
         },
         "trace_stats": {
@@ -612,9 +667,45 @@ fn tool_specs() -> Value {
         },
         {
             "name": "get_trace",
-            "description": "Get all spans for a trace id (for tree reconstruction). Results over 8 MiB of text are refused; use jq to select fields.",
+            "description": "Get all spans for a trace id (for tree reconstruction). Large sessions: use list_turns then get_turn instead. raw=1 decrypts raw values when this reader is enabled for them (default metadata only). Results over 8 MiB of text are refused; use jq to select fields.",
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["trace_id"], "properties": {
                 "trace_id": {"type": "string"},
+                "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw prompt/tool values (reader must be enabled); default 0"},
+                "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
+            }}
+        },
+        {
+            "name": "get_trace_page",
+            "description": "One bounded page (1-100 rows) of a trace, oldest first. Returns {rows, next_cursor, complete}; pass next_cursor back until complete is true. A 'trace changed' error means restart without a cursor.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["trace_id"], "properties": {
+                "trace_id": {"type": "string"},
+                "cursor": {"type": "string", "description": "next_cursor from the previous page"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "rows per page (default 100)"},
+                "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw values; default 0"},
+                "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
+            }}
+        },
+        {
+            "name": "list_turns",
+            "description": "List the turns (user prompts) of one trace with span/tool/error counts and bounds, oldest first by default. Use get_turn with a turn_id to read one turn.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["trace_id"], "properties": {
+                "trace_id": {"type": "string"},
+                "since": {"type": "string", "description": "minimum turn start_unix_nano (decimal nanoseconds)"},
+                "until": {"type": "string", "description": "maximum turn start_unix_nano (decimal nanoseconds)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max turns"},
+                "order": {"type": "string", "enum": ["start_asc", "start_desc"], "description": "sort order"},
+                "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
+            }}
+        },
+        {
+            "name": "get_turn",
+            "description": "Spans of one turn (its turn span, tools, marks, subagents and hook receipts) as a bounded page: {rows, next_cursor, complete}. Most turns fit in one page; pass next_cursor back while complete is false.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["trace_id", "turn_id"], "properties": {
+                "trace_id": {"type": "string"},
+                "turn_id": {"type": "string", "description": "turn_id from list_turns (the harness prompt/turn id)"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw values; default 0"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
@@ -623,6 +714,7 @@ fn tool_specs() -> Value {
             "description": "Search spans by indexed columns; newest first by default.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "trace_id": {"type": "string"},
+                "turn_id": {"type": "string", "description": "exact turn id from list_turns"},
                 "session_id": {"type": "string"},
                 "harness": {"type": "string", "description": "filter by harness, e.g. codex"},
                 "tool_name": {"type": "string"},
@@ -633,13 +725,16 @@ fn tool_specs() -> Value {
                 "until": {"type": "string", "description": "start_unix_nano upper bound"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
                 "order": {"type": "string", "enum": ["start_desc", "start_asc"], "description": "sort order"},
+                "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw prompt/tool values (reader must be enabled); default 0"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
         {
             "name": "trace_stats",
-            "description": "Per-tool rollups: span counts, error counts, average duration.",
+            "description": "Per-tool rollups: span counts, error counts, average duration. Optionally scoped to one trace and/or turn.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "limit to one trace"},
+                "turn_id": {"type": "string", "description": "limit to one turn (exact turn id)"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
@@ -647,7 +742,7 @@ fn tool_specs() -> Value {
             "name": "response_fields",
             "description": "Describe top-level JSON response fields for gently MCP tools.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                "tool": {"type": "string", "enum": ["list_traces", "sessions", "get_trace", "search_spans", "trace_stats", "span_attr_keys"]},
+                "tool": {"type": "string", "enum": ["list_traces", "sessions", "get_trace", "get_trace_page", "list_turns", "get_turn", "search_spans", "trace_stats", "span_attr_keys"]},
                 "jq": {"type": "string", "description": "local jq filter applied to the schema result before returning"}
             }}
         },
@@ -656,6 +751,7 @@ fn tool_specs() -> Value {
             "description": "Discover span/resource attribute keys across recent matching spans.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "trace_id": {"type": "string"},
+                "turn_id": {"type": "string", "description": "exact turn id from list_turns"},
                 "session_id": {"type": "string"},
                 "harness": {"type": "string", "description": "filter by harness, e.g. codex"},
                 "tool_name": {"type": "string"},
@@ -704,6 +800,59 @@ mod schema_tests {
         }
     }
     #[test]
+    fn turn_tool_schemas_enforce_their_bounds() {
+        let call = |name: &str, args: Value| validate_tool(&json!({"name":name,"arguments":args}));
+        assert!(call("search_spans", json!({"raw": 2})).is_err());
+        assert!(call("search_spans", json!({"raw": 1})).is_ok());
+        assert!(call("get_trace_page", json!({"trace_id":"t","turn_id":"x"})).is_err());
+        assert!(call(
+            "get_turn",
+            json!({"trace_id":"t","turn_id":"x","limit":101})
+        )
+        .is_err());
+        assert!(call(
+            "get_turn",
+            json!({"trace_id":"t","turn_id":"x","limit":100})
+        )
+        .is_ok());
+        assert!(call("list_turns", json!({"trace_id":"t","limit":1000})).is_ok());
+    }
+    #[test]
+    fn raw_argument_defaults_to_metadata() {
+        assert_eq!(raw_arg(&json!({})), RawMode::Metadata);
+        assert_eq!(raw_arg(&json!({"raw": 0})), RawMode::Metadata);
+        assert_eq!(raw_arg(&json!({"raw": 1})), RawMode::Resolve);
+    }
+    #[test]
+    fn response_fields_cover_every_tool_except_response_fields_itself() {
+        let all = response_fields(None).unwrap();
+        let specs = tool_specs();
+        let spec_names: Vec<&str> = specs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .filter(|n| *n != "response_fields")
+            .collect();
+        let enum_values = specs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "response_fields")
+            .unwrap()["inputSchema"]["properties"]["tool"]["enum"]
+            .clone();
+        for name in spec_names {
+            assert!(
+                all.get(name).is_some(),
+                "{name} missing from response_fields()"
+            );
+            assert!(
+                enum_values.as_array().unwrap().contains(&json!(name)),
+                "{name}"
+            );
+        }
+    }
+    #[test]
     fn integer_schema_uses_preserved_decimal_not_rounded_f64() {
         for (number, valid) in [
             ("1.00000000000000001", false),
@@ -737,6 +886,8 @@ mod schema_tests {
             anyhow::anyhow!(private).context(QueryFailure::TraceRawBudget),
             anyhow::anyhow!(private).context(QueryFailure::TraceTooLarge),
             anyhow::anyhow!(private).context(QueryFailure::TraceUnstable),
+            anyhow::anyhow!(private).context(QueryFailure::RawNotEnabled),
+            anyhow::anyhow!(private).context(QueryFailure::TurnsUnsupported),
         ] {
             assert!(!tool_failure(&error).contains(private));
         }
@@ -902,6 +1053,8 @@ mod result_tests {
             QueryFailure::TraceRawBudget,
             QueryFailure::TraceTooLarge,
             QueryFailure::TraceUnstable,
+            QueryFailure::RawNotEnabled,
+            QueryFailure::TurnsUnsupported,
         ] {
             let text = tool_failure(&failure.into());
             assert_eq!(text, failure.to_string());

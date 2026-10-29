@@ -197,7 +197,7 @@ impl PreparedRaw {
     }
     /// Run inside the event transaction, after apply, so field bindings cover
     /// both emitted spans and pending tools whose close arrives in a later hook.
-    pub fn seal_for_spans(self, store: &Store, spans: &[Span]) -> Result<RawObject> {
+    pub fn seal_for_spans(self, store: &Store, spans: &[Span]) -> Result<Vec<RawObject>> {
         let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for span in spans {
             collect_bindings(
@@ -222,7 +222,7 @@ impl PreparedRaw {
             self.fields.keys().all(|field| bindings.contains_key(field)),
             "raw field has no owning span"
         );
-        Ok(gently_raw::seal(
+        Ok(gently_raw::seal_chunked(
             &self.manifest,
             self.context,
             self.fields,
@@ -515,6 +515,7 @@ mod tests {
             harness: Some("codex".into()),
             tool_name: None,
             tool_use_id: None,
+            turn_id: None,
             effective_start_unix_nano: None,
             effective_end_unix_nano: None,
             resource_json: Some(

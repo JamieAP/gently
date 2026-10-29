@@ -57,6 +57,7 @@ pub fn run(json: bool) -> Result<()> {
                     "last_ok_unix_nano": h.last_ok_unix_nano},
                 "raw": {"objects": raw.objects, "bytes": raw.bytes,
                     "pending": raw.pending_objects, "pending_bytes": raw.pending_bytes,
+                    "delivered": raw.delivered_objects, "delivered_bytes": raw.delivered_bytes,
                     "quarantined": raw.quarantined_objects,
                     "quarantined_bytes": raw.quarantined_bytes,
                     "last_rejection_status": raw.last_rejection_status,
@@ -101,6 +102,14 @@ pub fn run(json: bool) -> Result<()> {
     t.add_row(vec![Cell::new("device_id"), Cell::new(&cfg.device_id)]);
     t.add_row(vec![Cell::new("raw_objects"), Cell::new(raw.objects)]);
     t.add_row(vec![Cell::new("raw_bytes"), Cell::new(raw.bytes)]);
+    t.add_row(vec![
+        Cell::new("raw_delivered"),
+        Cell::new(raw.delivered_objects),
+    ]);
+    t.add_row(vec![
+        Cell::new("raw_delivered_bytes"),
+        Cell::new(raw.delivered_bytes),
+    ]);
     t.add_row(vec![
         Cell::new("raw_pending"),
         Cell::new(raw.pending_objects),

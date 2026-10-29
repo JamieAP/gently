@@ -119,6 +119,9 @@ gently raw identity --out PATH
 gently raw owner-key --recipient AGE_PUBLIC_RECIPIENT [--recipient AGE_PUBLIC_RECOVERY_RECIPIENT] --out PATH
 gently raw sign --manifest UNSIGNED_JSON --owner-key OWNER_AGE --identity READER_IDENTITY --out SIGNED_JSON
 gently raw trust --manifest SIGNED_JSON --owner-public OWNER_PUBLIC_KEY_BASE64 --out TRUST_JSON
+gently raw open --identity READER_IDENTITY < REQUEST_JSON > PLAINTEXT_JSON
+gently raw enrollment serve --socket PATH --owner-key OWNER_AGE (--identity PATH | --identity-fd N) --recipient AGE_PUBLIC_RECIPIENT...
+gently raw enrollment request --socket PATH --tenant TENANT_ID [< RETAINED_JSON] | WORKSPACE_CONSUMER
 ```
 
 `identity` obtains a passphrase through a private terminal prompt, writes an
@@ -130,6 +133,26 @@ owner root and refuses root replacement, minimum-epoch rollback or a different
 manifest at the pinned epoch. Software reading and signing require an attached
 private terminal for passphrase entry. Commands
 never print private keys or passphrases. Software keys are not hardware bound.
+
+`open` (Unix) reads one JSON request on stdin holding a retained export's
+`encrypted_identity` (the sealed run reader), signed `manifest`, `trust` pin
+and raw `objects`, unseals the run reader with `--identity` (a Secure Enclave
+identity asks for user presence once), checks it against the verified policy,
+opens every object against its own authenticated context, reassembles chunked
+events and writes the plaintext fields as one JSON document on stdout. Requests
+are bounded to 64 MiB and 20,000 objects; nothing is written to disk.
+
+`enrollment serve` (Unix) unlocks the owner key once, through `--identity` or
+an inherited private descriptor `--identity-fd`, and answers requests on an
+owner-only Unix socket. Each request names a tenant; the service issues a
+fresh run-scoped reader identity sealed to the given `--recipient`s with a
+signed one-reader manifest and trust pin, or, when the request carries a
+retained manifest, trust and sealed identity, resumes that reader at the next
+epoch. `enrollment request` connects to that socket and writes the private
+handoff to stdout, refusing a terminal; pipe it straight into the workspace
+consumer. The service answers one tenant once per run and rejects malformed,
+oversized (over 256 KiB) or foreign-user requests without stopping. See
+[workspace readers](../guides/encrypted-raw-values.md#workspace-readers-for-disposable-environments).
 
 See [device enrollment](../guides/encrypted-raw-values.md) for setup, native Mac
 readers, recovery and the separate capture/sync/resolution opt-ins.
@@ -179,6 +202,15 @@ The flag requires `--watch` and Unix. Socket requests are limited to 64 KiB,
 collector metadata responses to 8 MiB and ciphertext responses to 1 MiB, with at most 16 concurrent requests and the
 configured query timeout. Ctrl+C removes the socket; a restart recovers stale
 sockets after abrupt termination. See [security and privacy](../concepts/security-and-privacy.md).
+
+With `--serve-queries`, a supervisor can additionally hand the watcher an
+encrypted reader identity on an inherited private file descriptor with
+`--identity-fd N` (`N` is 3 or higher). The watcher unlocks it once in memory
+and then resolves raw values on behalf of tokenless socket clients that have
+`resolve_raw_values` enabled but no `raw_identity` of their own. The identity
+never touches a pathname or the environment, and a client that is not opted in
+still receives metadata only. Without `--identity-fd`, socket clients resolve
+raw values with their own configured reader, as before.
 
 Authentication failures (`401` or `403`) stop export and retain queued rows.
 Retryable failures use backoff: one-shot export attempts up to three drains;
@@ -233,7 +265,8 @@ reader.
 
 `--json` prints one object with `capture`, `policy`, `export` and `raw` sections,
 without raw payloads or exporter error strings. `raw` contains `objects`,
-`bytes`, `pending`, `pending_bytes`, `quarantined`, `quarantined_bytes`,
+`bytes`, `pending`, `pending_bytes`, `delivered`, `delivered_bytes`,
+`quarantined`, `quarantined_bytes`,
 `last_rejection_status` (HTTP status or `null`), `budget_bytes` (`null`,
 meaning no fixed total limit) and `retention` (always `keep_forever`; Gently
 never deletes captured data). A `database` section reports `file_bytes`,
@@ -257,7 +290,8 @@ gently traces --session-id SESSION_ID --json
 ```
 
 Accepted flags: `--limit`, `--harness`, `--session-id`, `--since`, `--until`,
-`--order`, and `--json`. Harness values recorded by the adapters are
+`--order`, and `--json`. The table includes a `turns` column (`-` from a
+collector that predates turn queries). Harness values recorded by the adapters are
 `claude-code` and `codex`.
 
 The Worker defaults to 50 rows and caps `--limit` at 1,000. Default order is
@@ -267,18 +301,51 @@ The Worker defaults to 50 rows and caps `--limit` at 1,000. Default order is
 [query semantics](../guides/querying-and-mcp.md#filters-limits-and-ordering)
 for how time filters affect summaries.
 
+## `gently turns <trace_id>`
+
+List the turns (one user prompt and everything it caused) of a trace:
+
+```sh
+gently turns TRACE_ID
+gently turns TRACE_ID --json --limit 5 --order start_desc
+```
+
+Accepted flags: `--since`, `--until` (decimal Unix nanoseconds on the turn's
+start), `--limit` (default and cap 1,000), `--order` (`start_asc` default or
+`start_desc`), and `--json`. The table shows `ordinal`, `turn_id`, `start`,
+`duration`, `spans`, `tools` and `errors`; `-` marks a missing value. Turns known
+only from hook receipts have no ordinal. Counter-keyed Claude turns (before
+Claude Code 2.1.196) carry no turn id and are not listed. An old collector
+answers 404.
+
 ## `gently trace <trace_id>`
 
 ```sh
 gently trace TRACE_ID
 gently trace TRACE_ID --json
 gently trace TRACE_ID --waterfall
+gently trace TRACE_ID --turn 3
+gently trace TRACE_ID --turn TURN_ID --json --raw
+gently trace TRACE_ID --json --page-limit 50 --cursor NEXT_CURSOR
 ```
 
-The default is an indented span tree. `--json` prints the span-row array;
-`--waterfall` prints a timing chart and integrity report. These flags are
-mutually exclusive. Copy a trace ID from `gently traces`; the single-trace query
-has no row-limit flag.
+The default is an indented span tree: each line shows an indent, the first eight
+characters of the span id, the offset from the earliest start, name, status,
+duration and tool. `--json` prints the span-row array; `--waterfall` prints a
+timing chart and integrity report. These flags are mutually exclusive. Copy a
+trace ID from `gently traces`; a whole-trace read has no row-limit flag.
+
+- `--turn` reads one turn. A decimal value is an ordinal from `gently turns`
+  (resolved through the turns query; if subagent scopes repeat an ordinal, the
+  first match in start order wins). Any other value is a turn id.
+  `--turn <turn_id>` is the unambiguous form.
+- `--page-limit N` (1 to 100) and `--cursor` read a single page and print
+  `{rows, next_cursor, complete}`. Both require `--json`, exclude `--waterfall`,
+  and do not retry when the trace changes; restart without a cursor.
+- `--raw` decrypts raw values into `attrs_json`. It needs an enabled reader
+  (`resolve_raw_values`); otherwise the command fails before querying. Without
+  `--raw` no value is decrypted, even on an enabled reader. Raw reads of a
+  whole trace stop at 8 MiB; read one turn instead.
 
 ## `gently waterfall`
 
@@ -310,10 +377,12 @@ gently spans --trace-id TRACE_ID --tool-name Bash --order start_asc
 gently spans --status 2 --kind 3 --limit 100 --json
 ```
 
-Accepted flags: `--trace-id`, `--session-id`, `--harness`, `--tool-name`, `--name`,
+Accepted flags: `--trace-id`, `--turn-id`, `--raw`, `--session-id`, `--harness`, `--tool-name`, `--name`,
 `--status`, `--kind`, `--since`, `--until`, `--limit`, `--order`, and `--json`.
 Text filters match exact values. Status codes are `0` unset, `1` OK, and `2`
-error. Gently uses kind `1` for internal spans and `3` for tool/client spans.
+error. Gently uses kind `1` for internal spans (session, turn, agent) and `3` for
+tool/client spans. `--turn-id` is an exact turn id; `--raw` decrypts raw values
+as for `gently trace`. An old collector ignores `--turn-id` silently.
 
 The Worker defaults to 50 rows, caps the limit at 1,000, and sorts by
 `start_desc`; `start_asc` is also supported. Results are a limited search, not a
@@ -327,7 +396,9 @@ gently stats --json
 ```
 
 Return span counts, error counts, and mean raw duration per tool, ordered by span
-count descending. This command has no filters or percentile metrics.
+count descending. `--trace-id` limits the rollup to one trace and `--turn-id`
+(which requires `--trace-id`) to one turn. There are no other filters or
+percentile metrics. An old collector ignores both silently.
 
 ## `gently whoami --pane <pane>`
 

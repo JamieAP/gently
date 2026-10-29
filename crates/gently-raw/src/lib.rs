@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
+pub mod enrollment;
 mod private_prompt;
 mod se_plugin;
 pub use private_prompt::prompt_reader_passphrase;
@@ -28,6 +29,11 @@ pub use private_prompt::prompt_reader_passphrase;
 pub const VERSION: u32 = 1;
 pub const MAX_PLAINTEXT_BYTES: usize = 256 * 1024;
 pub const MAX_CIPHERTEXT_BYTES: usize = 512 * 1024;
+/// Maximum complete raw event envelope accepted by chunked capture.
+pub const MAX_CHUNKED_BYTES: usize = 8 * 1024 * 1024;
+const RAW_CHUNK_BYTES: usize = 128 * 1024;
+const CHUNK_DATA_FIELD: &str = "gently.chunk_data";
+const CHUNK_MANIFEST_FIELD: &str = "gently.chunk_manifest";
 const MAX_IDENTITY_BYTES: usize = 64 * 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const READER_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -288,6 +294,27 @@ pub struct RawPayload {
     pub bindings: BTreeMap<String, Vec<String>>,
 }
 
+/// Authenticated, encrypted manifest for a multi-object raw event. The
+/// manifest itself is stored as a normal small `RawObject`; each listed part
+/// is another independently encrypted normal-size object.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RawChunkManifest {
+    pub version: u32,
+    pub total_bytes: usize,
+    pub checksum: String,
+    pub chunks: Vec<RawChunkDescriptor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RawChunkDescriptor {
+    pub index: usize,
+    pub raw_ref: String,
+    pub bytes: usize,
+    pub checksum: String,
+}
+
 pub fn new_raw_ref() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
@@ -333,6 +360,245 @@ pub fn seal(
     };
     object.validate()?;
     Ok(object)
+}
+
+/// Seal one raw payload, splitting only when it exceeds the ordinary object
+/// limit. The returned order is chunk objects first and the encrypted manifest
+/// last, so a durable store can preserve dependency order before metadata.
+pub fn seal_chunked(
+    manifest: &VerifiedManifest,
+    context: RawContext,
+    fields: BTreeMap<String, String>,
+    bindings: BTreeMap<String, Vec<String>>,
+) -> Result<Vec<RawObject>> {
+    validate_context(&context)?;
+    if context.tenant_id != manifest.0.tenant_id || context.key_epoch != manifest.0.key_epoch {
+        return Err(Error::Invalid(
+            "capture context does not match recipient manifest",
+        ));
+    }
+    let payload = RawPayload {
+        version: VERSION,
+        context: context.clone(),
+        fields,
+        bindings,
+    };
+    validate_payload(&payload)?;
+    let serialized = Zeroizing::new(
+        serde_json::to_vec(&payload)
+            .map_err(|_| Error::Invalid("raw payload cannot be encoded"))?,
+    );
+    if serialized.len() <= MAX_PLAINTEXT_BYTES {
+        return Ok(vec![seal_payload(manifest, context, payload)?]);
+    }
+    if serialized.len() > MAX_CHUNKED_BYTES {
+        return Err(Error::Oversized("chunked raw payload"));
+    }
+    if manifest.0.expires_unix_secs <= now_unix_secs()? {
+        return Err(Error::Invalid(
+            "recipient manifest expired; enroll refreshed policy locally",
+        ));
+    }
+
+    let span_ids: Vec<String> = payload
+        .bindings
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut objects = Vec::new();
+    let mut descriptors = Vec::new();
+    for (index, bytes) in serialized.chunks(RAW_CHUNK_BYTES).enumerate() {
+        let raw_ref = new_raw_ref();
+        let checksum = blake3::hash(bytes).to_hex().to_string();
+        let chunk_context = RawContext {
+            raw_ref: raw_ref.clone(),
+            ..context.clone()
+        };
+        let chunk_fields = BTreeMap::from([(CHUNK_DATA_FIELD.to_owned(), STANDARD.encode(bytes))]);
+        let chunk_bindings = BTreeMap::from([(CHUNK_DATA_FIELD.to_owned(), span_ids.clone())]);
+        objects.push(seal(manifest, chunk_context, chunk_fields, chunk_bindings)?);
+        descriptors.push(RawChunkDescriptor {
+            index,
+            raw_ref,
+            bytes: bytes.len(),
+            checksum,
+        });
+    }
+    let chunk_manifest = RawChunkManifest {
+        version: VERSION,
+        total_bytes: serialized.len(),
+        checksum: blake3::hash(&serialized).to_hex().to_string(),
+        chunks: descriptors,
+    };
+    let manifest_fields = BTreeMap::from([(
+        CHUNK_MANIFEST_FIELD.to_owned(),
+        serde_json::to_string(&chunk_manifest)
+            .map_err(|_| Error::Invalid("raw chunk manifest cannot be encoded"))?,
+    )]);
+    let manifest_bindings = BTreeMap::from([(CHUNK_MANIFEST_FIELD.to_owned(), span_ids)]);
+    objects.push(seal(manifest, context, manifest_fields, manifest_bindings)?);
+    Ok(objects)
+}
+
+fn seal_payload(
+    manifest: &VerifiedManifest,
+    context: RawContext,
+    payload: RawPayload,
+) -> Result<RawObject> {
+    validate_context(&context)?;
+    if context.tenant_id != manifest.0.tenant_id || context.key_epoch != manifest.0.key_epoch {
+        return Err(Error::Invalid(
+            "capture context does not match recipient manifest",
+        ));
+    }
+    if manifest.0.expires_unix_secs <= now_unix_secs()? {
+        return Err(Error::Invalid(
+            "recipient manifest expired; enroll refreshed policy locally",
+        ));
+    }
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(&payload)
+            .map_err(|_| Error::Invalid("raw payload cannot be encoded"))?,
+    );
+    let recipients: Vec<String> = manifest
+        .0
+        .readers
+        .iter()
+        .map(|reader| reader.recipient.clone())
+        .collect();
+    let object = RawObject {
+        version: VERSION,
+        context,
+        ciphertext_b64: encrypt_bytes(&recipients, &bytes)?,
+    };
+    object.validate()?;
+    Ok(object)
+}
+
+/// Return the authenticated chunk descriptors from a decrypted manifest
+/// payload, or `None` for the legacy single-object payload format.
+pub fn chunk_manifest(payload: &RawPayload) -> Result<Option<RawChunkManifest>> {
+    let Some(value) = payload.fields.get(CHUNK_MANIFEST_FIELD) else {
+        return Ok(None);
+    };
+    let manifest: RawChunkManifest =
+        serde_json::from_str(value).map_err(|_| Error::Invalid("raw chunk manifest is invalid"))?;
+    validate_chunk_manifest(&manifest)?;
+    Ok(Some(manifest))
+}
+
+/// Reassemble and authenticate all decrypted pieces against their encrypted
+/// manifest. Missing, duplicated, reordered, oversized or changed pieces fail
+/// explicitly; callers must not return a partial event.
+pub fn assemble_chunked(
+    manifest_payload: &RawPayload,
+    chunks: &[RawPayload],
+) -> Result<RawPayload> {
+    let manifest =
+        chunk_manifest(manifest_payload)?.ok_or(Error::Invalid("raw chunk manifest is missing"))?;
+    if chunks.len() != manifest.chunks.len() {
+        return Err(Error::Invalid("raw chunk set is incomplete"));
+    }
+    let mut output = Zeroizing::new(Vec::with_capacity(manifest.total_bytes));
+    for (descriptor, payload) in manifest.chunks.iter().zip(chunks) {
+        if payload.context.tenant_id != manifest_payload.context.tenant_id
+            || payload.context.device_id != manifest_payload.context.device_id
+            || payload.context.key_epoch != manifest_payload.context.key_epoch
+            || payload.context.session_id != manifest_payload.context.session_id
+            || payload.context.harness != manifest_payload.context.harness
+            || payload.context.event != manifest_payload.context.event
+            || payload.context.raw_ref != descriptor.raw_ref
+        {
+            return Err(Error::Invalid("raw chunk context does not match manifest"));
+        }
+        let encoded = payload
+            .fields
+            .get(CHUNK_DATA_FIELD)
+            .ok_or(Error::Invalid("raw chunk data is missing"))?;
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|_| Error::Invalid("raw chunk encoding is invalid"))?;
+        if bytes.len() != descriptor.bytes
+            || blake3::hash(&bytes).to_hex().as_str() != descriptor.checksum
+        {
+            return Err(Error::Invalid("raw chunk checksum does not match manifest"));
+        }
+        output.extend_from_slice(&bytes);
+    }
+    if output.len() != manifest.total_bytes
+        || blake3::hash(&output).to_hex().as_str() != manifest.checksum
+    {
+        return Err(Error::Invalid("raw event checksum does not match manifest"));
+    }
+    let payload: RawPayload = serde_json::from_slice(&output)
+        .map_err(|_| Error::Invalid("reassembled raw payload is invalid"))?;
+    validate_payload(&payload)?;
+    if payload.context != manifest_payload.context {
+        return Err(Error::Invalid(
+            "reassembled raw context does not match manifest",
+        ));
+    }
+    Ok(payload)
+}
+
+fn validate_chunk_manifest(manifest: &RawChunkManifest) -> Result<()> {
+    if manifest.version != VERSION
+        || manifest.total_bytes == 0
+        || manifest.total_bytes > MAX_CHUNKED_BYTES
+        || manifest.chunks.is_empty()
+        || manifest.chunks.len() > MAX_CHUNKED_BYTES.div_ceil(RAW_CHUNK_BYTES)
+        || !valid_checksum(&manifest.checksum)
+    {
+        return Err(Error::Invalid(
+            "raw chunk manifest exceeds supported limits",
+        ));
+    }
+    let mut total = 0usize;
+    let mut seen = HashSet::new();
+    for (index, chunk) in manifest.chunks.iter().enumerate() {
+        validate_raw_ref(&chunk.raw_ref)?;
+        if chunk.index != index
+            || chunk.bytes == 0
+            || chunk.bytes > RAW_CHUNK_BYTES
+            || !valid_checksum(&chunk.checksum)
+            || !seen.insert(&chunk.raw_ref)
+        {
+            return Err(Error::Invalid("raw chunk manifest has invalid entries"));
+        }
+        total = total
+            .checked_add(chunk.bytes)
+            .filter(|total| *total <= MAX_CHUNKED_BYTES)
+            .ok_or(Error::Invalid(
+                "raw chunk manifest exceeds supported limits",
+            ))?;
+    }
+    if total != manifest.total_bytes {
+        return Err(Error::Invalid("raw chunk lengths do not match manifest"));
+    }
+    Ok(())
+}
+
+fn valid_checksum(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_raw_ref(value: &str) -> Result<()> {
+    if value.len() != 32
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::Invalid(
+            "raw reference must be lowercase hexadecimal",
+        ));
+    }
+    Ok(())
 }
 
 pub fn open(
@@ -522,6 +788,17 @@ pub fn load_identities(path: &Path) -> Result<ReaderIdentities> {
     load_identities_with_callbacks(path, PrivateTerminalCallbacks)
 }
 
+/// Load an explicitly provisioned reader identity from an inherited file
+/// descriptor. The caller owns the descriptor and must keep this process
+/// private; bytes and unlocked software keys are never written to disk.
+///
+/// This uses the same validation and private-terminal passphrase policy as
+/// `load_identities`. It is suitable for supervisors that hand an encrypted
+/// identity to a long-lived query broker without exposing a pathname.
+pub fn load_identities_from_reader(reader: impl Read) -> Result<ReaderIdentities> {
+    load_identities_from_reader_with_callbacks(reader, PrivateTerminalCallbacks)
+}
+
 /// Dependency injection for explicit callers and synthetic tests, never hooks.
 pub fn load_identities_with_passphrase(path: &Path, passphrase: &str) -> Result<ReaderIdentities> {
     load_identities_with_callbacks(
@@ -553,6 +830,25 @@ fn load_identities_with_callbacks<C: age::Callbacks>(
     std::fs::File::open(path)?
         .take(MAX_IDENTITY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
+    load_identities_bytes(bytes, callbacks, path.to_str())
+}
+
+fn load_identities_from_reader_with_callbacks<C: age::Callbacks>(
+    reader: impl Read,
+    callbacks: C,
+) -> Result<ReaderIdentities> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    reader
+        .take(MAX_IDENTITY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    load_identities_bytes(bytes, callbacks, None)
+}
+
+fn load_identities_bytes<C: age::Callbacks>(
+    bytes: Zeroizing<Vec<u8>>,
+    callbacks: C,
+    label: Option<&str>,
+) -> Result<ReaderIdentities> {
     if bytes.len() > MAX_IDENTITY_BYTES {
         return Err(Error::Oversized("reader identity"));
     }
@@ -567,7 +863,7 @@ fn load_identities_with_callbacks<C: age::Callbacks>(
                 "encrypted reader identity must use a passphrase",
             ))?;
         encrypted
-            .decrypt(path.to_str())
+            .decrypt(label)
             .map_err(|_| Error::Crypto("could not unlock reader identity"))?
     } else {
         let text = std::str::from_utf8(&bytes)

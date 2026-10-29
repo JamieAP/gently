@@ -21,7 +21,7 @@ pub fn run(harness: HarnessKind) {
     // Catch every panic so a bug in our span logic cannot ever break the
     // harness session. The result is logged and discarded; exit stays 0.
     let _ = std::panic::catch_unwind(|| {
-        if process(harness).is_err() {
+        if process(harness, false).is_err() {
             // Parsing/encryption errors may incorporate attacker-controlled
             // input. Only a fixed diagnostic can reach a persistent log.
             tracing::error!("hook processing failed; check configuration and recipient policy");
@@ -29,14 +29,51 @@ pub fn run(harness: HarnessKind) {
     });
 }
 
-fn process(harness: HarnessKind) -> anyhow::Result<()> {
+/// Strict stdin ingest for trusted local supervisors. Unlike the harness hook
+/// compatibility route, capture reports errors to its caller and requires an
+/// encrypted raw object to commit with the corresponding event.
+pub fn capture(harness: HarnessKind, json_receipt: bool) -> anyhow::Result<()> {
+    let receipt = process(harness, true)?;
+    if json_receipt {
+        let receipt = receipt.expect("strict capture returns its committed receipt");
+        println!("{}", serde_json::to_string(&receipt)?);
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct CaptureReceipt {
+    version: u8,
+    captured: bool,
+    session_id: String,
+    trace_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
+    raw_refs: Vec<String>,
+}
+
+const MAX_CAPTURE_ENVELOPE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<CaptureReceipt>> {
     let cfg = Config::load()?;
     cfg.ensure_state_dir()?;
     crate::logging::init_file_log(&cfg.runtime_dir().join("hook.log"));
+    let store = Store::open(&cfg.state_db())?;
 
     let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw)?;
-    let store = Store::open(&cfg.state_db())?;
+    if let Err(error) = std::io::stdin()
+        .take(MAX_CAPTURE_ENVELOPE_BYTES + 1)
+        .read_to_string(&mut raw)
+    {
+        if strict_capture {
+            let _ = store.capture_record(CaptureOutcome::CaptureFailed, now_nanos());
+        }
+        return Err(error.into());
+    }
+    if strict_capture && raw.len() as u64 > MAX_CAPTURE_ENVELOPE_BYTES {
+        store.capture_record(CaptureOutcome::Oversized, now_nanos())?;
+        anyhow::bail!("capture envelope exceeds the 8 MiB limit");
+    }
     let value = match crate::json_fidelity::parse(&raw) {
         Ok(value) => value,
         Err(error) => {
@@ -44,6 +81,16 @@ fn process(harness: HarnessKind) -> anyhow::Result<()> {
             return Err(error);
         }
     };
+    if strict_capture {
+        anyhow::ensure!(
+            value.get("workspace_id").and_then(|v| v.as_str()) == Some(cfg.tenant_id.as_str()),
+            "capture envelope workspace does not match this telemetry spool"
+        );
+        anyhow::ensure!(
+            value.get("role").and_then(|v| v.as_str()) == Some(cfg.device_id.as_str()),
+            "capture envelope role does not match this telemetry spool"
+        );
+    }
 
     let adapter: &dyn Harness = match harness {
         HarnessKind::Claude => &ClaudeCode,
@@ -76,6 +123,10 @@ fn process(harness: HarnessKind) -> anyhow::Result<()> {
             None
         }
     };
+    if strict_capture && prepared_raw.is_none() {
+        store.capture_record(outcome, now_nanos())?;
+        anyhow::bail!("capture requires enabled, trusted encrypted raw policy");
+    }
     // `tmux_pane` is filled from `$TMUX_PANE` inside `Resource::new`; the
     // transcript path rides in from the payload so a pane→session query also
     // yields the exact session file.
@@ -83,6 +134,24 @@ fn process(harness: HarnessKind) -> anyhow::Result<()> {
         .with_transcript_path(parsed.transcript_path.as_deref().unwrap_or_default());
 
     let capturing = prepared_raw.is_some();
+    let receipt = if strict_capture {
+        let raw = prepared_raw
+            .as_ref()
+            .expect("strict capture requires encrypted raw");
+        Some(CaptureReceipt {
+            version: 1,
+            captured: true,
+            session_id: parsed.session_id.clone(),
+            trace_id: gently_core::TraceId::from_session(&parsed.session_id).to_hex(),
+            turn_id: value
+                .get("turn_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            raw_refs: vec![raw.reference().to_owned()],
+        })
+    } else {
+        None
+    };
     let result = store.transaction::<_, anyhow::Error>(|store| {
         enqueue_event(store, &cfg, &parsed, &value, &resource, prepared_raw)?;
         store.capture_record(outcome, now_nanos())?;
@@ -106,6 +175,9 @@ fn process(harness: HarnessKind) -> anyhow::Result<()> {
             let _ = store.capture_record(CaptureOutcome::CaptureFailed, now_nanos());
             return Err(error);
         }
+        if strict_capture {
+            anyhow::bail!("encrypted capture could not be committed");
+        }
     }
 
     // Provisional spans whose close never arrives stay in `open_spans`: one
@@ -118,7 +190,7 @@ fn process(harness: HarnessKind) -> anyhow::Result<()> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     maybe_spawn_export(&cfg, is_terminal_event(harness, event));
-    Ok(())
+    Ok(receipt)
 }
 
 /// Classify a failed encrypted transaction. First match wins. The label commits
@@ -166,7 +238,13 @@ fn enqueue_event(
         spans
     };
     if let Some(prepared_raw) = prepared_raw {
-        store.raw_object_put(&prepared_raw.seal_for_spans(store, &spans)?)?;
+        let objects = prepared_raw.seal_for_spans(store, &spans)?;
+        if objects.len() == 1 {
+            store.raw_object_put(&objects[0])?;
+        } else {
+            let (manifest, chunks) = objects.split_last().expect("chunked seal has manifest");
+            store.raw_object_put_chunked(chunks, manifest)?;
+        }
     }
     // One durable envelope per hook commits with ciphertext and lifecycle state.
     if !spans.is_empty() {
@@ -257,6 +335,9 @@ fn hook_receipt(parsed: &Parsed, value: &serde_json::Value, now: u64) -> anyhow:
                 attrs.push((key, value.clone()));
             }
         }
+    }
+    if let Some(tid) = parsed.turn_id.as_deref() {
+        attrs.push(("gently.turn_id".into(), tid.into()));
     }
     let parent_key = parsed
         .agent_id

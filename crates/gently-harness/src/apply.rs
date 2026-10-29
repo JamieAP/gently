@@ -40,7 +40,9 @@ pub fn apply(
         .unwrap_or_else(|| "session".into());
     let mut emitted = Vec::new();
 
+    let turn_stamp = turn_attrs(parsed.turn_id.as_deref(), None);
     for op in &parsed.ops {
+        let before = emitted.len();
         match op {
             SpanOp::OpenSession { attrs } => {
                 emitted.push(open_provisional(
@@ -73,7 +75,8 @@ pub fn apply(
                 )?);
             }
             SpanOp::OpenTurn { attrs } => {
-                let (key, name, _) = resolve_turn(store, session, parsed.turn_id.as_deref(), true)?;
+                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), true)?;
+                let attrs = merge_attrs(attrs.clone(), &turn_attrs(None, Some(turn.ordinal)));
                 let parent = context_parent;
                 // Provisional turn so an interrupted turn (no Stop) still appears;
                 // CloseTurn finalizes it via the same deterministic id.
@@ -81,27 +84,27 @@ pub fn apply(
                     store,
                     session,
                     trace_id,
-                    &key,
+                    &turn.key,
                     Some(parent),
-                    &name,
+                    &turn.name,
                     SpanKind::Internal,
                     now_nanos,
-                    attrs,
+                    &attrs,
                 )?);
             }
             SpanOp::CloseTurn { status, attrs } => {
-                let (key, name, _) =
-                    resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                let attrs = merge_attrs(attrs.clone(), &turn_attrs(None, Some(turn.ordinal)));
                 let mut span = close(
                     store,
                     session,
                     trace_id,
-                    &key,
-                    &name,
+                    &turn.key,
+                    &turn.name,
                     SpanKind::Internal,
                     now_nanos,
                     status,
-                    attrs,
+                    &attrs,
                     None,
                 )?;
                 span.parent_span_id = span.parent_span_id.or(Some(context_parent));
@@ -113,20 +116,17 @@ pub fn apply(
                 attrs,
             } => {
                 let key = tool_key(tool_use_id.as_deref(), tool_name);
-                let (turn_lkey, turn_name, first_sight) =
-                    resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
                 ensure_turn_span(
                     store,
                     session,
                     trace_id,
                     context_parent,
-                    &turn_lkey,
-                    &turn_name,
+                    &turn,
                     now_nanos,
-                    first_sight,
                     &mut emitted,
                 )?;
-                let parent = SpanId::derive(session, &turn_lkey);
+                let parent = SpanId::derive(session, &turn.key);
                 let attrs = tool_metadata(attrs.clone(), tool_name, tool_use_id.as_deref(), "open");
                 emitted.push(open_provisional(
                     store,
@@ -150,17 +150,14 @@ pub fn apply(
                 let key = tool_key(tool_use_id.as_deref(), tool_name);
                 // Post hooks can be the first observable tool event. Resolve
                 // an inferred turn so these spans remain attached to the tree.
-                let (turn_lkey, turn_name, first_sight) =
-                    resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
                 ensure_turn_span(
                     store,
                     session,
                     trace_id,
                     context_parent,
-                    &turn_lkey,
-                    &turn_name,
+                    &turn,
                     now_nanos,
-                    first_sight,
                     &mut emitted,
                 )?;
                 let mut span = close(
@@ -183,7 +180,7 @@ pub fn apply(
                 }
                 span.parent_span_id = span
                     .parent_span_id
-                    .or(Some(SpanId::derive(session, &turn_lkey)));
+                    .or(Some(SpanId::derive(session, &turn.key)));
                 emitted.push(span);
             }
             SpanOp::OpenAgent {
@@ -209,20 +206,17 @@ pub fn apply(
                             .unwrap_or_else(|| SpanId::derive(session, &tool_key))
                     }
                     None => {
-                        let (turn_lkey, turn_name, first_sight) =
-                            resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                        let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
                         ensure_turn_span(
                             store,
                             session,
                             trace_id,
                             context_parent,
-                            &turn_lkey,
-                            &turn_name,
+                            &turn,
                             now_nanos,
-                            first_sight,
                             &mut emitted,
                         )?;
-                        SpanId::derive(session, &turn_lkey)
+                        SpanId::derive(session, &turn.key)
                     }
                 };
                 // Provisional agent span so a subagent whose SubagentStop never
@@ -258,20 +252,17 @@ pub fn apply(
                     None,
                 )?;
                 if span.parent_span_id.is_none() {
-                    let (turn_lkey, turn_name, first_sight) =
-                        resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                    let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
                     ensure_turn_span(
                         store,
                         session,
                         trace_id,
                         context_parent,
-                        &turn_lkey,
-                        &turn_name,
+                        &turn,
                         now_nanos,
-                        first_sight,
                         &mut emitted,
                     )?;
-                    span.parent_span_id = Some(SpanId::derive(session, &turn_lkey));
+                    span.parent_span_id = Some(SpanId::derive(session, &turn.key));
                 }
                 emitted.push(span);
             }
@@ -289,20 +280,17 @@ pub fn apply(
                 });
             }
             SpanOp::Mark { name, attrs } => {
-                let (turn_lkey, turn_name, first_sight) =
-                    resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
                 ensure_turn_span(
                     store,
                     session,
                     trace_id,
                     context_parent,
-                    &turn_lkey,
-                    &turn_name,
+                    &turn,
                     now_nanos,
-                    first_sight,
                     &mut emitted,
                 )?;
-                let parent = SpanId::derive(session, &turn_lkey);
+                let parent = SpanId::derive(session, &turn.key);
                 let key = format!("mark:{name}:{now_nanos}");
                 emitted.push(Span {
                     trace_id,
@@ -317,6 +305,11 @@ pub fn apply(
                 });
             }
         }
+        if op.belongs_to_turn() {
+            for span in &mut emitted[before..] {
+                span.attributes = merge_attrs(std::mem::take(&mut span.attributes), &turn_stamp);
+            }
+        }
     }
     Ok(emitted)
 }
@@ -325,36 +318,61 @@ fn turn_key(n: u64) -> String {
     format!("turn:{n}")
 }
 
-/// Resolve the (logical_key, display_name) of the turn an op belongs to. When
-/// the harness supplies a turn id (Codex), the turn span is keyed by that stable
-/// id and named by its per-session ordinal, so out-of-order `Stop`s and tool
-/// events resolve the correct turn. Otherwise (Claude) we fall back to the
-/// monotonic counter, where key and name coincide. `opening` only affects the
-/// counter path: a new turn advances the counter; other ops read the current.
+/// The turn an op belongs to: its logical key (the span-id seed), display name,
+/// per-session ordinal, and whether this is the first time the turn was seen.
+struct TurnRef {
+    key: String,
+    name: String,
+    ordinal: u64,
+    first_sight: bool,
+}
+
+/// Resolve the turn an op belongs to. When the harness supplies a turn id
+/// (Codex, and Claude whenever `prompt_id` is present), the turn span is keyed
+/// by that stable id and named by its per-session ordinal, so out-of-order
+/// `Stop`s and tool events resolve the correct turn. Otherwise (Claude counter
+/// turns, before 2.1.196) we fall back to the monotonic counter, where key and
+/// name coincide. `opening` only affects the counter path: a new turn advances
+/// the counter; other ops read the current.
 fn resolve_turn(
     store: &Store,
     session: &str,
     turn_id: Option<&str>,
     opening: bool,
-) -> Result<(String, String, bool), gently_store::StoreError> {
-    match turn_id {
+) -> Result<TurnRef, gently_store::StoreError> {
+    let (ordinal, first_sight, key) = match turn_id {
         Some(tid) => {
-            let (ordinal, first_sight) = store.turn_ordinal(session, tid)?;
-            Ok((
-                format!("turn:{tid}"),
-                format!("turn:{ordinal}"),
-                first_sight,
-            ))
+            let (o, f) = store.turn_ordinal(session, tid)?;
+            (o, f, format!("turn:{tid}"))
         }
         None => {
-            let (n, first_sight) = if opening {
+            let (n, f) = if opening {
                 (store.next_turn_index(session)?, false)
             } else {
                 store.observe_current_turn(session)?
             };
-            Ok((turn_key(n), turn_key(n), first_sight))
+            (n, f, turn_key(n))
         }
+    };
+    Ok(TurnRef {
+        key,
+        name: turn_key(ordinal),
+        ordinal,
+        first_sight,
+    })
+}
+
+/// Attributes that tie a span to its turn: the harness turn id on every turn
+/// member, the per-session ordinal on turn spans.
+fn turn_attrs(turn_id: Option<&str>, ordinal: Option<u64>) -> Attrs {
+    let mut attrs = Attrs::new();
+    if let Some(tid) = turn_id {
+        attrs.push(("gently.turn_id".into(), tid.into()));
     }
+    if let Some(o) = ordinal {
+        attrs.push(("gently.turn_ordinal".into(), o.to_string()));
+    }
+    attrs
 }
 
 /// Lazily emit a provisional turn span the first time a turn is *referenced* by a
@@ -372,23 +390,24 @@ fn ensure_turn_span(
     session: &str,
     trace_id: TraceId,
     parent: SpanId,
-    turn_lkey: &str,
-    turn_name: &str,
+    turn: &TurnRef,
     now_nanos: u64,
-    first_sight: bool,
     emitted: &mut Vec<Span>,
 ) -> Result<(), gently_store::StoreError> {
-    if !first_sight {
+    if !turn.first_sight {
         return Ok(());
     }
-    let attrs: Attrs = vec![("gently.event".to_string(), "TurnInferred".to_string())];
+    let attrs = merge_attrs(
+        vec![("gently.event".to_string(), "TurnInferred".to_string())],
+        &turn_attrs(None, Some(turn.ordinal)),
+    );
     emitted.push(open_provisional(
         store,
         session,
         trace_id,
-        turn_lkey,
+        &turn.key,
         Some(parent),
-        turn_name,
+        &turn.name,
         SpanKind::Internal,
         now_nanos,
         &attrs,
@@ -885,20 +904,115 @@ mod tests {
         assert_eq!(spans[0].end_unix_nano, 900);
     }
 
+    fn has_attr(span: &Span, key: &str, value: &str) -> bool {
+        span.attributes.iter().any(|(k, v)| k == key && v == value)
+    }
+
+    fn lacks_attr(span: &Span, key: &str) -> bool {
+        !span.attributes.iter().any(|(k, _)| k == key)
+    }
+
+    #[test]
+    fn turn_members_carry_turn_id_and_turn_spans_carry_ordinal() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        let prompt = apply(
+            &s,
+            &h.parse(
+                &json!({"hook_event_name":"UserPromptSubmit","session_id":"s","prompt_id":"p1"}),
+            )
+            .unwrap(),
+            100,
+        )
+        .unwrap();
+        let turn = prompt.iter().find(|x| x.name == "turn:1").unwrap();
+        assert!(has_attr(turn, "gently.turn_id", "p1"));
+        assert!(has_attr(turn, "gently.turn_ordinal", "1"));
+        let pre = apply(&s, &h.parse(&json!({"hook_event_name":"PreToolUse","session_id":"s","prompt_id":"p1","tool_name":"Bash","tool_use_id":"t1"})).unwrap(), 200).unwrap();
+        let tool = pre.iter().find(|x| x.name == "Bash").unwrap();
+        assert!(has_attr(tool, "gently.turn_id", "p1"));
+        assert!(lacks_attr(tool, "gently.turn_ordinal"));
+        let second = apply(
+            &s,
+            &h.parse(
+                &json!({"hook_event_name":"UserPromptSubmit","session_id":"s","prompt_id":"p2"}),
+            )
+            .unwrap(),
+            300,
+        )
+        .unwrap();
+        assert!(second
+            .iter()
+            .any(|x| has_attr(x, "gently.turn_ordinal", "2")));
+    }
+
+    #[test]
+    fn session_and_context_spans_are_not_stamped_with_a_turn() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        for ev in ["SessionStart", "Notification"] {
+            let out = apply(
+                &s,
+                &h.parse(&json!({"hook_event_name":ev,"session_id":"s","prompt_id":"p1"}))
+                    .unwrap(),
+                100,
+            )
+            .unwrap();
+            assert!(out.iter().all(|x| lacks_attr(x, "gently.turn_id")), "{ev}");
+        }
+    }
+
+    #[test]
+    fn counter_turns_carry_ordinal_without_turn_id() {
+        let (_d, s) = store();
+        let out = apply(
+            &s,
+            &ClaudeCode
+                .parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s"}))
+                .unwrap(),
+            100,
+        )
+        .unwrap();
+        let turn = out.iter().find(|x| x.name == "turn:1").unwrap();
+        assert!(has_attr(turn, "gently.turn_ordinal", "1"));
+        assert!(lacks_attr(turn, "gently.turn_id"));
+    }
+
+    #[test]
+    fn inferred_codex_turn_and_its_tool_are_stamped() {
+        let (_d, s) = store();
+        let pre = apply(&s, &Codex.parse(&json!({"hook_event_name":"PreToolUse","session_id":"cx","turn_id":"auto1","tool_name":"Bash","tool_use_id":"t1","tool_input":{}})).unwrap(), 100).unwrap();
+        assert!(has_attr(&pre[0], "gently.turn_id", "auto1"));
+        assert!(has_attr(&pre[0], "gently.turn_ordinal", "1"));
+        assert!(has_attr(&pre[1], "gently.turn_id", "auto1"));
+        assert!(lacks_attr(&pre[1], "gently.turn_ordinal"));
+    }
+
+    #[test]
+    fn child_scope_turn_ordinals_and_ids_are_stamped_per_scope() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        let child = apply(&s, &h.parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"r","agent_id":"c","prompt_id":"cp"})).unwrap(), 10).unwrap();
+        assert!(has_attr(&child[0], "gently.turn_id", "cp"));
+        assert!(has_attr(&child[0], "gently.turn_ordinal", "1"));
+    }
+
     #[test]
     fn paired_tool_span_has_unique_attribute_keys() {
         let (_d, s) = store();
         let h = ClaudeCode;
         apply(
             &s,
-            &h.parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s"}))
-                .unwrap(),
+            &h.parse(
+                &json!({"hook_event_name":"UserPromptSubmit","session_id":"s","prompt_id":"p"}),
+            )
+            .unwrap(),
             1,
         )
         .unwrap();
-        apply(&s, &h.parse(&json!({"hook_event_name":"PreToolUse","session_id":"s",
+        apply(&s, &h.parse(&json!({"hook_event_name":"PreToolUse","session_id":"s","prompt_id":"p",
             "tool_name":"Bash","tool_use_id":"tu_1","tool_input":{"command":"ls"},"permission_mode":"default"})).unwrap(), 2).unwrap();
-        let spans = apply(&s, &h.parse(&json!({"hook_event_name":"PostToolUse","session_id":"s",
+        let spans = apply(&s, &h.parse(&json!({"hook_event_name":"PostToolUse","session_id":"s","prompt_id":"p",
             "tool_name":"Bash","tool_use_id":"tu_1","tool_response":{"ok":true},"permission_mode":"default"})).unwrap(), 3).unwrap();
         let keys: Vec<&str> = spans[0]
             .attributes

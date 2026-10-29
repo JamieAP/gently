@@ -125,7 +125,7 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                             tokio::signal::unix::SignalKind::terminate(),
                         )?;
                         tokio::select! {
-                            result = broker.serve(&cfg) => result,
+                            result = broker.serve(&cfg, None) => result,
                             _ = term.recv() => Ok(()),
                             _ = tokio::signal::ctrl_c() => Ok(()),
                         }

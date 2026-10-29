@@ -14,7 +14,7 @@ class WorkerLauncherTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="gently-worker-launcher-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         worker = self.root / "worker"
         (worker / "scripts").mkdir(parents=True)
         self.script = worker / "scripts/collector-local.mjs"
@@ -35,7 +35,7 @@ async startWorker(options) {
   assert.deepEqual(options.dev, {
     remote: false, inspector: false,
     server: { hostname: "127.0.0.1", port: 8787 },
-    persist: resolve(".wrangler/state"), liveReload: false, watch: false,
+    persist: process.env.EXPECTED_PERSIST || resolve(".wrangler/state"), liveReload: false, watch: false,
     enableContainers: false, generateTypes: false, logLevel: "none",
   });
   if (process.env.FIXTURE_FAILURE === "startup") throw new Error("synthetic-private-value");
@@ -56,10 +56,11 @@ async startWorker(options) {
 }
 ''')
 
-    def run_worker(self, failure=None):
+    def run_worker(self, failure=None, extra_environment=None):
         environment = {"PATH": os.environ["PATH"]}
         if failure:
             environment["FIXTURE_FAILURE"] = failure
+        environment.update(extra_environment or {})
         process = subprocess.Popen([shutil.which("node"), str(self.script)],
             cwd=self.root / "worker", env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(lambda: process.kill() if process.poll() is None else None)
@@ -78,6 +79,23 @@ async startWorker(options) {
         code, errors = self.run_worker()
         self.assertEqual(code, 0, errors)
         self.assertTrue((self.root / "disposed").exists())
+
+    def test_collector_state_directory_is_configurable_and_private(self):
+        state = self.root / "private collector state"
+        code, errors = self.run_worker(extra_environment={
+            "GENTLY_COLLECTOR_STATE_DIR": str(state),
+            "EXPECTED_PERSIST": str(state),
+        })
+        self.assertEqual(code, 0, errors)
+        self.assertTrue(state.is_dir())
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+
+    def test_relative_collector_state_directory_fails_closed(self):
+        code, errors = self.run_worker("startup", extra_environment={
+            "GENTLY_COLLECTOR_STATE_DIR": "relative/state",
+        })
+        self.assertEqual(code, 1)
+        self.assertIn(b"diagnostic values withheld", errors)
 
     def test_unexpected_inspector_fails_closed_and_disposes(self):
         code, errors = self.run_worker("inspector")

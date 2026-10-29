@@ -300,6 +300,7 @@ mod tests {
             harness: None,
             tool_name: None,
             tool_use_id: None,
+            turn_id: None,
             resource_json: None,
             attrs_json: None,
             effective_start_unix_nano: None,

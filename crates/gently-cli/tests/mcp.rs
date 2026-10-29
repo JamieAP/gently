@@ -46,6 +46,24 @@ fn mcp_initialize_and_tools_list() {
     assert!(names.contains(&"trace_stats"));
     assert!(names.contains(&"response_fields"));
     assert!(names.contains(&"span_attr_keys"));
+    for name in ["get_trace_page", "list_turns", "get_turn"] {
+        assert!(names.contains(&name), "{name}");
+    }
+    let tool = |name: &str| {
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        tool("get_turn")["inputSchema"]["required"],
+        serde_json::json!(["trace_id", "turn_id"])
+    );
+    let search = &tool("search_spans")["inputSchema"]["properties"];
+    assert!(search.get("turn_id").is_some() && search.get("raw").is_some());
 
     let sessions = tools["result"]["tools"]
         .as_array()
@@ -182,11 +200,21 @@ fn negotiation_ping_protocol_errors_and_tool_execution_errors() {
             "tools/call",
             serde_json::json!({"name":"trace_stats","arguments":{"jq":42}}),
         ),
+        (
+            11,
+            "tools/call",
+            serde_json::json!({"name":"get_turn","arguments":{"trace_id":"t"}}),
+        ),
         (9, "tools/call", serde_json::json!({"name":"trace_stats"})),
         (
             10,
             "tools/call",
             serde_json::json!({"name":"response_fields","arguments":{"jq":"["}}),
+        ),
+        (
+            12,
+            "tools/call",
+            serde_json::json!({"name":"get_trace","arguments":{"trace_id":"t","raw":1}}),
         ),
     ] {
         input += &format!(
@@ -198,14 +226,18 @@ fn negotiation_ping_protocol_errors_and_tool_execution_errors() {
     assert_eq!(rows[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(rows[1]["result"], serde_json::json!({}));
     assert_eq!(rows[2]["error"]["code"], -32601);
-    for row in &rows[3..8] {
+    for row in &rows[3..9] {
         assert_eq!(row["error"]["code"], -32602);
     }
-    assert!(rows[9]["result"]["content"][0]["text"]
+    assert!(rows[10]["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("jq filter"));
-    for row in &rows[8..] {
+    assert!(rows[11]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not enabled for raw resolution"));
+    for row in &rows[9..] {
         assert_eq!(row["result"]["isError"], true);
         assert!(row.get("error").is_none());
         assert!(!row.to_string().contains("synthetic-token"));

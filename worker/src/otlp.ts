@@ -18,6 +18,7 @@ export interface Row {
   harness: string | null;
   tool_name: string | null;
   tool_use_id: string | null;
+  turn_id: string | null;
   attrs_json: string;
   resource_json: string;
   ingested_unix_nano: string;
@@ -72,6 +73,7 @@ function attrString(attrs: OtlpKeyValue[] | undefined, key: string): string | nu
   return null;
 }
 
+const nonEmpty = (s: string | null) => (s === null || s === "" ? null : s);
 
 const RAW_FIELDS = new Set([
   "prompt", "user", "user_prompt", "assistant", "assistant_message", "last_assistant_message",
@@ -167,13 +169,23 @@ export function flatten(req: OtlpRequest, principal: Principal): Row[] {
         const harness = attrString(spanAttrs, "gently.harness") ?? resHarness;
         const tool_name = attrString(spanAttrs, "gently.tool_name");
         const tool_use_id = attrString(spanAttrs, "gently.tool_use_id");
+        // Turn membership. gently.turn_id is the stamp the capture side writes
+        // on every turn member; the rest are what older producers carried
+        // (Claude tool/mark spans, hook receipts). An empty string is no id.
+        const turn_id =
+          nonEmpty(attrString(spanAttrs, "gently.turn_id")) ??
+          nonEmpty(attrString(spanAttrs, "gently.prompt_id")) ??
+          nonEmpty(attrString(spanAttrs, "gently.hook.prompt_id")) ??
+          nonEmpty(attrString(spanAttrs, "gently.hook.turn_id"));
 
-        // Remaining attributes (excluding lifted ones)
+        // Remaining attributes (excluding lifted ones). The turn fallbacks are
+        // documented receipt keys and stay in attrs_json.
         const gentlyKeys = new Set([
           "gently.session_id",
           "gently.harness",
           "gently.tool_name",
           "gently.tool_use_id",
+          "gently.turn_id",
         ]);
         const remainingAttrs = spanAttrs.filter((kv) => !gentlyKeys.has(kv.key));
         const attrs_json = JSON.stringify(remainingAttrs);
@@ -192,6 +204,7 @@ export function flatten(req: OtlpRequest, principal: Principal): Row[] {
           harness,
           tool_name,
           tool_use_id,
+          turn_id,
           attrs_json,
           resource_json,
           ingested_unix_nano,

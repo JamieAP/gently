@@ -10,6 +10,8 @@ pub struct RawObjectStats {
     pub bytes: u64,
     pub pending_objects: usize,
     pub pending_bytes: u64,
+    pub delivered_objects: usize,
+    pub delivered_bytes: u64,
     pub quarantined_objects: usize,
     pub quarantined_bytes: u64,
     pub last_rejection_status: Option<u16>,
@@ -45,6 +47,44 @@ impl Store {
         self.insert_raw_object(object, false)
     }
 
+    /// Store independently encrypted children and their manifest as one
+    /// dependency group. The manifest remains queued until every chunk has
+    /// been accepted by the collector, so span refs cannot become remotely
+    /// visible while their event is incomplete.
+    pub fn raw_object_put_chunked(&self, chunks: &[RawObject], manifest: &RawObject) -> Result<()> {
+        if chunks.is_empty() || chunks.len() > 64 {
+            return Err(StoreError::InvalidRawObject);
+        }
+        for chunk in chunks {
+            if chunk.context.tenant_id != manifest.context.tenant_id
+                || chunk.context.raw_ref == manifest.context.raw_ref
+                || chunk.context.session_id != manifest.context.session_id
+                || chunk.context.harness != manifest.context.harness
+                || chunk.context.event != manifest.context.event
+            {
+                return Err(StoreError::InvalidRawObject);
+            }
+        }
+        for chunk in chunks {
+            self.insert_raw_object(chunk, false)?;
+        }
+        self.insert_raw_object(manifest, false)?;
+        for (index, chunk) in chunks.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO raw_object_dependencies (tenant_id, manifest_ref, chunk_ref, chunk_index)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(tenant_id, manifest_ref, chunk_ref) DO NOTHING",
+                rusqlite::params![
+                    manifest.context.tenant_id,
+                    manifest.context.raw_ref,
+                    chunk.context.raw_ref,
+                    index as i64
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Cache remotely fetched ciphertext without scheduling another upload.
     pub fn raw_object_cache(&self, object: &RawObject) -> Result<()> {
         self.insert_raw_object(object, true)
@@ -68,7 +108,10 @@ impl Store {
         // budget would silently stop capture even after successful uploads.
         let inserted = self.conn.execute(
             "INSERT INTO raw_objects (tenant_id, raw_ref, object_json, created_unix_nano, synced)
-             VALUES (?1, ?2, ?3, strftime('%s','now') * 1000000000, ?4)
+             VALUES (?1, ?2, ?3,
+                     MAX(strftime('%s','now') * 1000000000,
+                         COALESCE((SELECT MAX(created_unix_nano) + 1 FROM raw_objects WHERE tenant_id = ?1), 0)),
+                     ?4)
              ON CONFLICT(tenant_id, raw_ref) DO NOTHING",
             rusqlite::params![
                 object.context.tenant_id,
@@ -103,7 +146,15 @@ impl Store {
     /// exact bytes and references.
     pub fn raw_objects_pending(&self, tenant_id: &str, limit: usize) -> Result<Vec<RawObject>> {
         let mut stmt = self.conn.prepare(
-            "SELECT raw_ref, object_json FROM raw_objects WHERE tenant_id = ?1 AND synced = 0 AND rejected_status IS NULL
+            "SELECT raw_ref, object_json FROM raw_objects AS object WHERE tenant_id = ?1 AND synced = 0 AND rejected_status IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM raw_object_dependencies AS dependency
+               LEFT JOIN raw_objects AS chunk
+                 ON chunk.tenant_id = dependency.tenant_id AND chunk.raw_ref = dependency.chunk_ref
+               WHERE dependency.tenant_id = object.tenant_id
+                 AND dependency.manifest_ref = object.raw_ref
+                 AND (chunk.raw_ref IS NULL OR chunk.synced = 0 OR chunk.rejected_status IS NOT NULL)
+             )
              ORDER BY created_unix_nano, raw_ref LIMIT ?2",
         )?;
         let rows = stmt
@@ -142,6 +193,8 @@ impl Store {
             "SELECT count(*), COALESCE(SUM(length(CAST(object_json AS BLOB))), 0),
                     COALESCE(SUM(CASE WHEN synced = 0 AND rejected_status IS NULL THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN synced = 0 AND rejected_status IS NULL THEN length(CAST(object_json AS BLOB)) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN synced = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN synced = 1 THEN length(CAST(object_json AS BLOB)) ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN rejected_status IS NOT NULL THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN rejected_status IS NOT NULL THEN length(CAST(object_json AS BLOB)) ELSE 0 END), 0),
                     (SELECT rejected_status FROM raw_objects WHERE tenant_id = ?1 AND rejected_status IS NOT NULL
@@ -152,9 +205,11 @@ impl Store {
                 bytes: row.get::<_, i64>(1)? as u64,
                 pending_objects: row.get::<_, i64>(2)? as usize,
                 pending_bytes: row.get::<_, i64>(3)? as u64,
-                quarantined_objects: row.get::<_, i64>(4)? as usize,
-                quarantined_bytes: row.get::<_, i64>(5)? as u64,
-                last_rejection_status: row.get(6)?,
+                delivered_objects: row.get::<_, i64>(4)? as usize,
+                delivered_bytes: row.get::<_, i64>(5)? as u64,
+                quarantined_objects: row.get::<_, i64>(6)? as usize,
+                quarantined_bytes: row.get::<_, i64>(7)? as u64,
+                last_rejection_status: row.get(8)?,
             }),
         ).map_err(Into::into)
     }
@@ -408,6 +463,7 @@ mod tests {
         let stats = store.raw_objects_stats("personal").unwrap();
         assert_eq!(stats.objects, 1);
         assert_eq!(stats.pending_objects, 1);
+        assert_eq!(stats.delivered_objects, 0);
         assert_eq!(stats.bytes, bytes as u64);
         assert_eq!(stats.pending_bytes, bytes as u64);
         store
@@ -416,8 +472,48 @@ mod tests {
         let stats = store.raw_objects_stats("personal").unwrap();
         assert_eq!(stats.objects, 1);
         assert_eq!(stats.pending_objects, 0);
+        assert_eq!(stats.delivered_objects, 1);
+        assert_eq!(stats.delivered_bytes, bytes as u64);
         assert_eq!(stats.bytes, bytes as u64);
         assert_eq!(stats.pending_bytes, 0);
         assert_eq!(store.raw_objects_stats("other").unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn encrypted_manifest_waits_for_every_chunk_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let chunk_ref = "11111111111111111111111111111111";
+        let manifest_ref = "22222222222222222222222222222222";
+        let chunk = object("personal", chunk_ref, "chunk fixture");
+        let manifest = object("personal", manifest_ref, "manifest fixture");
+        store
+            .raw_object_put_chunked(std::slice::from_ref(&chunk), &manifest)
+            .unwrap();
+        assert_eq!(
+            store.raw_objects_pending("personal", 10).unwrap(),
+            vec![chunk.clone()]
+        );
+        store
+            .raw_objects_mark_synced("personal", &[chunk_ref.into()])
+            .unwrap();
+        assert_eq!(
+            store.raw_objects_pending("personal", 10).unwrap(),
+            vec![manifest.clone()]
+        );
+
+        let rejected_chunk_ref = "33333333333333333333333333333333";
+        let rejected_manifest_ref = "44444444444444444444444444444444";
+        let rejected_chunk = object("personal", rejected_chunk_ref, "rejected chunk");
+        let rejected_manifest = object("personal", rejected_manifest_ref, "blocked manifest");
+        store
+            .raw_object_put_chunked(&[rejected_chunk], &rejected_manifest)
+            .unwrap();
+        store
+            .raw_object_quarantine("personal", rejected_chunk_ref, 413)
+            .unwrap();
+        let pending = store.raw_objects_pending("personal", 10).unwrap();
+        assert!(pending.contains(&manifest));
+        assert!(!pending.contains(&rejected_manifest));
     }
 }

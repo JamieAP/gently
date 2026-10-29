@@ -94,7 +94,11 @@ impl QueryBroker {
         })
     }
 
-    pub async fn serve(&self, cfg: &Config) -> Result<()> {
+    pub async fn serve(
+        &self,
+        cfg: &Config,
+        raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
+    ) -> Result<()> {
         let listener = UnixListener::from_std(self.listener.try_clone()?)?;
         let timeout = Duration::from_secs(cfg.query_timeout_secs.max(1));
         let client = std::sync::Arc::new(crate::collector::CollectorClient::new(
@@ -119,8 +123,9 @@ impl QueryBroker {
                     let client = client.clone();
                     let url = cfg.collector_url.trim_end_matches('/').to_string();
                     let tenant = cfg.tenant_id.clone();
+                    let raw_identities = raw_identities.clone();
                     requests.spawn(async move {
-                        let _ = tokio::time::timeout(timeout, respond(stream, &client, &url, &tenant)).await;
+                        let _ = tokio::time::timeout(timeout, respond(stream, &client, &url, &tenant, raw_identities)).await;
                     });
                 }
                 _ = requests.join_next(), if !requests.is_empty() => {}
@@ -177,8 +182,10 @@ async fn respond(
     client: &crate::collector::CollectorClient,
     url: &str,
     tenant: &str,
+    raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
 ) -> Result<()> {
-    let response = match forward(&mut stream, client, url, tenant).await {
+    let response = match forward(&mut stream, client, url, tenant, raw_identities.as_deref()).await
+    {
         Ok(value) => json!({"result": value}),
         // Never forward remote error bodies, request parameters or credentials.
         Err(e) => json!({"error": e.to_string()}),
@@ -194,6 +201,7 @@ async fn forward(
     client: &crate::collector::CollectorClient,
     url: &str,
     tenant: &str,
+    raw_identities: Option<&gently_raw::ReaderIdentities>,
 ) -> Result<Value> {
     let request: Request = serde_json::from_slice(&read_line(stream, MAX_REQUEST).await?)
         .map_err(|_| anyhow::anyhow!("invalid query request"))?;
@@ -205,43 +213,90 @@ async fn forward(
         request.tenant_id == tenant,
         "query tenant differs from watcher tenant"
     );
+    if request.params.as_slice() == [("op".to_owned(), "resolver_status".to_owned())] {
+        return Ok(resolver_status(raw_identities.is_some()));
+    }
     if request
         .params
         .iter()
-        .any(|(key, value)| key == "op" && value == "raw")
+        .any(|(key, value)| key == "op" && matches!(value.as_str(), "raw" | "raw_resolve"))
     {
+        let raw_ops = request
+            .params
+            .iter()
+            .filter(|(key, value)| key == "op" && matches!(value.as_str(), "raw" | "raw_resolve"))
+            .count();
         anyhow::ensure!(
-            request.params.len() == 2
-                && request
-                    .params
-                    .iter()
-                    .filter(|(key, value)| key == "op" && value == "raw")
-                    .count()
-                    == 1,
-            "unsupported ciphertext query parameters"
+            request.params.len() == 2 && raw_ops == 1,
+            "unsupported raw query parameters"
         );
         let reference = request
             .params
             .iter()
             .find(|(key, _)| key == "raw_ref")
             .context("ciphertext query requires raw_ref")?;
-        return serde_json::to_value(client.fetch_raw(&reference.1).await?)
-            .context("invalid ciphertext response");
+        let object = client.fetch_raw(&reference.1).await?;
+        if ops_raw_resolve(&request.params) {
+            let object = object.context("ciphertext object was not found")?;
+            let identities = raw_identities.context("raw reader is unavailable")?;
+            let mut payloads = gently_raw::open_all(&[&object], identities)
+                .map_err(|_| anyhow::anyhow!("raw reader could not resolve this object"))?;
+            let manifest_payload = payloads.pop().context("raw reader returned no payload")?;
+            let payload = if let Some(manifest) = gently_raw::chunk_manifest(&manifest_payload)? {
+                anyhow::ensure!(
+                    manifest.total_bytes <= gently_raw::MAX_CHUNKED_BYTES,
+                    "raw event exceeds the 8 MiB resolution limit"
+                );
+                let mut objects = Vec::with_capacity(manifest.chunks.len());
+                for chunk in &manifest.chunks {
+                    let object = client
+                        .fetch_raw(&chunk.raw_ref)
+                        .await?
+                        .context("raw chunk set is incomplete")?;
+                    objects.push(object);
+                }
+                let refs: Vec<&gently_raw::RawObject> = objects.iter().collect();
+                let chunks = gently_raw::open_all(&refs, identities)
+                    .map_err(|_| anyhow::anyhow!("raw reader could not resolve every chunk"))?;
+                gently_raw::assemble_chunked(&manifest_payload, &chunks)?
+            } else {
+                manifest_payload
+            };
+            let response = serde_json::to_value(payload).context("invalid raw reader response")?;
+            anyhow::ensure!(
+                serde_json::to_vec(&response)?.len() <= gently_raw::MAX_CHUNKED_BYTES,
+                "raw resolution exceeds the 8 MiB response limit"
+            );
+            return Ok(response);
+        }
+        return serde_json::to_value(object).context("invalid ciphertext response");
     }
-    let ops: Vec<_> = request
+    validate_read_query(&request.params)?;
+    let params: Vec<_> = request
         .params
         .iter()
-        .filter(|(key, _)| key == "op")
+        .map(|(k, v)| (k.as_str(), v.clone()))
         .collect();
+    client.query(&params).await
+}
+
+/// A relayed read must be one known read-only op with known parameters.
+fn validate_read_query(params: &[(String, String)]) -> Result<()> {
+    let ops: Vec<_> = params.iter().filter(|(key, _)| key == "op").collect();
     anyhow::ensure!(
-        ops.len() == 1 && matches!(ops[0].1.as_str(), "traces" | "trace" | "spans" | "stats"),
+        ops.len() == 1
+            && matches!(
+                ops[0].1.as_str(),
+                "traces" | "trace" | "turns" | "spans" | "stats"
+            ),
         "query operation is not read-only"
     );
-    for (key, _) in &request.params {
+    for (key, _) in params {
         anyhow::ensure!(
             matches!(
                 key.as_str(),
                 "op" | "trace_id"
+                    | "turn_id"
                     | "session_id"
                     | "harness"
                     | "tool_name"
@@ -258,12 +313,17 @@ async fn forward(
             "unsupported query parameter"
         );
     }
-    let params: Vec<_> = request
-        .params
+    Ok(())
+}
+
+fn ops_raw_resolve(params: &[(String, String)]) -> bool {
+    params
         .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
-    client.query(&params).await
+        .any(|(key, value)| key == "op" && value == "raw_resolve")
+}
+
+fn resolver_status(unlocked: bool) -> Value {
+    json!({"raw_resolution": if unlocked { "unlocked" } else { "locked" }})
 }
 
 /// Ask the watcher, then blame the right component: a failed exchange is the
@@ -364,11 +424,49 @@ fn restored(error: &str) -> anyhow::Error {
 }
 
 #[cfg(test)]
+mod read_query_tests {
+    use super::validate_read_query;
+
+    fn p(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(k, x)| (k.to_string(), x.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn turn_queries_are_read_only_and_turn_id_is_an_accepted_parameter() {
+        assert!(validate_read_query(&p(&[
+            ("op", "turns"),
+            ("trace_id", "t"),
+            ("turn_id", "x"),
+            ("limit", "5")
+        ]))
+        .is_ok());
+        assert!(
+            validate_read_query(&p(&[("op", "turns"), ("tenant_id", "other")]))
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported query parameter")
+        );
+        assert!(validate_read_query(&p(&[("op", "write")]))
+            .unwrap_err()
+            .to_string()
+            .contains("not read-only"));
+    }
+}
+
+#[cfg(test)]
 mod relay_tests {
     use super::*;
 
     fn category(error: &anyhow::Error) -> Option<&QueryFailure> {
         error.downcast_ref::<QueryFailure>()
+    }
+
+    #[test]
+    fn resolver_status_has_a_stable_machine_readable_shape() {
+        assert_eq!(resolver_status(true), json!({"raw_resolution": "unlocked"}));
+        assert_eq!(resolver_status(false), json!({"raw_resolution": "locked"}));
     }
 
     /// A healthy watcher that answers one request with a fixed reply line.

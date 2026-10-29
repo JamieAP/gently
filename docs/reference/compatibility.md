@@ -106,6 +106,25 @@ loads both sources, so leaving old default-Claude handlers alongside the Codex
 registration can duplicate capture and mislabel the harness. Custom handlers,
 unknown events and unmatched coverage remain untouched.
 
+## Turn queries
+
+A turn is one user prompt and everything it caused. Capture stamps
+`gently.turn_id` on turn members and `gently.turn_ordinal` on turn spans; the
+collector indexes `turn_id` and serves `turns`, `turn_id` filters and
+`turn_count`. Mixed versions behave as follows.
+
+| Client | Collector or watcher | Behavior |
+| --- | --- | --- |
+| New | Old collector | `gently turns` / `list_turns` fail with HTTP 404. A turn-scoped trace read returns untagged rows, which the client rejects as "collector returned rows outside the requested turn; it predates turn-scoped reads". `turn_id` on `spans` and `stats` is silently ignored, so results are unscoped; check that `traces` rows contain `turn_count` first. |
+| New | Old local query watcher | Scoped, cursor and limit reads fail with a hint to restart `gently export --watch --serve-queries`. Only the bare first-page read falls back to the legacy request. |
+| Old | New collector | Extra fields (`turn_id`, `turn_count`) are ignored. |
+| Any | Claude Code before 2.1.196 | Counter-keyed turns have no prompt id, so they carry `gently.turn_ordinal` but no `turn_id` and are not listed by `turns`. |
+| Any | Spans captured before the upgrade | Tagged by the collector's migration where an id attribute exists; historical Codex turn spans and their tools stay untagged. |
+
+Raw values are requested per call (`raw: 1` / `--raw`); the configuration flag
+is only the permission. An existing registration with
+`GENTLY_RESOLVE_RAW_VALUES=1` now returns metadata unless the call asks.
+
 ## Primary references
 
 - [Codex hooks](https://learn.chatgpt.com/docs/hooks): local configuration,

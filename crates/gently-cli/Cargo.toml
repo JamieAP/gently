@@ -41,6 +41,7 @@ libc = "0.2"
 
 [dev-dependencies]
 age = "=0.12.1"
+base64 = "0.22"
 rusqlite.workspace = true
 assert_cmd = "2"
 tempfile = "3"

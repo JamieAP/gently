@@ -210,6 +210,56 @@ fn tokenless_cli_and_mcp_query_through_unlocked_watcher() {
 }
 
 #[test]
+fn tokenless_turn_listing_relays_through_the_unlocked_watcher() {
+    let dir = tempfile::tempdir_in(if cfg!(target_os = "macos") {
+        std::path::PathBuf::from("/private/tmp")
+    } else {
+        std::env::temp_dir()
+    })
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let collector = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request_line = String::new();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        reader.read_line(&mut request_line).unwrap();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(
+            request_line.starts_with("GET /v1/query?tenant_id=personal&op=turns&trace_id=t "),
+            "{request_line}"
+        );
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").unwrap();
+    });
+    let mut watcher = start(dir.path(), &url);
+    let socket = dir
+        .path()
+        .join("tenants/personal/devices/capture-host/query.sock");
+    wait_ready(&mut watcher, &socket);
+    assert_cmd::Command::cargo_bin("gently")
+        .unwrap()
+        .args(["turns", "t", "--json"])
+        .env("GENTLY_STATE_DIR", dir.path())
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env_remove("GENTLY_TOKEN")
+        .env("GENTLY_COLLECTOR_URL", &url)
+        .assert()
+        .success()
+        .stdout("[]\n");
+    collector.join().unwrap();
+}
+
+#[test]
 fn query_socket_never_replaces_a_symlink_or_regular_file() {
     for symlink in [false, true] {
         let dir = tempfile::tempdir_in(if cfg!(target_os = "macos") {

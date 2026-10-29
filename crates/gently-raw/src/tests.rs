@@ -497,6 +497,145 @@ fn mixed_reader_file_opens_software_objects_without_the_plugin() {
 }
 
 #[test]
+fn inherited_reader_descriptor_loads_software_identity_in_memory() {
+    let (object, identities, _) = object();
+    let identity = &identities[0];
+    let text = identity.to_string();
+    let bytes = age::secrecy::ExposeSecret::expose_secret(&text)
+        .as_bytes()
+        .to_vec();
+    let identities = load_identities_from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(
+        open_all(&[&object], &identities).unwrap()[0].context,
+        object.context
+    );
+}
+
+#[test]
+fn large_raw_payload_roundtrips_only_through_complete_manifest_chunks() {
+    let (object, mut identities, verified) = object();
+    let payload = "synthetic chunk payload".repeat(18_000);
+    let reference = object.context.raw_ref.clone();
+    let raw_objects = seal_chunked(
+        &verified,
+        object.context.clone(),
+        BTreeMap::from([("gently.prompt".into(), payload.clone())]),
+        BTreeMap::from([("gently.prompt".into(), vec!["0123456789abcdef".into()])]),
+    )
+    .unwrap();
+    assert!(raw_objects.len() > 2);
+    assert_eq!(raw_objects.last().unwrap().context.raw_ref, reference);
+    assert!(raw_objects[..raw_objects.len() - 1]
+        .iter()
+        .all(|object| object.ciphertext_b64.len() <= MAX_CIPHERTEXT_BYTES.div_ceil(3) * 4));
+
+    let reader = ReaderIdentities::from_native(vec![identities.remove(0)]);
+    let objects: Vec<&RawObject> = raw_objects.iter().collect();
+    let payloads = open_all(&objects, &reader).unwrap();
+    let manifest = payloads.last().unwrap();
+    let chunks = &payloads[..payloads.len() - 1];
+    let assembled = assemble_chunked(manifest, chunks).unwrap();
+    assert_eq!(assembled.fields["gently.prompt"], payload);
+    assert_eq!(assembled.context.raw_ref, reference);
+
+    assert!(assemble_chunked(manifest, &chunks[..chunks.len() - 1]).is_err());
+
+    let mut corrupted_payloads = open_all(&objects, &reader).unwrap();
+    let corrupted_manifest = corrupted_payloads.pop().unwrap();
+    let encoded = corrupted_payloads[0]
+        .fields
+        .get_mut("gently.chunk_data")
+        .unwrap();
+    let mut first_chunk = STANDARD.decode(encoded.as_bytes()).unwrap();
+    first_chunk[0] ^= 1;
+    *encoded = STANDARD.encode(first_chunk);
+    assert!(assemble_chunked(&corrupted_manifest, &corrupted_payloads).is_err());
+}
+
+fn fields_for_serialized_length(context: &RawContext, target: usize) -> BTreeMap<String, String> {
+    let serialize = |value: String| {
+        serde_json::to_vec(&RawPayload {
+            version: VERSION,
+            context: context.clone(),
+            fields: BTreeMap::from([("gently.prompt".to_owned(), value)]),
+            bindings: BTreeMap::from([(
+                "gently.prompt".to_owned(),
+                vec!["0123456789abcdef".to_owned()],
+            )]),
+        })
+        .unwrap()
+    };
+    let empty_len = serialize(String::new()).len();
+    assert!(target >= empty_len);
+    let value = "x".repeat(target - empty_len);
+    assert_eq!(serialize(value.clone()).len(), target);
+    BTreeMap::from([("gently.prompt".to_owned(), value)])
+}
+
+#[test]
+fn serialized_plaintext_boundary_switches_to_complete_chunk_set() {
+    let (_object, mut identities, verified) = object();
+    let context = context();
+    let fields = fields_for_serialized_length(&context, MAX_PLAINTEXT_BYTES);
+    let ordinary = seal_chunked(
+        &verified,
+        context.clone(),
+        fields,
+        BTreeMap::from([("gently.prompt".into(), vec!["0123456789abcdef".into()])]),
+    )
+    .unwrap();
+    assert_eq!(ordinary.len(), 1);
+
+    let fields = fields_for_serialized_length(&context, MAX_PLAINTEXT_BYTES + 1);
+    let expected_value_len = fields["gently.prompt"].len();
+    let chunked = seal_chunked(
+        &verified,
+        context,
+        fields,
+        BTreeMap::from([("gently.prompt".into(), vec!["0123456789abcdef".into()])]),
+    )
+    .unwrap();
+    assert!(chunked.len() > 2);
+    let reader = ReaderIdentities::from_native(vec![identities.remove(0)]);
+    let refs: Vec<&RawObject> = chunked.iter().collect();
+    let mut payloads = open_all(&refs, &reader).unwrap();
+    let manifest = payloads.pop().unwrap();
+    assert_eq!(
+        assemble_chunked(&manifest, &payloads).unwrap().fields["gently.prompt"].len(),
+        expected_value_len
+    );
+}
+
+#[test]
+fn chunked_payload_accepts_exact_limit_and_rejects_one_byte_over() {
+    let (_object, _identities, verified) = object();
+    let context = context();
+    let exact = fields_for_serialized_length(&context, MAX_CHUNKED_BYTES);
+    let chunked = seal_chunked(
+        &verified,
+        context.clone(),
+        exact,
+        BTreeMap::from([("gently.prompt".into(), vec!["0123456789abcdef".into()])]),
+    )
+    .unwrap();
+    assert_eq!(
+        chunked.len(),
+        MAX_CHUNKED_BYTES.div_ceil(RAW_CHUNK_BYTES) + 1
+    );
+
+    let over = fields_for_serialized_length(&context, MAX_CHUNKED_BYTES + 1);
+    assert!(matches!(
+        seal_chunked(
+            &verified,
+            context,
+            over,
+            BTreeMap::from([("gently.prompt".into(), vec!["0123456789abcdef".into()])]),
+        ),
+        Err(Error::Oversized("chunked raw payload"))
+    ));
+}
+
+#[test]
 fn mixed_reader_file_reports_oversized_software_objects_without_prompting() {
     let (object, ids, _) = object();
     let identities = ReaderIdentities {
