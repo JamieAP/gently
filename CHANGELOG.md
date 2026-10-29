@@ -48,6 +48,9 @@ changes appear under Unreleased.
   resolves raw values for tokenless, identity-less socket clients. `gently
   config --check` accepts `resolve_raw_values` with `GENTLY_QUERY_SOCKET` in
   place of `raw_identity`.
+- The local launchers pass `GENTLY_BROKER_IDENTITY` to the serving exporter as
+  `--identity-fd`, so an opted-in MCP or CLI client without a `raw_identity`
+  can resolve raw values through the private query socket.
 - Add `GENTLY_COLLECTOR_STATE_DIR` to the local collector launcher for a
   private, owner-only D1 state directory outside the checkout.
 - Report `raw_delivered` and `raw_delivered_bytes` in `gently status`.

@@ -117,6 +117,7 @@ refuses to run while an exporter holds the lock.
 | `GENTLY_RESOLVE_RAW_VALUES` | Enables or disables reader-side resolution using the same boolean values. |
 | `GENTLY_RAW_MANIFEST`, `GENTLY_RAW_TRUST`, `GENTLY_RAW_IDENTITY` | Override the corresponding file paths. |
 | `GENTLY_QUERY_SOCKET` | Unix only: names the private query socket to use instead of the default under the state directory. With `resolve_raw_values` and no `raw_identity`, raw values are resolved by the watcher behind that socket. |
+| `GENTLY_BROKER_IDENTITY` | Local launchers only: absolute path of an owner-only reader identity the supervisor hands to the serving exporter as `--identity-fd`, so socket clients without a `raw_identity` can resolve raw values. |
 | `GENTLY_COLLECTOR_STATE_DIR` | Local collector launcher only: absolute, normalized directory for local D1 state instead of `worker/.wrangler/state`. |
 
 Capture, cloud sync and resolution are independent and disabled by default.

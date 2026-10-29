@@ -197,6 +197,44 @@ class LauncherTests(unittest.TestCase):
         self.launch(self.repo / "scripts/export-local")
         self.assertFalse((self.root / "collector.pid").exists())
 
+    def broker_identity(self, mode=0o600):
+        path = self.root / "reader identity.age"
+        path.write_text("synthetic reader identity\n")
+        path.chmod(mode)
+        self.env["GENTLY_BROKER_IDENTITY"] = str(path)
+        return path
+
+    def test_broker_identity_is_inherited_as_a_private_descriptor(self):
+        self.broker_identity()
+        self.executable("gently", 'import os, sys, time\nfrom pathlib import Path\n'
+            'assert sys.argv[1:6] == ["export", "--watch", "--serve-queries", "--preserve-backlog", "--identity-fd"]\n'
+            'descriptor = int(sys.argv[6])\n'
+            'assert descriptor >= 3 and len(sys.argv) == 7\n'
+            'assert "GENTLY_BROKER_IDENTITY" not in os.environ\n'
+            'assert os.read(descriptor, 64) == b"synthetic reader identity\\n"\n'
+            'Path(os.environ["FIXTURE_DIR"], "watch.pid").write_text(str(os.getpid()))\n'
+            'time.sleep(60)\n')
+        self.launch(self.repo / "scripts/collector-local")
+        self.assert_stopped("watch.pid")
+        self.assert_stopped("collector.pid")
+
+    def test_shared_broker_identity_file_fails_closed_before_any_service(self):
+        self.broker_identity(mode=0o644)
+        result = self.launch(self.repo / "scripts/collector-local", 1)
+        self.assertIn("GENTLY_BROKER_IDENTITY must name", result.stderr)
+        self.assertFalse((self.root / "schema").exists())
+        self.assertFalse((self.root / "watch.pid").exists())
+        self.assertFalse((self.root / "collector.pid").exists())
+
+    def test_attach_launcher_inherits_broker_identity(self):
+        self.broker_identity()
+        self.executable("gently", 'import os, sys\n'
+            'assert sys.argv[1:6] == ["export", "--watch", "--serve-queries", "--preserve-backlog", "--identity-fd"]\n'
+            'assert "GENTLY_BROKER_IDENTITY" not in os.environ\n'
+            'assert os.read(int(sys.argv[6]), 64) == b"synthetic reader identity\\n"\n')
+        self.launch(self.repo / "scripts/export-local")
+        self.assertFalse((self.root / "collector.pid").exists())
+
     def test_attach_preflight_checks_config_without_credentials(self):
         self.env.pop("GENTLY_TOKEN")
         result = subprocess.run([str(self.repo / "scripts/export-local"), "--check"],

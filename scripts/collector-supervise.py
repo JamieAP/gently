@@ -114,6 +114,39 @@ def local_environment(setup):
     return environment
 
 
+def broker_identity_descriptor():
+    """Open the optional reader identity the serving exporter unlocks for socket
+    clients. Returns a descriptor the exporter inherits, or None. The path never
+    reaches the exporter's command line or environment, only its descriptor."""
+    configured = os.environ.get("GENTLY_BROKER_IDENTITY")
+    if configured is None:
+        return None
+    path = Path(configured)
+    try:
+        if not path.is_absolute():
+            raise ValueError()
+        metadata = path.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or \
+                metadata.st_mode & 0o077 or metadata.st_nlink != 1:
+            raise ValueError()
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except (OSError, ValueError):
+        raise RuntimeError("GENTLY_BROKER_IDENTITY must name an absolute, owner-only (0600) regular "
+            "reader identity file; the serving exporter inherits it as a private descriptor.") from None
+    opened = os.fstat(descriptor)
+    if opened.st_dev != metadata.st_dev or opened.st_ino != metadata.st_ino:
+        os.close(descriptor)
+        raise RuntimeError("Broker identity file changed while it was being opened.")
+    return descriptor
+
+
+def exporter_command(gently, identity_fd):
+    command = [gently, "export", "--watch", "--serve-queries", "--preserve-backlog"]
+    if identity_fd is not None:
+        command += ["--identity-fd", str(identity_fd)]
+    return command
+
+
 def signal_group(child, value):
     try:
         os.killpg(child.pid, value)
@@ -157,11 +190,17 @@ def main():
     if sys.argv[1] == "--export-only":
         gently = sys.argv[2]
         environment = local_environment(public_setup(gently))
-        os.execvpe(gently, [gently, "export", "--watch", "--serve-queries", "--preserve-backlog"], environment)
+        identity_fd = broker_identity_descriptor()
+        if identity_fd is not None:
+            os.set_inheritable(identity_fd, True)
+        environment.pop("GENTLY_BROKER_IDENTITY", None)
+        os.execvpe(gently, exporter_command(gently, identity_fd), environment)
     node, gently, repo = sys.argv[1:]
     repo = Path(repo)
     private_collector_state(repo)
     environment = local_environment(public_setup(gently))
+    identity_fd = broker_identity_descriptor()
+    environment.pop("GENTLY_BROKER_IDENTITY", None)
     apply_schema(node, repo, environment)
     children = []
     stopping = False
@@ -184,8 +223,10 @@ def main():
         "capabilities": ["ingest", "read"],
     }])
     try:
-        children.append(subprocess.Popen([gently, "export", "--watch", "--serve-queries", "--preserve-backlog"], cwd=repo,
-            env=environment, start_new_session=True))
+        children.append(subprocess.Popen(exporter_command(gently, identity_fd), cwd=repo, env=environment,
+            start_new_session=True, pass_fds=() if identity_fd is None else (identity_fd,)))
+        if identity_fd is not None:
+            os.close(identity_fd)
         children.append(subprocess.Popen([
             node, str(repo / "worker/scripts/collector-local.mjs"),
         ], cwd=repo / "worker", env=worker_env, start_new_session=True))

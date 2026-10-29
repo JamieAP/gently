@@ -98,6 +98,18 @@ Wrangler's API to disable its DevTools inspector, remote bindings, telemetry
 and diagnostic output. Either child's exit stops both owned process
 groups, including descendants of a parent that has already exited.
 
+To let tokenless, identity-less socket clients (for example a desktop MCP
+process registered with `--resolve-raw-values` but no `raw_identity`) read raw
+values, set `GENTLY_BROKER_IDENTITY` to the absolute path of an owner-only
+(`0600`) reader identity before starting either launcher. The supervisor opens
+it and hands the exporter a private descriptor (`gently export --identity-fd`);
+the path reaches neither the exporter's command line nor its environment, and
+the Worker never sees it. The exporter unlocks that identity once at start, so
+a software identity prompts for its passphrase in this terminal and a Secure
+Enclave identity asks for user presence when a query first needs raw values.
+Unset, the exporter serves metadata only and clients decrypt with their own
+reader, as before.
+
 Leave the terminal open. Stop both services with Ctrl+C, and stop an old
 instance before starting another. This is a foreground job, not a login
 service. Hooks continue to queue while it is unavailable.

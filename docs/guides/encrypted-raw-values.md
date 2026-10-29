@@ -194,7 +194,8 @@ On Unix, a client can instead leave `raw_identity` unset and rely on the
 private query socket: `resolve_raw_values = true` is accepted when
 `GENTLY_QUERY_SOCKET` names an owner-only socket, and resolution is then
 performed by the unlocked `gently export --watch --serve-queries` watcher,
-provided its supervisor handed it a reader identity with `--identity-fd`. The
+provided its supervisor handed it a reader identity with `--identity-fd` (the
+local launchers do this when `GENTLY_BROKER_IDENTITY` names the file). The
 watcher decrypts in memory on behalf of same-user clients and never writes
 plaintext. A watcher started without an identity reports `raw reader is
 unavailable` to such clients while still serving metadata.
