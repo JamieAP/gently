@@ -10,7 +10,8 @@
 //! and a malicious server can fabricate or replay entire objects. Authentication
 //! and authorization remain separate from this confidentiality boundary.
 
-use age::secrecy::{ExposeSecret, SecretString};
+pub use age::secrecy::ExposeSecret;
+use age::secrecy::SecretString;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::Signer;
 use serde::{Deserialize, Serialize};
@@ -805,6 +806,15 @@ pub fn load_identities_with_passphrase(path: &Path, passphrase: &str) -> Result<
         path,
         PassphraseCallbacks(Arc::new(SecretString::from(passphrase))),
     )
+}
+
+/// A fresh software reader identity as (public recipient, secret identity
+/// line). The secret is for a credential vault that injects it privately into
+/// the serving exporter; it never belongs on disk or in a terminal.
+pub fn generate_identity() -> (String, SecretString) {
+    // Callers outside this crate expose the line through `ExposeSecret`.
+    let identity = DeviceIdentity::generate();
+    (identity.to_public().to_string(), identity.to_string())
 }
 
 pub fn generate_encrypted_identity(passphrase: &str) -> Result<(String, Vec<u8>)> {

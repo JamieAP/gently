@@ -235,6 +235,39 @@ class LauncherTests(unittest.TestCase):
         self.launch(self.repo / "scripts/export-local")
         self.assertFalse((self.root / "collector.pid").exists())
 
+    def test_vault_reader_identity_becomes_a_private_descriptor_and_leaves_every_environment(self):
+        self.env["GENTLY_READER_IDENTITY"] = "synthetic-reader-identity-line"
+        self.executable("gently", 'import os, sys, time\nfrom pathlib import Path\n'
+            'assert "GENTLY_READER_IDENTITY" not in os.environ\n'
+            'assert sys.argv[1:6] == ["export", "--watch", "--serve-queries", "--preserve-backlog", "--identity-fd"]\n'
+            'assert os.read(int(sys.argv[6]), 64) == b"synthetic-reader-identity-line\\n"\n'
+            'Path(os.environ["FIXTURE_DIR"], "watch.pid").write_text(str(os.getpid()))\n'
+            'time.sleep(60)\n')
+        self.executable("node", 'import os, sys, time\nfrom pathlib import Path\n'
+            'assert "GENTLY_READER_IDENTITY" not in os.environ\n'
+            'Path(os.environ["FIXTURE_DIR"], "collector.pid").write_text(str(os.getpid()))\n'
+            'time.sleep(0.3)\n')
+        result = self.launch(self.repo / "scripts/collector-local")
+        self.assertNotIn("synthetic-reader-identity-line", result.stdout + result.stderr)
+        self.assert_stopped("watch.pid")
+        self.assert_stopped("collector.pid")
+
+    def test_vault_reader_identity_also_feeds_the_attach_launcher(self):
+        self.env["GENTLY_READER_IDENTITY"] = "synthetic-reader-identity-line"
+        self.executable("gently", 'import os, sys\n'
+            'assert "GENTLY_READER_IDENTITY" not in os.environ\n'
+            'assert sys.argv[5] == "--identity-fd"\n'
+            'assert os.read(int(sys.argv[6]), 64) == b"synthetic-reader-identity-line\\n"\n')
+        self.launch(self.repo / "scripts/export-local")
+
+    def test_two_reader_identity_sources_fail_closed_before_any_service(self):
+        self.broker_identity()
+        self.env["GENTLY_READER_IDENTITY"] = "synthetic-reader-identity-line"
+        result = self.launch(self.repo / "scripts/collector-local", 1)
+        self.assertIn("not both", result.stderr)
+        self.assertFalse((self.root / "schema").exists())
+        self.assertFalse((self.root / "watch.pid").exists())
+
     def test_attach_preflight_checks_config_without_credentials(self):
         self.env.pop("GENTLY_TOKEN")
         result = subprocess.run([str(self.repo / "scripts/export-local"), "--check"],

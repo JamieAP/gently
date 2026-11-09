@@ -114,6 +114,22 @@ fn manifest_expiry_requires_recent_local_policy_refresh() {
 }
 
 #[test]
+fn plain_reader_identity_for_a_vault_loads_natively_and_matches_its_recipient() {
+    use age::secrecy::ExposeSecret;
+    let (recipient, secret) = generate_identity();
+    assert!(recipient.starts_with("age1"));
+    assert!(secret.expose_secret().starts_with("AGE-SECRET-KEY-1"));
+    // Exactly what a provider injects and the launcher pipes to the exporter.
+    let identities =
+        load_identities_from_reader(format!("{}\n", secret.expose_secret()).as_bytes()).unwrap();
+    let ciphertext = encrypt_bytes(&[recipient], b"synthetic content").unwrap();
+    assert_eq!(
+        &**decrypt_bytes(&ciphertext, &identities, 100).unwrap(),
+        b"synthetic content"
+    );
+}
+
+#[test]
 fn software_reader_identity_is_created_encrypted_and_unlocks_explicitly() {
     let (recipient, encrypted) =
         generate_encrypted_identity("synthetic test passphrase only").unwrap();

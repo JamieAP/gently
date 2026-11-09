@@ -11,10 +11,16 @@ const MAX_ENROLLMENT_BYTES: usize = 64 * 1024;
 
 #[derive(Subcommand)]
 pub enum RawCommand {
-    /// Create a passphrase-encrypted software reader identity.
+    /// Create a software reader identity: passphrase-encrypted to a file, or
+    /// with --plain written once to a non-terminal stdout for a credential vault.
     Identity {
+        #[arg(long, required_unless_present = "plain", conflicts_with = "plain")]
+        out: Option<PathBuf>,
+        /// Write the secret identity line to stdout, which must be a pipe
+        /// (for example into `agent-secrets set gently GENTLY_READER_IDENTITY --stdin`).
+        /// The public recipient is printed on stderr.
         #[arg(long)]
-        out: PathBuf,
+        plain: bool,
     },
     /// Create an owner signing key encrypted to enrolled reader recipients.
     OwnerKey {
@@ -60,7 +66,13 @@ pub enum RawCommand {
 
 pub fn run(command: RawCommand) -> anyhow::Result<()> {
     match command {
-        RawCommand::Identity { out } => identity(&out),
+        RawCommand::Identity { out, plain: true } => {
+            debug_assert!(out.is_none());
+            plain_identity()
+        }
+        RawCommand::Identity { out, plain: false } => {
+            identity(&out.expect("clap requires --out without --plain"))
+        }
         RawCommand::OwnerKey { recipient, out } => owner_key(&recipient, &out),
         RawCommand::Sign {
             manifest,
@@ -93,6 +105,24 @@ fn identity(out: &Path) -> anyhow::Result<()> {
     let (recipient, encrypted) = gently_raw::generate_encrypted_identity(&passphrase)?;
     atomic_write(out, &encrypted, false)?;
     println!("Recipient: {recipient}");
+    Ok(())
+}
+
+/// The secret line goes only to a pipe, once; a terminal would display it and
+/// a file would persist it. The recipient is public and goes to stderr.
+fn plain_identity() -> anyhow::Result<()> {
+    use gently_raw::ExposeSecret;
+    if std::io::stdout().is_terminal() {
+        anyhow::bail!(
+            "--plain writes a secret identity; pipe stdout into your credential vault instead of a terminal"
+        );
+    }
+    let (recipient, secret) = gently_raw::generate_identity();
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(secret.expose_secret().as_bytes())?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    eprintln!("Recipient: {recipient}");
     Ok(())
 }
 

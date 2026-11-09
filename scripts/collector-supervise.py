@@ -140,6 +140,32 @@ def broker_identity_descriptor():
     return descriptor
 
 
+def vault_identity_descriptor():
+    """A reader identity injected by the secret provider as GENTLY_READER_IDENTITY
+    (a native age identity line). It is moved out of this process environment
+    into a pipe the serving exporter inherits, so no child sees it as a
+    variable and no file is written."""
+    value = os.environ.pop("GENTLY_READER_IDENTITY", None)
+    if value is None:
+        return None
+    if "GENTLY_BROKER_IDENTITY" in os.environ:
+        raise RuntimeError("Set either GENTLY_READER_IDENTITY or GENTLY_BROKER_IDENTITY, not both.")
+    value = value.strip()
+    if not value or len(value) > 16384 or "\x00" in value:
+        raise RuntimeError("GENTLY_READER_IDENTITY must hold a reader identity of at most 16 KiB.")
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, value.encode() + b"\n")
+    finally:
+        os.close(write_end)
+    return read_end
+
+
+def identity_descriptor():
+    descriptor = vault_identity_descriptor()
+    return broker_identity_descriptor() if descriptor is None else descriptor
+
+
 def exporter_command(gently, identity_fd):
     command = [gently, "export", "--watch", "--serve-queries", "--preserve-backlog"]
     if identity_fd is not None:
@@ -189,8 +215,8 @@ def main():
         return 0
     if sys.argv[1] == "--export-only":
         gently = sys.argv[2]
+        identity_fd = identity_descriptor()
         environment = local_environment(public_setup(gently))
-        identity_fd = broker_identity_descriptor()
         if identity_fd is not None:
             os.set_inheritable(identity_fd, True)
         environment.pop("GENTLY_BROKER_IDENTITY", None)
@@ -198,8 +224,9 @@ def main():
     node, gently, repo = sys.argv[1:]
     repo = Path(repo)
     private_collector_state(repo)
+    # Resolve the identity before any child inherits this environment.
+    identity_fd = identity_descriptor()
     environment = local_environment(public_setup(gently))
-    identity_fd = broker_identity_descriptor()
     environment.pop("GENTLY_BROKER_IDENTITY", None)
     apply_schema(node, repo, environment)
     children = []

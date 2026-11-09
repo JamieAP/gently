@@ -29,6 +29,24 @@ Repeat on an independently enrolled recovery device. Software keys are
 passphrase protected, not hardware bound. A capture-only host needs neither
 identity nor passphrase.
 
+### Vault-held software reader for the serving exporter
+
+A Secure Enclave reader asks for hardware authorization on every query. For
+an always-on local broker, keep a software reader identity in your credential
+vault instead and let the vault inject it once at launch:
+
+```sh
+gently raw identity --plain | agent-secrets set gently GENTLY_READER_IDENTITY --stdin
+```
+
+`--plain` refuses a terminal stdout and prints only the public recipient on
+stderr; enroll that recipient like any other reader. The launchers move
+`GENTLY_READER_IDENTITY` out of the environment into a pipe the serving
+exporter reads as `--identity-fd`, so no child process sees it as a variable
+and nothing is written to disk. Objects captured before the enrollment stay
+readable only by the readers they were encrypted to. Set either this variable
+or `GENTLY_BROKER_IDENTITY`, not both.
+
 ### Optional Mac Secure Enclave reader
 
 With a separately installed, trusted `age-plugin-se`, create a new identity
