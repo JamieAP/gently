@@ -2,7 +2,7 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 fn readers() -> (Vec<DeviceIdentity>, Manifest, TrustPin, OwnerKey) {
-    let identities = vec![DeviceIdentity::generate(), DeviceIdentity::generate()];
+    let identities = vec![generate_device_identity(), generate_device_identity()];
     let owner = OwnerKey::from_secret_bytes(&[7; 32]).unwrap();
     let manifest = Manifest {
         version: VERSION,
@@ -69,7 +69,7 @@ fn signed_manifest_rejects_recipient_substitution_wrong_owner_tenant_and_rollbac
     let (_, manifest, pin, owner) = readers();
     let signed = sign_manifest(manifest, &owner).unwrap();
     let mut altered = signed.clone();
-    altered.manifest.readers[0].recipient = DeviceIdentity::generate().to_public().to_string();
+    altered.manifest.readers[0].recipient = generate_device_identity().to_public().to_string();
     assert!(VerifiedManifest::verify(&altered, &pin).is_err());
     let wrong_owner = TrustPin {
         owner_verify_key_b64: OwnerKey::generate().verification_key_b64(),
@@ -180,7 +180,7 @@ fn raw_refs_and_equal_content_ciphertexts_are_random() {
 fn decrypt_rejects_wrong_reader_tampered_ciphertext_and_swapped_context() {
     let (object, ids, _) = object();
     let identities = ReaderIdentities::from_native(vec![ids.into_iter().next().unwrap()]);
-    let stranger = ReaderIdentities::from_native(vec![DeviceIdentity::generate()]);
+    let stranger = ReaderIdentities::from_native(vec![generate_device_identity()]);
     assert!(open(&object, &object.context, &stranger).is_err());
     let mut tampered = object.clone();
     let mut bytes = STANDARD.decode(&tampered.ciphertext_b64).unwrap();
@@ -234,7 +234,7 @@ fn ciphertext_decrypt_limit_and_field_bindings_are_enforced() {
 
 #[test]
 fn owner_key_round_trips_only_inside_age_ciphertext() {
-    let id = DeviceIdentity::generate();
+    let id = generate_device_identity();
     let identities = ReaderIdentities::from_native(vec![id.clone()]);
     let key = OwnerKey::generate();
     let encrypted = encrypt_bytes(&[id.to_public().to_string()], &key.secret_bytes()).unwrap();
@@ -247,7 +247,7 @@ fn owner_key_round_trips_only_inside_age_ciphertext() {
 fn explicit_reader_loads_identity_file_without_capture_key_access() {
     use age::secrecy::ExposeSecret;
     let dir = tempfile::tempdir().unwrap();
-    let id = DeviceIdentity::generate();
+    let id = generate_device_identity();
     let path = dir.path().join("synthetic-reader.agekey");
     std::fs::write(&path, id.to_string().expose_secret()).unwrap();
     let identities = load_identities(&path).unwrap();
@@ -689,7 +689,7 @@ fn encrypted_plugin_identity_is_rejected_before_native_reader_conversion() {
 fn locally_pinned_policy_rejects_owner_signed_same_epoch_forks() {
     let (_, manifest, pin, owner) = readers();
     let mut fork = manifest.clone();
-    fork.readers[0].recipient = DeviceIdentity::generate().to_public().to_string();
+    fork.readers[0].recipient = generate_device_identity().to_public().to_string();
     let signed = sign_manifest(fork.clone(), &owner).unwrap();
     assert!(VerifiedManifest::verify(&signed, &pin).is_err());
     fork.key_epoch += 1;

@@ -607,7 +607,7 @@ mod tests {
             "gently.estimated_cache_write_usd".into(),
             "1.139612345678901234567890123456789".into(),
         )));
-        for literal in ["-1e-9999", "-0.0", "1e9999"] {
+        for literal in ["-1e-9999", "-0.0", "-0", "1e9999"] {
             let raw: serde_json::Value =
                 serde_json::from_str(&format!("{{\"estimated_cache_write_usd\":{literal}}}"))
                     .unwrap();
@@ -618,9 +618,8 @@ mod tests {
                 "{literal}"
             );
         }
-        // serde_json normalizes integer -0 to 0 before the adapter sees it.
         let raw: serde_json::Value =
-            serde_json::from_str(r#"{"estimated_cache_write_usd":-0}"#).unwrap();
+            serde_json::from_str(r#"{"estimated_cache_write_usd":0}"#).unwrap();
         assert!(claude_attrs(&raw, "SessionStart")
             .contains(&("gently.estimated_cache_write_usd".into(), "0".into(),)));
     }

@@ -35,7 +35,7 @@ pub fn issue_workspace(
     tenant: &str,
     expires_unix_secs: u64,
 ) -> Result<WorkspaceEnrollment> {
-    let identity = DeviceIdentity::generate();
+    let identity = generate_device_identity();
     let recipient = identity.to_public().to_string();
     let plaintext = identity.to_string();
     let encrypted = encrypt_bytes(owner_recipients, plaintext.expose_secret().as_bytes())?;
@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn issued_readers_can_be_recovered_only_by_the_enrolled_owner() {
         let owner = OwnerKey::generate();
-        let reader = DeviceIdentity::generate();
+        let reader = generate_device_identity();
         let identities = ReaderIdentities::from_native(vec![reader.clone()]);
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

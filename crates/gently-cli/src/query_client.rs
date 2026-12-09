@@ -1355,13 +1355,12 @@ mod raw_guard_tests {
     #[tokio::test]
     async fn shared_raw_ref_decrypts_once_per_request_and_rechecks_each_span_binding() {
         use gently_raw::{
-            DeviceIdentity, Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin,
-            VerifiedManifest,
+            Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin, VerifiedManifest,
         };
         use std::collections::BTreeMap;
         let dir = tempfile::tempdir().unwrap();
         let store = gently_store::Store::open(&dir.path().join("state.db")).unwrap();
-        let identity = DeviceIdentity::generate();
+        let identity = gently_raw::generate_device_identity();
         let owner = OwnerKey::generate();
         let manifest = Manifest {
             version: 1,
@@ -1498,12 +1497,11 @@ mod raw_guard_tests {
     #[tokio::test]
     async fn raw_resolution_bounds_aggregate_cached_objects_and_expanded_output() {
         use gently_raw::{
-            DeviceIdentity, Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin,
-            VerifiedManifest,
+            Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin, VerifiedManifest,
         };
         let dir = tempfile::tempdir().unwrap();
         let store = gently_store::Store::open(&dir.path().join("state.db")).unwrap();
-        let identity = DeviceIdentity::generate();
+        let identity = gently_raw::generate_device_identity();
         let owner = OwnerKey::generate();
         let manifest = Manifest {
             version: 1,
@@ -1646,12 +1644,11 @@ mod raw_guard_tests {
     #[tokio::test]
     async fn reader_that_cannot_decrypt_is_reported_as_a_reader_failure() {
         use gently_raw::{
-            DeviceIdentity, Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin,
-            VerifiedManifest,
+            Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin, VerifiedManifest,
         };
         let dir = tempfile::tempdir().unwrap();
         let store = gently_store::Store::open(&dir.path().join("state.db")).unwrap();
-        let enrolled = DeviceIdentity::generate();
+        let enrolled = gently_raw::generate_device_identity();
         let owner = OwnerKey::generate();
         let manifest = Manifest {
             version: 1,
@@ -1705,7 +1702,7 @@ mod raw_guard_tests {
         let mut client = client();
         client.local_raw_store = Some(store);
         // A newer reader is not a recipient of objects sealed before it enrolled.
-        let newer = ReaderIdentities::from_native(vec![DeviceIdentity::generate()]);
+        let newer = ReaderIdentities::from_native(vec![gently_raw::generate_device_identity()]);
         assert!(client.raw_identities.set(newer).is_ok());
         let error = client
             .resolve_raw_values(std::slice::from_mut(&mut row), RawMode::Resolve)
@@ -1721,14 +1718,13 @@ mod raw_guard_tests {
     #[tokio::test]
     async fn multiple_inherited_refs_hydrate_once_without_rejecting_verified_plaintext() {
         use gently_raw::{
-            DeviceIdentity, Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin,
-            VerifiedManifest,
+            Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin, VerifiedManifest,
         };
         use std::collections::BTreeMap;
 
         let dir = tempfile::tempdir().unwrap();
         let store = gently_store::Store::open(&dir.path().join("state.db")).unwrap();
-        let identity = DeviceIdentity::generate();
+        let identity = gently_raw::generate_device_identity();
         let owner = OwnerKey::generate();
         let manifest = Manifest {
             version: 1,

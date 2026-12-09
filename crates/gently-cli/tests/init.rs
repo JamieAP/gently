@@ -312,8 +312,12 @@ fn run_init(home: &std::path::Path, harness: &str) {
 
 #[test]
 fn installers_preserve_literal_transport_keys_and_precise_custom_numbers() {
-    use serde_json::value::RawValue;
     use std::collections::BTreeMap;
+    #[derive(serde::Deserialize)]
+    struct Preserved {
+        custom: BTreeMap<String, BTreeMap<String, String>>,
+        precise: serde_json::Number,
+    }
     let custom = serde_json::json!({
         "number_object": {"$serde_json::private::Number": "123"},
         "raw_object": {"$serde_json::private::RawValue": "123"},
@@ -343,9 +347,7 @@ fn installers_preserve_literal_transport_keys_and_precise_custom_numbers() {
             run_init(dir.path(), harness);
             for path in &paths {
                 let text = std::fs::read_to_string(path).unwrap();
-                let root: BTreeMap<String, Box<RawValue>> = serde_json::from_str(&text).unwrap();
-                let members: BTreeMap<String, Box<RawValue>> =
-                    serde_json::from_str(root["custom"].get()).unwrap();
+                let root: Preserved = serde_json::from_str(&text).unwrap();
                 for (key, marker, expected) in [
                     ("number_object", "$serde_json::private::Number", "123"),
                     ("raw_object", "$serde_json::private::RawValue", "123"),
@@ -355,11 +357,9 @@ fn installers_preserve_literal_transport_keys_and_precise_custom_numbers() {
                         "ordinary object data",
                     ),
                 ] {
-                    let object: BTreeMap<String, String> =
-                        serde_json::from_str(members[key].get()).unwrap();
-                    assert_eq!(object[marker], expected);
+                    assert_eq!(root.custom[key][marker], expected);
                 }
-                assert_eq!(root["precise"].get(), "0.123456789012345678901234567890");
+                assert_eq!(root.precise.to_string(), "0.123456789012345678901234567890");
             }
         }
     }

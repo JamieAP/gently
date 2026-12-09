@@ -41,7 +41,7 @@ ruzstd = "0.9"
 libc = "0.2"
 
 [dev-dependencies]
-age = "=0.12.1"
+age = "=0.13.0"
 base64 = "0.22"
 rusqlite.workspace = true
 assert_cmd = "2"

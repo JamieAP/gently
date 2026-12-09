@@ -352,7 +352,7 @@ mod tests {
     fn raw_fixture(store: &Store) -> gently_raw::RawObject {
         use gently_raw::*;
         use std::collections::BTreeMap;
-        let identity = DeviceIdentity::generate();
+        let identity = gently_raw::generate_device_identity();
         let owner = OwnerKey::generate();
         let manifest = Manifest {
             version: 1,

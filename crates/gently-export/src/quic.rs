@@ -20,6 +20,7 @@ use std::sync::Once;
 /// provider is already installed, which is equally fine.
 static INSTALL_PROVIDER: Once = Once::new();
 
+#[allow(deprecated)] // ring is the configured minimal-toolchain rustls provider for HTTP/3.
 fn ensure_crypto_provider() {
     INSTALL_PROVIDER.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();

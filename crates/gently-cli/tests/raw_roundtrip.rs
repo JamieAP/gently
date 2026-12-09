@@ -1,7 +1,7 @@
 //! Synthetic end-to-end coverage; never opens the user's vault or live state.
 use age::secrecy::ExposeSecret;
 use assert_cmd::Command;
-use gently_raw::{DeviceIdentity, Manifest, OwnerKey, Recipient, TrustPin};
+use gently_raw::{Manifest, OwnerKey, Recipient, TrustPin};
 use gently_store::Store;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -91,7 +91,7 @@ fn capture_export_remote_fetch_and_enrolled_reader_decrypt_without_plaintext_per
         )
         .unwrap();
     }
-    let identity = DeviceIdentity::generate();
+    let identity = gently_raw::generate_device_identity();
     let owner = OwnerKey::generate();
     let signed = gently_raw::sign_manifest(
         Manifest {

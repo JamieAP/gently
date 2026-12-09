@@ -36,7 +36,7 @@ fn identity_file(
 #[test]
 fn opens_plain_and_chunked_values_and_counts_foreign_objects() {
     let dir = tempfile::tempdir().unwrap();
-    let owner_reader = DeviceIdentity::generate();
+    let owner_reader = gently_raw::generate_device_identity();
     let owner = OwnerKey::generate();
     let enrollment = issue_workspace(
         &owner,
@@ -136,7 +136,7 @@ fn opens_plain_and_chunked_values_and_counts_foreign_objects() {
 #[test]
 fn refuses_an_identity_that_cannot_open_the_reader() {
     let dir = tempfile::tempdir().unwrap();
-    let owner_reader = DeviceIdentity::generate();
+    let owner_reader = gently_raw::generate_device_identity();
     let owner = OwnerKey::generate();
     let enrollment = issue_workspace(
         &owner,
@@ -151,7 +151,11 @@ fn refuses_an_identity_that_cannot_open_the_reader() {
         "trust": enrollment.trust,
         "objects": [],
     });
-    let stranger = identity_file(dir.path(), "stranger.txt", &DeviceIdentity::generate());
+    let stranger = identity_file(
+        dir.path(),
+        "stranger.txt",
+        &gently_raw::generate_device_identity(),
+    );
     let output = Command::cargo_bin("gently")
         .unwrap()
         .args(["raw", "open", "--identity"])

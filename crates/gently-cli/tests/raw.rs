@@ -25,8 +25,11 @@ fn unsigned(reader: &DeviceIdentity, epoch: u64) -> Manifest {
 }
 
 fn signed_file(dir: &Path, owner: &OwnerKey, epoch: u64) -> std::path::PathBuf {
-    let manifest =
-        gently_raw::sign_manifest(unsigned(&DeviceIdentity::generate(), epoch), owner).unwrap();
+    let manifest = gently_raw::sign_manifest(
+        unsigned(&gently_raw::generate_device_identity(), epoch),
+        owner,
+    )
+    .unwrap();
     let path = dir.join(format!("manifest-{epoch}.json"));
     std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     path
@@ -80,7 +83,9 @@ fn tampered_or_wrong_owner_policy_never_creates_trust_output() {
     assert!(!out.exists());
     let mut tampered: SignedManifest =
         serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-    tampered.manifest.readers[0].recipient = DeviceIdentity::generate().to_public().to_string();
+    tampered.manifest.readers[0].recipient = gently_raw::generate_device_identity()
+        .to_public()
+        .to_string();
     std::fs::write(&manifest, serde_json::to_vec(&tampered).unwrap()).unwrap();
     trust_command(&manifest, &owner, &out).assert().failure();
     assert!(!out.exists());
@@ -89,7 +94,7 @@ fn tampered_or_wrong_owner_policy_never_creates_trust_output() {
 #[test]
 fn owner_key_creation_persists_only_ciphertext_and_never_overwrites() {
     let dir = tempfile::tempdir().unwrap();
-    let reader = DeviceIdentity::generate();
+    let reader = gently_raw::generate_device_identity();
     let out = dir.path().join("owner.age");
     let result = command()
         .args(["raw", "owner-key", "--recipient"])
@@ -144,7 +149,7 @@ fn identity_creation_requires_a_private_interactive_terminal() {
 fn explicit_owner_unlock_signs_a_valid_manifest_without_printing_key_material() {
     use age_fixture::write_reader;
     let dir = tempfile::tempdir().unwrap();
-    let reader = DeviceIdentity::generate();
+    let reader = gently_raw::generate_device_identity();
     let reader_path = write_reader(dir.path(), &reader);
     let owner = OwnerKey::generate();
     let owner_path = dir.path().join("owner.age");
@@ -245,7 +250,7 @@ fn protected_software_reader_never_runs_inherited_pinentry_program() {
     let manifest = dir.path().join("unsigned.json");
     std::fs::write(
         &manifest,
-        serde_json::to_vec(&unsigned(&DeviceIdentity::generate(), 1)).unwrap(),
+        serde_json::to_vec(&unsigned(&gently_raw::generate_device_identity(), 1)).unwrap(),
     )
     .unwrap();
     let pinentry = dir.path().join("synthetic-pinentry");

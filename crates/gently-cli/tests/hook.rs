@@ -76,7 +76,7 @@ fn enrollment(state: &Path) -> DeviceIdentity {
 }
 
 fn enrollment_expiry(state: &Path, expires_unix_secs: u64) -> DeviceIdentity {
-    let identity = DeviceIdentity::generate();
+    let identity = gently_raw::generate_device_identity();
     let owner = OwnerKey::generate();
     let manifest = Manifest {
         version: 1,
@@ -255,8 +255,10 @@ fn untrusted_recipient_policy_fails_capture_without_fallback_or_payload_log() {
     enrollment(dir.path());
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
-    manifest["manifest"]["readers"][0]["recipient"] =
-        DeviceIdentity::generate().to_public().to_string().into();
+    manifest["manifest"]["readers"][0]["recipient"] = gently_raw::generate_device_identity()
+        .to_public()
+        .to_string()
+        .into();
     std::fs::write(
         dir.path().join("manifest.json"),
         serde_json::to_vec(&manifest).unwrap(),
@@ -1634,10 +1636,12 @@ fn a_replaced_transcript_is_read_from_its_start() {
         .map(|(id, _)| id)
         .collect();
     store.outbox_delete(&ids).unwrap();
-    // A different file of at least the old length at the same path.
-    std::fs::remove_file(&path).unwrap();
+    // A different file of at least the old length at the same path. Write the
+    // replacement before renaming so Linux filesystems cannot immediately reuse
+    // the deleted file's inode number.
+    let replacement = dir.path().join("t.jsonl.replacement");
     std::fs::write(
-        &path,
+        &replacement,
         format!(
             "{}\n{}\n",
             session_line("rep", "msg_2", 2),
@@ -1645,6 +1649,7 @@ fn a_replaced_transcript_is_read_from_its_start() {
         ),
     )
     .unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
     run_claude_usage(&state, &claude_stop("rep", &path), true);
     let usage = all_usage(&state);
     let mut got: Vec<_> = usage

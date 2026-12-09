@@ -535,11 +535,10 @@ mod tests {
     #[test]
     fn backup_retains_opaque_raw_objects_and_reader_can_decrypt_after_restore() {
         use gently_raw::{
-            DeviceIdentity, Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin,
-            VerifiedManifest,
+            Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin, VerifiedManifest,
         };
         use std::collections::BTreeMap;
-        let identity = DeviceIdentity::generate();
+        let identity = gently_raw::generate_device_identity();
         let owner = OwnerKey::generate();
         let manifest = Manifest {
             version: 1,

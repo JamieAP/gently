@@ -188,7 +188,7 @@ fn verify_handoff(
 fn owner_enrollment_uses_inherited_identity_and_resumes_the_same_reader() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let owner_reader = DeviceIdentity::generate();
+    let owner_reader = gently_raw::generate_device_identity();
     let owner_reader_text = owner_reader.to_string();
     let owner_reader_text = ExposeSecret::expose_secret(&owner_reader_text).as_bytes();
     let owner = OwnerKey::generate();
@@ -263,7 +263,7 @@ fn owner_enrollment_uses_inherited_identity_and_resumes_the_same_reader() {
 fn malformed_oversized_request_is_bounded_and_service_stays_available() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let owner_reader = DeviceIdentity::generate();
+    let owner_reader = gently_raw::generate_device_identity();
     let owner_reader_text = owner_reader.to_string();
     let owner_reader_text = ExposeSecret::expose_secret(&owner_reader_text).as_bytes();
     let owner = OwnerKey::generate();

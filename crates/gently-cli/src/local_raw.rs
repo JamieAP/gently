@@ -455,10 +455,10 @@ pub(crate) fn resolve_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gently_raw::{DeviceIdentity, Manifest, OwnerKey, Recipient};
+    use gently_raw::{Manifest, OwnerKey, Recipient};
 
     fn fixture() -> (RawObject, ReaderIdentities, SpanRow) {
-        let identity = DeviceIdentity::generate();
+        let identity = gently_raw::generate_device_identity();
         let owner = OwnerKey::generate();
         let manifest = Manifest {
             version: 1,
@@ -597,7 +597,7 @@ mod tests {
             .resource_json
             .map(|json| json.replace("capture-host", "different-host"));
         assert!(resolve_row("personal", &mut wrong_device, &object, &identities).is_err());
-        let stranger = ReaderIdentities::from_native(vec![DeviceIdentity::generate()]);
+        let stranger = ReaderIdentities::from_native(vec![gently_raw::generate_device_identity()]);
         assert!(resolve_row("personal", &mut row.clone(), &object, &stranger).is_err());
     }
 

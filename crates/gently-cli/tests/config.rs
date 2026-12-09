@@ -163,9 +163,9 @@ fn configured_url_with_credentials_is_never_printed_by_public_config() {
 
 #[test]
 fn setup_check_validates_public_policy_without_reading_or_unlocking_identity() {
-    use gently_raw::{DeviceIdentity, Manifest, OwnerKey, Recipient, TrustPin};
+    use gently_raw::{Manifest, OwnerKey, Recipient, TrustPin};
     let dir = tempfile::tempdir().unwrap();
-    let identity = DeviceIdentity::generate();
+    let identity = gently_raw::generate_device_identity();
     let owner = OwnerKey::generate();
     let manifest = gently_raw::sign_manifest(
         Manifest {

@@ -230,13 +230,12 @@ fn decode_object(json: &str, tenant_id: &str, raw_ref: &str) -> Result<RawObject
 mod tests {
     use crate::Store;
     use gently_raw::{
-        DeviceIdentity, Manifest, OwnerKey, RawContext, RawObject, Recipient, TrustPin,
-        VerifiedManifest,
+        Manifest, OwnerKey, RawContext, RawObject, Recipient, TrustPin, VerifiedManifest,
     };
     use std::collections::BTreeMap;
 
     fn object(tenant: &str, raw_ref: &str, value: &str) -> RawObject {
-        let identity = DeviceIdentity::generate();
+        let identity = gently_raw::generate_device_identity();
         let owner = OwnerKey::generate();
         let manifest = Manifest {
             version: 1,

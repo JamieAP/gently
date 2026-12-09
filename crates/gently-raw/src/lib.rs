@@ -102,6 +102,14 @@ fn kill_reader(child: &mut std::process::Child) {
 }
 pub use age::x25519::Identity as DeviceIdentity;
 
+/// Generate a classic X25519 age device identity for enrolled software readers
+/// and test fixtures. Classic `age1...` recipients remain required for
+/// compatibility with existing manifests and hardware-backed reader tooling.
+#[allow(deprecated)]
+pub fn generate_device_identity() -> DeviceIdentity {
+    DeviceIdentity::generate()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid raw encryption data: {0}")]
@@ -222,7 +230,9 @@ impl VerifiedManifest {
 pub struct OwnerKey(ed25519_dalek::SigningKey);
 impl OwnerKey {
     pub fn generate() -> Self {
-        Self(ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng))
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut()).expect("OS cryptographic RNG unavailable");
+        Self(ed25519_dalek::SigningKey::from_bytes(&seed))
     }
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self> {
         let bytes: &[u8; 32] = bytes
@@ -813,7 +823,7 @@ pub fn load_identities_with_passphrase(path: &Path, passphrase: &str) -> Result<
 /// the serving exporter; it never belongs on disk or in a terminal.
 pub fn generate_identity() -> (String, SecretString) {
     // Callers outside this crate expose the line through `ExposeSecret`.
-    let identity = DeviceIdentity::generate();
+    let identity = generate_device_identity();
     (identity.to_public().to_string(), identity.to_string())
 }
 
@@ -821,7 +831,7 @@ pub fn generate_encrypted_identity(passphrase: &str) -> Result<(String, Vec<u8>)
     if passphrase.is_empty() {
         return Err(Error::Invalid("reader passphrase must not be empty"));
     }
-    let identity = DeviceIdentity::generate();
+    let identity = generate_device_identity();
     let recipient = identity.to_public().to_string();
     let plaintext = identity.to_string();
     let encryptor = age::Encryptor::with_user_passphrase(SecretString::from(passphrase));
@@ -983,9 +993,13 @@ fn native_recipients(values: &[String]) -> Result<Vec<Box<dyn age::Recipient>>> 
             if !seen.insert(value) {
                 return Err(Error::Invalid("duplicate recipient"));
             }
+            // Classic X25519 and tagged recipients stay supported for existing
+            // enrolled readers and Secure Enclave hardware plugins.
+            #[allow(deprecated)]
             if let Ok(recipient) = value.parse::<age::x25519::Recipient>() {
                 return Ok(Box::new(recipient) as Box<dyn age::Recipient>);
             }
+            #[allow(deprecated)]
             if let Ok(recipient) = value.parse::<age::tag::Recipient>() {
                 return Ok(Box::new(recipient) as Box<dyn age::Recipient>);
             }

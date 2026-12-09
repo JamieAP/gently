@@ -1,3 +1,10 @@
 {
-  "advisories": []
+  "advisories": [
+    {
+      "id": "RUSTSEC-2026-0374",
+      "package": "basic-toml",
+      "justification": "Unmaintained notice (no vulnerability) pulled solely at compile time by age 0.13.0 via i18n-embed 0.16.0 / i18n-embed-fl 0.10.1 -> i18n-config 0.4.8 (all latest releases) to parse age's static i18n.toml inside proc-macros; basic-toml is not linked into the runtime binary. Remove when i18n-config or age drops basic-toml.",
+      "expires": "2027-03-01"
+    }
+  ]
 }
