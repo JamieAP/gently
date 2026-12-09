@@ -1,10 +1,12 @@
 # Querying and MCP
 
 CLI queries and MCP tools read the same collector API. They require a configured
-collector URL and a token available to the querying process. A watcher can export
-events queued by hooks without tokens, but it does not supply credentials to a
-separate CLI or MCP process. See [configuration](../getting-started/configuration.md)
-and [local setup](../getting-started/local-collector.md).
+collector URL plus either an inherited read token (`GENTLY_TOKEN`) or, on Unix,
+an unlocked local query watcher (`gently export --watch --serve-queries`,
+`./scripts/collector-local`, or `gently service unlock`) serving read-only
+queries over its owner-only `query.sock` without exposing the bearer token. See
+[configuration](../getting-started/configuration.md) and
+[local setup](../getting-started/local-collector.md).
 
 `gently status` is a local health check. `gently waterfall` only reads stdin.
 Neither needs a collector token.
@@ -23,24 +25,31 @@ for Claude Code or `--harness antigravity` for Antigravity captures. The last co
 spans. A failed or interrupted turn can also have status `2`, so a status filter
 alone does not mean tool failure.
 
-`gently trace TRACE_ID` shows a span tree by default. Add `--json` for the
-span-row array or `--waterfall` for a chart. The two flags cannot be combined.
-`gently stats` summarizes all recorded tool spans, without trace or time filters.
+`gently trace TRACE_ID` shows a span tree by default. Add `--turn <ordinal|id>`
+to read one turn, `--json` for the span-row array, or `--waterfall` for a chart
+(`--json` and `--waterfall` cannot be combined). `gently stats` summarizes
+recorded tool spans globally or scoped with `--trace-id` and `--turn-id`.
 See the [CLI reference](../reference/cli.md) for every command and flag.
 
 ## Filters, limits, and ordering
 
 | Query | Default | Supported ordering |
 | --- | --- | --- |
-| Trace list | 50 summaries, newest start first | `start_desc`, `start_asc`, `last_activity`, `last_activity_desc`, `last_activity_asc` |
-| Span search | 50 spans, newest start first | `start_desc`, `start_asc` |
-| Single trace | All rows, raw start ascending | Fixed order |
-| Tool stats | All tool groups, largest span count first | Fixed order |
+| Trace list (`traces` / `list_traces`) | 50 summaries, newest start first | `start_desc`, `start_asc`, `last_activity`, `last_activity_desc`, `last_activity_asc` |
+| Turn list (`turns` / `list_turns`) | 100 turns, oldest start first | `start_asc`, `start_desc` |
+| Span search (`spans` / `search_spans`) | 50 spans, newest start first | `start_desc`, `start_asc` |
+| Trace / turn pages (`get_trace_page` / `get_turn`) | 100 rows per cursor page, trace position order | Fixed order (cursor-paginated) |
+| Single trace (`trace` / `get_trace`) | All rows assembled across pages | Fixed order |
+| Tool stats (`stats` / `trace_stats`) | All tool groups, largest span count first | Fixed order |
+| Token usage (`usage` / `token_usage`) | 20 groups, largest `total_tokens` first | `tokens`, `input`, `cache_read`, `cache_write`, `output`, `calls`, `cost`, `time` |
 
-CLI trace-list and span-search limits cap at 1,000. Missing or non-positive CLI
-limits use the default. MCP accepts only schema-valid integer limits from 1 to
-1,000; out-of-range values produce `-32602`. There is no cursor or offset
-pagination. Equal ordering keys do not have a defined tie-breaker.
+CLI trace-list, turn-list, and span-search limits cap at 1,000. Missing or
+non-positive CLI limits use the default. MCP accepts only schema-valid integer
+limits from 1 to 1,000 (1 to 100 for paged trace/turn reads); out-of-range
+values produce `-32602`. Trace and turn reads support cursor pagination
+(`--cursor` / `--page-limit`, `get_trace_page`, `get_turn`); trace lists and
+span searches use bounded windows without cursors. Equal ordering keys do not
+have a defined tie-breaker.
 
 Text filters use exact matches. `since` and `until` are inclusive bounds on raw
 `start_unix_nano`, supplied as decimal strings. Keep nanosecond values as strings
@@ -257,10 +266,12 @@ collector when necessary. Resolution explicitly unlocks the identity, verifies
 encrypted context and field-to-span bindings, and adds raw attributes only to
 the in-memory result. It does not enable capture or cloud sync.
 
-Software identities need an attached private terminal for passphrase entry.
-A GUI MCP process without a terminal cannot unlock one; start its reader process
-interactively or use an enrolled Mac hardware reader. No passphrase environment
-variable or background unlock broker is provided.
+Software identities unlocked directly by a CLI/MCP process need an attached
+private terminal for passphrase entry; no passphrase environment variable is
+provided. For a GUI MCP process without a terminal, either use an enrolled Mac
+hardware reader or delegate raw resolution to the serving exporter by handing it
+an identity via `GENTLY_BROKER_IDENTITY` or `GENTLY_READER_IDENTITY` (see
+[encrypted raw values](encrypted-raw-values.md#vault-held-software-reader-for-the-serving-exporter)).
 
 Install MCP with `--resolve-raw-values` to set its registration opt-in.
 Reinstalling without that flag removes the registration setting; independent

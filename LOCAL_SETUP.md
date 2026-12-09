@@ -37,7 +37,9 @@ Leave the terminal open and stop with Ctrl+C. To attach an exporter to an
 already-running collector, preflight `./scripts/export-local --check`, then
 run `./scripts/export-local` through the same provider.
 
-The default local tenant/device is `personal`/`local`. A watcher authenticates
-exports, not separate CLI/MCP queries. For Cloudflare, follow the
+The default local tenant/device is `personal`/`local`. The local launcher
+enables `--serve-queries` on Unix so tokenless CLI and MCP processes can run
+read-only queries through the watcher's owner-only `query.sock` without copying
+the bearer token. For Cloudflare, follow the
 [quick start](docs/getting-started/quickstart.md). Raw encryption is a separate
 [device enrollment workflow](docs/guides/encrypted-raw-values.md).

@@ -24,8 +24,10 @@ gently export --watch --interval-secs 2
 The watcher needs a token in its inherited environment.
 Gently does not unlock a secret store itself. A provider can wrap the
 [local launchers](../getting-started/local-collector.md) after their dependency
-preflight. A watcher's token does not authenticate other CLI or MCP
-processes, and the watcher is not installed as a login service.
+preflight. With `--serve-queries` on Unix, the watcher relays read-only CLI and
+MCP queries over an owner-only socket without exposing the token; `gently export
+--watch` itself is a foreground loop (see [`gently service`](../reference/cli.md#gently-service-macos-login-service)
+for the optional locked-by-default macOS login controller).
 
 Stopping a watcher with Ctrl+C ends that drain loop. Start it again after a
 restart. Without a watcher, a later token-bearing hook or manual export is
@@ -35,7 +37,7 @@ needed to flush an idle queue.
 
 | Failure | Export behavior | Next step |
 | --- | --- | --- |
-| Authentication, `401` or `403` | Stop the run without retrying, falling back or quarantining the rejected send. Pending rows remain unless explicit destructive trimming is selected. | Correct the token and restart export or the watcher. |
+| Authentication, `401` or `403` | Stop the run without retrying, falling back or quarantining the rejected send. Pending rows remain in the queue. | Correct the token and restart export or the watcher. |
 | Network error, timeout, 5xx or other endpoint rejection such as `404`, `405`, `408` or `429` | Back off; undelivered rows remain queued. | Check the endpoint and connectivity, then retry. |
 | Payload rejection, `400`, `409`, `413` or `422` | Split batches to isolate rejected envelopes and retain them in quarantine. | Check the HTTP status in `gently quarantine list` against collector limits. |
 | Malformed queued JSON | Move that envelope to quarantine with a fixed diagnostic reason. | Inspect local storage and the producing version. |
@@ -90,9 +92,9 @@ Linux permission changes use an `O_PATH` descriptor through procfs; systems
 without procfs must provide files already restricted to owner-only access.
 Hooks contain ordinary
 errors and caught panics, so exit status alone cannot establish that a record was
-stored. Process termination, storage faults, missing hook events and capacity
-trimming can still cause incomplete traces; Gently cannot replay an event the
-harness does not resend.
+stored. Process termination, storage faults and missing hook events can still
+cause incomplete traces; Gently cannot replay an event the harness does not
+resend.
 
 Session, turn, tool and subagent opens emit provisional reports. Missing closes
 leave provisional records with unset status, alongside independent `hook:<Event>`

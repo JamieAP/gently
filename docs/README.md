@@ -4,9 +4,10 @@ description: Capture and inspect coding-agent activity with Gently.
 
 # Gently documentation
 
-Gently records Claude Code and Codex sessions as OpenTelemetry traces. Hooks
-queue events in local SQLite; an exporter sends them to a collector. Use the
-CLI or MCP to inspect sessions, tool calls and delegated work.
+Gently records Claude Code, Codex and Google Antigravity sessions as
+OpenTelemetry traces. Hooks queue events in local SQLite; an exporter sends them
+to a collector. Use the CLI or MCP to inspect sessions, turns, tool calls,
+delegated work and token usage.
 
 ## Start here
 
@@ -26,11 +27,12 @@ from credential storage.
 
 ## What is supported
 
-Claude Code and Codex coding agents are supported in the terminal and desktop.
-Codex hooks require trusting the installed entries in Codex. Tokenless desktop
-hooks queue for an export watcher; on Unix, `--serve-queries` also lets tokenless
-CLI/MCP clients query through that watcher. See [compatibility](reference/compatibility.md)
-for checked versions and the limits of hook fidelity.
+Claude Code, Codex and Google Antigravity coding agents are supported in the
+terminal and desktop. Codex hooks require trusting the installed entries in
+Codex. Tokenless desktop hooks queue for an export watcher; on Unix,
+`--serve-queries` also lets tokenless CLI/MCP clients query through that
+watcher. See [compatibility](reference/compatibility.md) for checked versions
+and the limits of hook fidelity.
 
 Raw content capture is off by default. Ordinary exports still contain identifying
 metadata such as paths, host information and session IDs. The collector's
@@ -43,7 +45,7 @@ before enabling capture or sharing a collector.
 
 - [Architecture](concepts/architecture.md): capture, local storage, export and query paths.
 - [Trace model](concepts/trace-model.md): sessions, turns, tools, subagents and updated spans.
-- [Reliability](concepts/reliability.md): buffering, retries, queue caps and quarantine.
+- [Reliability](concepts/reliability.md): buffering, retries, lossless queuing and quarantine.
 
 ## Reference
 

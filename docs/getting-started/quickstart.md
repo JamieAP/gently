@@ -75,11 +75,12 @@ lists and shell history. See [configuration](configuration.md).
 
 ## 3. Configure an agent
 
-Choose the integration you use, or initialize both:
+Choose the integration(s) you use:
 
 ```sh
 gently init --claude
 gently init --codex
+gently init --antigravity
 ```
 
 Initialization preserves existing settings and can be run again. It installs
@@ -117,17 +118,21 @@ gently status
 ```
 
 This reads local health without contacting the collector or needing a token.
-After generating activity, look for a recent `last_success` and a draining
-`pending (outbox)` count. `last_success = never` or a growing queue means you
-should check the URL, watcher and token before expecting query results.
+After generating activity, look for `export_state` reading `idle` or `flowing`,
+a recent `last_success`, and a draining `pending (outbox)` count. `STALLED`,
+`last_success = never`, or a growing queue means you should check the URL,
+watcher and token before expecting query results.
 
-In a process that receives `GENTLY_TOKEN` from your secret manager:
+In a process that receives `GENTLY_TOKEN` from your secret manager (or on Unix,
+directly when an unlocked `--serve-queries` watcher is running):
 
 ```sh
 gently traces
+gently turns TRACE_ID
 gently trace TRACE_ID --waterfall
 gently spans --tool-name Bash
 gently stats
+gently usage
 ```
 
 Replace `TRACE_ID` with an ID from `gently traces`. These commands query the

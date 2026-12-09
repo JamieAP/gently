@@ -135,9 +135,11 @@ Run a task in the configured agent, then inspect its captured activity:
 
 ```sh
 gently traces
+gently turns TRACE_ID
 gently trace TRACE_ID
 gently spans --tool-name Bash
 gently stats
+gently usage
 gently status
 ```
 
@@ -155,16 +157,21 @@ waterfall command requires Python.
 
 ## MCP
 
-The MCP server is built into the CLI as `gently mcp`. Both init commands above
+The MCP server is built into the CLI as `gently mcp`. All three `init` commands
 register it with the chosen agent. Restart the agent to load the registration;
-for Claude Code, check it with `claude mcp get gently`.
+check it with `claude mcp get gently` for Claude Code, `/hooks` and `codex mcp`
+for Codex, or `agy mcp list` for Antigravity.
 
 | Tool | Purpose |
 | --- | --- |
-| `list_traces` | Find sessions and traces |
-| `get_trace` | Read a trace's spans |
-| `search_spans` | Filter recorded spans |
-| `trace_stats` | Summarize tool usage |
+| `list_traces` / `sessions` | Find sessions and traces (with turn and usage summaries) |
+| `list_turns` | List turns in a trace with span, tool, and error counts |
+| `get_turn` | Read one turn's spans as bounded cursor pages |
+| `get_trace` | Read a trace's spans (for large sessions, use `list_turns` + `get_turn`) |
+| `get_trace_page` | Read one bounded cursor page of a trace |
+| `search_spans` | Filter recorded spans by trace, turn, harness, tool, status, or time |
+| `trace_stats` | Summarize per-tool counts, errors, and average duration |
+| `token_usage` | Roll up recorded Claude Code and Codex token usage |
 | `response_fields` | Inspect available response fields |
 | `span_attr_keys` | Discover recorded attribute keys |
 

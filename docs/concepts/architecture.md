@@ -6,7 +6,7 @@ send them to tenant-scoped collector endpoints. Reader keys remain on enrolled
 devices.
 
 ```text
-Claude Code / Codex hooks
+Claude Code / Codex / Antigravity hooks
            |
        gently hook <--- signed public reader policy + local owner pin
            |
@@ -56,8 +56,9 @@ raw caching does not make SQLite a second trace-history query server.
    work queued for a watcher or later drain.
 
 The hook emits no normal stdout (the only exception is a one-line
-`systemMessage` warning on `SessionStart` when export has stalled) and contains
-processing errors and panics.
+`systemMessage` warning on Claude Code and Codex `SessionStart` when export has
+stalled; Antigravity hooks stay strictly silent) and contains processing errors
+and panics.
 A successful exit is not proof of capture or delivery. See
 [reliability](reliability.md) and local exporter health.
 
@@ -87,7 +88,9 @@ Provider-neutral local launchers require an inherited `GENTLY_TOKEN`, offer
 credential-free dependency preflight and supervise the Worker/exporter. An
 optional foreground Mac secret helper wraps those launchers externally. The
 supervisor builds `GENTLY_HOSTS` for the Worker in memory; the exporter receives
-the client credential. A watcher does not authenticate other CLI/MCP processes.
+the client credential. With `--serve-queries` on Unix (enabled by the bundled
+launchers), the watcher relays read-only CLI/MCP queries over an owner-only
+socket without handing the bearer token to those processes.
 
 Gently 1.0 accepts only the encrypted local schema. Supported encrypted state
 opens without a reset; future schema changes need reviewed migrations or an

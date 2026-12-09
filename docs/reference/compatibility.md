@@ -161,7 +161,7 @@ does not read transcripts or native authentication stores. With
 `capture_usage = true` (written by `gently init --claude`) it reads only the
 per-response usage records of Claude transcripts, keeping counts, the model
 and message/request ids; it never keeps or seals transcript content. Missing IDs can limit parentage;
-storage failures, queue trimming and absent closing hooks can limit delivery.
+storage failures and absent closing hooks can limit delivery.
 
 Claude's `WorktreeCreate` and `WorktreeRemove` hooks replace worktree operations.
 Gently leaves them unregistered because a silent telemetry hook would disrupt
@@ -193,10 +193,11 @@ returned to the caller. Other platforms need an inherited query token.
 
 On an incompatible pre-encryption local schema, preserve any needed private
 history and follow the explicit reset instructions in the privacy guide. After
-upgrading, reinstall Gently, rerun both init commands, restart the local
-launcher and restart the coding clients. Trust any new Codex hook definitions
-through its hook UI. Preserve existing raw-resolution preferences deliberately
-when rerunning init; init without the raw flag removes that registration opt-in.
+upgrading, reinstall Gently, rerun `gently init` for each configured harness,
+restart the local launcher and restart the coding clients. Trust any new Codex
+hook definitions through its hook UI. Preserve existing raw-resolution
+preferences deliberately when rerunning init; init without the raw flag removes
+that registration opt-in.
 Codex init also removes exact legacy Gently handlers for this executable from
 `~/.codex/hooks.json` when the inline registration covers their matcher. Codex
 loads both sources, so leaving old default-Claude handlers alongside the Codex
@@ -228,6 +229,8 @@ is only the permission. An existing registration with
   event input, tool coverage and trust requirements.
 - [Claude Code hooks](https://code.claude.com/docs/en/hooks): event schemas,
   terminal/desktop behavior and worktree replacement semantics.
+- [Antigravity hooks](https://antigravity.google/docs/hooks): `~/.gemini/config/hooks.json`
+  event schemas and observational exit-0 contract.
 - [Codex changelog](https://learn.chatgpt.com/docs/changelog) and
   [Claude Code changelog](https://code.claude.com/docs/en/changelog): latest
   release targets checked separately from installed versions.

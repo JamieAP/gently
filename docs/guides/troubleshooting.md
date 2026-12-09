@@ -18,7 +18,7 @@ authentication.
 | Field | What to look for |
 | --- | --- |
 | `capture_degraded`, `last_capture`, `last_capture_outcome` | Check whether hooks stored encrypted content, metadata only, or encountered a fixed capture-failure category. A recent hook timestamp alone does not prove delivery. |
-| `capture_<outcome>` | Cumulative counts per fixed category. `policy_unavailable`, `policy_expired`, `oversized`, `raw_capacity`, `seal_failed` and `raw_store_failed` kept metadata but dropped ciphertext; `invalid_hook` and `capture_failed` lost the event. See [`gently status`](../reference/cli.md#gently-status---json). |
+| `capture_<outcome>` | Cumulative counts per fixed category. `policy_unavailable`, `policy_expired`, `oversized`, `raw_capacity`, `seal_failed` and `raw_store_failed` kept metadata but dropped ciphertext; `invalid_hook` and `capture_failed` lost the event. See [`gently status`](../reference/cli.md#gently-status---json---check). |
 | `recipient_policy`, `policy_expires_unix_secs` | Signed policy is checked without unlocking a reader. Renewal is needed when expired; `expiring_soon` means at most seven days remain. |
 | `export_state` | The first row. `idle` means nothing is queued, `flowing` means spans are queued but export is keeping up, and `STALLED: ...` means the oldest queued span is more than an hour old and no export has succeeded within the last hour. See [Export stalled](#export-stalled). |
 | `pending (outbox)` | A growing count means events are queued faster than they are delivered, or export is unavailable. |
@@ -67,7 +67,7 @@ For settings and file locations, see [Configuration](../getting-started/configur
 
 Hooks keep queuing spans locally when nothing exports them: the collector or the
 exporter may have stopped, with no error in the agent. `gently status` classifies
-the local queue as one of three states, shown first as `export_state` (and as
+the local queue as one of four states, shown first as `export_state` (and as
 `export.state` in `--json`):
 
 | State | Meaning |
@@ -99,7 +99,9 @@ failures, such as invalid configuration, exit 1.
 Hooks also warn you directly. When a session starts and the queue has been
 stalled for longer than `stale_export_warning_hours` (default 6), the
 `SessionStart` hook prints one `systemMessage` line that Claude Code and Codex
-show to you, not to the model. It also warns when the collector rejected an
+show to you, not to the model (Antigravity `SessionStart` stays strictly silent
+because Antigravity parses hook stdout as protojson; use `gently status` or
+`gently status --check` there). It also warns when the collector rejected an
 envelope within that many hours. No other hook event prints anything; headless
 `claude -p` text and JSON output and `codex exec --json` do not include it. Set
 `stale_export_warning_hours = 0` in `config.toml` (or
@@ -118,7 +120,8 @@ refused. Verify actual queries as well as export health.
 
 For Claude Code, inspect the registration with `claude mcp get gently` after
 restarting the client. For Codex, check the installed hook and MCP entries in its
-configuration and trust the hooks inside Codex. Neither check should require
+configuration and trust the hooks via `/hooks` inside Codex. For Antigravity,
+check the registration with `agy mcp list`. None of these checks should require
 pasting a credential into a config or conversation.
 
 ## Waterfall reports failed integrity checks
