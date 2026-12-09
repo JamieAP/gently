@@ -203,8 +203,9 @@ async fn forward(
     tenant: &str,
     raw_identities: Option<&gently_raw::ReaderIdentities>,
 ) -> Result<Value> {
-    let request: Request = serde_json::from_slice(&read_line(stream, MAX_REQUEST).await?)
-        .map_err(|_| anyhow::anyhow!("invalid query request"))?;
+    let request: Request =
+        serde_json::from_slice(&read_line(&mut *stream, MAX_REQUEST).await?)
+            .map_err(|_| anyhow::anyhow!("invalid query request"))?;
     anyhow::ensure!(
         request.collector_url.trim_end_matches('/') == url,
         "query collector differs from watcher's collector"
@@ -235,40 +236,23 @@ async fn forward(
             .iter()
             .find(|(key, _)| key == "raw_ref")
             .context("ciphertext query requires raw_ref")?;
-        let object = client.fetch_raw(&reference.1).await?;
         if ops_raw_resolve(&request.params) {
-            let object = object.context("ciphertext object was not found")?;
-            let identities = raw_identities.context("raw reader is unavailable")?;
-            let mut payloads = gently_raw::open_all(&[&object], identities)
-                .map_err(|_| anyhow::anyhow!("raw reader could not resolve this object"))?;
-            let manifest_payload = payloads.pop().context("raw reader returned no payload")?;
-            let payload = if let Some(manifest) = gently_raw::chunk_manifest(&manifest_payload)? {
-                anyhow::ensure!(
-                    manifest.total_bytes <= gently_raw::MAX_CHUNKED_BYTES,
-                    "raw event exceeds the 8 MiB resolution limit"
-                );
-                let mut objects = Vec::with_capacity(manifest.chunks.len());
-                for chunk in &manifest.chunks {
-                    let object = client
-                        .fetch_raw(&chunk.raw_ref)
-                        .await?
-                        .context("raw chunk set is incomplete")?;
-                    objects.push(object);
-                }
-                let refs: Vec<&gently_raw::RawObject> = objects.iter().collect();
-                let chunks = gently_raw::open_all(&refs, identities)
-                    .map_err(|_| anyhow::anyhow!("raw reader could not resolve every chunk"))?;
-                gently_raw::assemble_chunked(&manifest_payload, &chunks)?
-            } else {
-                manifest_payload
-            };
-            let response = serde_json::to_value(payload).context("invalid raw reader response")?;
-            anyhow::ensure!(
-                serde_json::to_vec(&response)?.len() <= gently_raw::MAX_CHUNKED_BYTES,
-                "raw resolution exceeds the 8 MiB response limit"
+            let peer_pid = stream.peer_cred().ok().and_then(|peer| peer.pid());
+            let result = async {
+                let object = client.fetch_raw(&reference.1).await?;
+                resolve_raw(client, object, raw_identities).await
+            }
+            .await;
+            // Audit every broker-mediated decryption attempt with the calling
+            // peer's PID and a fixed outcome; never log raw references or plaintext.
+            tracing::info!(
+                peer_pid = peer_pid.unwrap_or(-1),
+                outcome = if result.is_ok() { "granted" } else { "failed" },
+                "local query broker raw resolution"
             );
-            return Ok(response);
+            return result;
         }
+        let object = client.fetch_raw(&reference.1).await?;
         return serde_json::to_value(object).context("invalid ciphertext response");
     }
     validate_read_query(&request.params)?;
@@ -278,6 +262,44 @@ async fn forward(
         .map(|(k, v)| (k.as_str(), v.clone()))
         .collect();
     client.query(&params).await
+}
+
+async fn resolve_raw(
+    client: &crate::collector::CollectorClient,
+    object: Option<gently_raw::RawObject>,
+    raw_identities: Option<&gently_raw::ReaderIdentities>,
+) -> Result<Value> {
+    let object = object.context("ciphertext object was not found")?;
+    let identities = raw_identities.context("raw reader is unavailable")?;
+    let mut payloads = gently_raw::open_all(&[&object], identities)
+        .map_err(|_| anyhow::anyhow!("raw reader could not resolve this object"))?;
+    let manifest_payload = payloads.pop().context("raw reader returned no payload")?;
+    let payload = if let Some(manifest) = gently_raw::chunk_manifest(&manifest_payload)? {
+        anyhow::ensure!(
+            manifest.total_bytes <= gently_raw::MAX_CHUNKED_BYTES,
+            "raw event exceeds the 8 MiB resolution limit"
+        );
+        let mut objects = Vec::with_capacity(manifest.chunks.len());
+        for chunk in &manifest.chunks {
+            let object = client
+                .fetch_raw(&chunk.raw_ref)
+                .await?
+                .context("raw chunk set is incomplete")?;
+            objects.push(object);
+        }
+        let refs: Vec<&gently_raw::RawObject> = objects.iter().collect();
+        let chunks = gently_raw::open_all(&refs, identities)
+            .map_err(|_| anyhow::anyhow!("raw reader could not resolve every chunk"))?;
+        gently_raw::assemble_chunked(&manifest_payload, &chunks)?
+    } else {
+        manifest_payload
+    };
+    let response = serde_json::to_value(payload).context("invalid raw reader response")?;
+    anyhow::ensure!(
+        serde_json::to_vec(&response)?.len() <= gently_raw::MAX_CHUNKED_BYTES,
+        "raw resolution exceeds the 8 MiB response limit"
+    );
+    Ok(response)
 }
 
 /// A relayed read must be one known read-only op with known parameters.
@@ -556,6 +578,18 @@ mod relay_tests {
     async fn a_healthy_watcher_returns_the_collector_result() {
         let (_dir, path) = watcher("{\"result\":[]}\n").await;
         assert!(ask(&path).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_unix_peer_cred_exposes_calling_pid_for_broker_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let connect = UnixStream::connect(&path);
+        let accept = listener.accept();
+        let (_client, (server, _)) = tokio::try_join!(connect, accept).unwrap();
+        let pid = server.peer_cred().unwrap().pid();
+        assert_eq!(pid, Some(std::process::id() as libc::pid_t));
     }
 }
 

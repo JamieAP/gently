@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>See your agent's work, one trace at a time.</strong><br>
-  OpenTelemetry traces for Claude Code and Codex.
+  OpenTelemetry traces for Claude Code, Codex and Antigravity.
 </p>
 
 <p align="center">
@@ -50,7 +50,7 @@ Status: ✓ ok · unset ✗ error ? unknown
 
 ## Current support
 
-Capture and queries cover Claude Code and Codex coding agents in the terminal
+Capture and queries cover Claude Code, Codex and Google Antigravity coding agents in the terminal
 and desktop. On Unix, desktop MCP can delegate queries to an unlocked export
 watcher through a private socket. See [compatibility](docs/reference/compatibility.md)
 for checked versions, hook coverage and fidelity limits.
@@ -106,6 +106,7 @@ build from source:
 cargo install --path crates/gently-cli --locked
 gently init --claude
 # For Codex instead: gently init --codex
+# For Antigravity instead: gently init --antigravity
 ```
 
 Init installs the hooks and MCP server and creates `~/.gently/config.toml` if it
@@ -221,9 +222,9 @@ backend requires handling these updates; CLI and MCP queries also depend on the
 Worker's query API.
 
 ```text
-Claude Code / Codex hooks -> local SQLite outbox -> Worker -> D1
-                                                   ^
-                                              CLI and MCP
+Claude Code / Codex / Antigravity hooks -> local SQLite outbox -> Worker -> D1
+                                                                   ^
+                                                              CLI and MCP
 ```
 
 - [Documentation index](docs/README.md)

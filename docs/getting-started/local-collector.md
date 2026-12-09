@@ -44,6 +44,7 @@ be explicitly reset; there is no migration from it.
 ```sh
 gently init --claude
 # For Codex: gently init --codex
+# For Antigravity: gently init --antigravity
 ```
 
 Set the following in `~/.gently/config.toml`, or the directory selected by

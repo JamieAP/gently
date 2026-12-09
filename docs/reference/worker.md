@@ -462,6 +462,12 @@ Worker's reason for a 400 or 413.
    apply migrations: `0002_turn_id.sql` adds `spans.turn_id`, its indexes and
    the turn backfill that `op=turns` and turn-scoped pages need, and
    `0003_turn_id_hook_prompt.sql` corrects receipts carrying both hook keys.
+   **Large remote D1 databases:** `0002_turn_id.sql`'s backfill `UPDATE`s scan
+   existing rows in a single statement, which works cleanly on local D1 and
+   small remote databases, but may hit Cloudflare D1's remote statement timeout
+   on very large tables. On a large remote D1, add the column and indexes
+   first, run the backfill `UPDATE`s in bounded `rowid` batches, and verify
+   before deploying the new Worker.
 2. Deploy the Worker. Unpaged queries from older CLIs and watchers keep working
    for traces up to 10,000 rows and 8 MiB.
 3. Upgrade the CLI, then restart `gently export --watch --serve-queries`. A

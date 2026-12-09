@@ -103,13 +103,15 @@ impl Harness for ClaudeCode {
             }
             "SubagentStart" => {
                 let Some(agent_id) = str_field(raw, "agent_id").filter(|id| !id.is_empty()) else {
+                    let ops = vec![claude_mark(raw, event)];
                     return Ok(Parsed {
+                        event_name: event_owned,
                         session_id,
                         cwd,
                         transcript_path,
                         turn_id: turn_id.clone(),
                         agent_id: agent_id.clone(),
-                        ops: vec![claude_mark(raw, event)],
+                        ops,
                     });
                 };
                 vec![SpanOp::OpenAgent {
@@ -120,13 +122,15 @@ impl Harness for ClaudeCode {
             }
             "SubagentStop" => {
                 let Some(agent_id) = str_field(raw, "agent_id").filter(|id| !id.is_empty()) else {
+                    let ops = vec![claude_mark(raw, event)];
                     return Ok(Parsed {
+                        event_name: event_owned,
                         session_id,
                         cwd,
                         transcript_path,
                         turn_id: turn_id.clone(),
                         agent_id: agent_id.clone(),
-                        ops: vec![claude_mark(raw, event)],
+                        ops,
                     });
                 };
                 vec![SpanOp::CloseAgent {
@@ -139,6 +143,7 @@ impl Harness for ClaudeCode {
         };
 
         Ok(Parsed {
+            event_name: event_owned,
             session_id,
             cwd,
             transcript_path,

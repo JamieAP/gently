@@ -124,13 +124,15 @@ impl Harness for Codex {
             }
             "SubagentStart" => {
                 let Some(agent_id) = str_field(raw, "agent_id").filter(|id| !id.is_empty()) else {
+                    let ops = vec![codex_mark(raw, event)];
                     return Ok(Parsed {
+                        event_name: event_owned,
                         session_id,
                         cwd,
                         transcript_path,
                         turn_id,
                         agent_id: current_agent_id,
-                        ops: vec![codex_mark(raw, event)],
+                        ops,
                     });
                 };
                 vec![SpanOp::OpenAgent {
@@ -141,13 +143,15 @@ impl Harness for Codex {
             }
             "SubagentStop" => {
                 let Some(agent_id) = str_field(raw, "agent_id").filter(|id| !id.is_empty()) else {
+                    let ops = vec![codex_mark(raw, event)];
                     return Ok(Parsed {
+                        event_name: event_owned,
                         session_id,
                         cwd,
                         transcript_path,
                         turn_id,
                         agent_id: current_agent_id,
-                        ops: vec![codex_mark(raw, event)],
+                        ops,
                     });
                 };
                 vec![SpanOp::CloseAgent {
@@ -160,6 +164,7 @@ impl Harness for Codex {
         };
 
         Ok(Parsed {
+            event_name: event_owned,
             session_id,
             cwd,
             transcript_path,

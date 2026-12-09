@@ -81,7 +81,7 @@ Do not run a separate legacy `export --watch --serve-queries` alongside it.
 `service run` is an internal foreground controller useful for Unix diagnostics;
 automatic login installation and process-group cleanup are supported on macOS.
 
-## `gently init --claude` / `gently init --codex`
+## `gently init --claude` / `--codex` / `--antigravity`
 
 Install the hooks and stdio MCP registration for one harness:
 
@@ -89,15 +89,18 @@ Install the hooks and stdio MCP registration for one harness:
 gently init --claude
 # Or install into Codex:
 gently init --codex
+# Or install into Antigravity:
+gently init --antigravity
 ```
 
-With neither flag, `init` selects Claude Code. If `--codex` is present, it selects
-Codex. Run the commands separately to install both integrations.
+With neither flag, `init` selects Claude Code. Run the commands separately to
+install multiple integrations.
 
 | Integration | Files updated |
 | --- | --- |
 | Claude Code | `~/.claude/settings.json` hooks and `~/.claude.json` MCP server |
 | Codex | `~/.codex/config.toml` hooks, MCP server, and hook feature setting; covered legacy Gently handlers in `~/.codex/hooks.json` |
+| Antigravity | `~/.gemini/config/hooks.json` (`gently` hook set) and `~/.gemini/config/mcp_config.json` MCP server (shared by Antigravity CLI, Antigravity 2.0 and Antigravity IDE) |
 
 Init also creates `<state_dir>/config.toml` if missing, with a localhost
 collector URL. It preserves an existing config and avoids duplicate hook
@@ -292,7 +295,7 @@ gently traces --session-id SESSION_ID --json
 Accepted flags: `--limit`, `--harness`, `--session-id`, `--since`, `--until`,
 `--order`, and `--json`. The table includes a `turns` column (`-` from a
 collector that predates turn queries). Harness values recorded by the adapters are
-`claude-code` and `codex`.
+`claude-code`, `codex` and `antigravity`.
 
 The Worker defaults to 50 rows and caps `--limit` at 1,000. Default order is
 `start_desc`. Other orders are `start_asc`, `last_activity`,
@@ -447,7 +450,7 @@ exporter is active. Backup reports private temporaries left by an interrupted ba
 destination directory; `state backup --remove-stale PATH` deletes only exact
 owner-only Gently temporaries and leaves lookalikes for review.
 
-`uninstall --codex` and `uninstall --claude` remove only the current executable's
+`uninstall --codex`, `uninstall --claude` and `uninstall --antigravity` remove only the current executable's
 exact managed registrations, preserving custom hooks, state and keys. Use the
 installed executable before removing its binary. See
 [installation and recovery](../guides/installation-and-recovery.md).

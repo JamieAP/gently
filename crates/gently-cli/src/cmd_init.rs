@@ -1,4 +1,4 @@
-//! `gently init --claude/--codex` - install hooks and MCP into a harness.
+//! `gently init --claude/--codex/--antigravity` - install hooks and MCP into a harness.
 //!
 //! Idempotent: merges into the existing config files, preserving every other
 //! key, and skips entries that already point at this binary.
@@ -73,6 +73,7 @@ pub fn run_claude(resolve_raw_values: bool) -> Result<()> {
 pub enum Harness {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Harness {
@@ -80,6 +81,9 @@ impl Harness {
         match self {
             Harness::Claude => "~/.claude/settings.json and ~/.claude.json",
             Harness::Codex => "~/.codex/config.toml and optional ~/.codex/hooks.json",
+            Harness::Antigravity => {
+                "~/.gemini/config/hooks.json and ~/.gemini/config/mcp_config.json"
+            }
         }
     }
 }
@@ -149,7 +153,7 @@ fn looks_like_gently_hook(command: &str) -> bool {
 }
 
 /// Every hook command Gently has emitted for this executable, in current and
-/// legacy quoting, for both harness flavours.
+/// legacy quoting, for all harness flavours.
 fn managed_commands(exe: &Path) -> Vec<String> {
     [shell_quote(exe), legacy_shell_quote(exe)]
         .into_iter()
@@ -157,6 +161,7 @@ fn managed_commands(exe: &Path) -> Vec<String> {
             [
                 format!("{quoted} hook"),
                 format!("{quoted} hook --harness codex"),
+                format!("{quoted} hook --harness antigravity"),
             ]
         })
         .collect()
@@ -252,6 +257,7 @@ pub fn run_uninstall(harness: Harness) -> Result<()> {
     let counts = match harness {
         Harness::Codex => uninstall_codex(&home, &exe, &commands)?,
         Harness::Claude => uninstall_claude(&home, &exe, &commands)?,
+        Harness::Antigravity => uninstall_antigravity(&home, &exe, &commands)?,
     };
     for line in uninstall_summary(harness, &counts) {
         eprintln!("{line}");
@@ -600,6 +606,14 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
             .file_name()
             .is_some_and(|name| name == ".claude" || name == ".codex")
         {
+            ensure_private_dir(parent)?;
+        } else if parent.file_name().is_some_and(|name| name == "config")
+            && parent
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == ".gemini")
+        {
+            ensure_private_dir(parent.parent().unwrap())?;
             ensure_private_dir(parent)?;
         }
     }
@@ -1038,6 +1052,333 @@ fn write_toml_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
     Ok(())
 }
 
+/// Antigravity non-tool events use flat handler arrays directly under the event key.
+const ANTIGRAVITY_FLAT_EVENTS: &[&str] = &[
+    "SessionStart",
+    "PreInvocation",
+    "PostInvocation",
+    "Stop",
+];
+
+/// Antigravity tool events use matcher-grouped `{matcher, hooks}` arrays.
+const ANTIGRAVITY_TOOL_EVENTS: &[&str] = &["PreToolUse", "PostToolUse"];
+
+pub fn run_antigravity(resolve_raw_values: bool) -> Result<()> {
+    let cfg = Config::load()?;
+    cfg.ensure_state_dir()?;
+    let home = dirs::home_dir().context("cannot determine home directory")?;
+    let exe = std::env::current_exe().context("cannot resolve current executable")?;
+
+    scaffold_config(&cfg)?;
+    let hooks_path = home.join(".gemini").join("config").join("hooks.json");
+    let mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
+    // Stage and validate both files before publishing either edit.
+    let (hooks_config, added_hooks) = stage_antigravity_hooks(&hooks_path, &exe)?;
+    let mcp_config = stage_antigravity_mcp(&mcp_path, &exe, resolve_raw_values)?;
+    write_json(&hooks_path, &hooks_config)?;
+    write_json(&mcp_path, &mcp_config)?;
+
+    eprintln!("gently: installed {added_hooks} Antigravity hook event(s) into ~/.gemini/config/hooks.json");
+    eprintln!("gently: registered MCP server 'gently' in ~/.gemini/config/mcp_config.json");
+    eprintln!(
+        "gently: config at {}",
+        cfg.state_dir.join("config.toml").display()
+    );
+    eprintln!("gently: set collector_url there or GENTLY_COLLECTOR_URL, and inherit GENTLY_TOKEN from your secret launcher, then restart Antigravity");
+    Ok(())
+}
+
+#[cfg(test)]
+fn install_antigravity_hooks(home: &Path, exe: &Path) -> Result<usize> {
+    let path = home.join(".gemini").join("config").join("hooks.json");
+    let (config, added) = stage_antigravity_hooks(&path, exe)?;
+    write_json(&path, &config)?;
+    Ok(added)
+}
+
+#[cfg(test)]
+fn install_antigravity_mcp(home: &Path, exe: &Path, resolve_raw_values: bool) -> Result<()> {
+    let path = home.join(".gemini").join("config").join("mcp_config.json");
+    let config = stage_antigravity_mcp(&path, exe, resolve_raw_values)?;
+    write_json(&path, &config)
+}
+
+fn stage_antigravity_hooks(path: &Path, exe: &Path) -> Result<(Value, usize)> {
+    let mut config = read_json(path)?;
+    let command = format!("{} hook --harness antigravity", shell_quote(exe));
+    let legacy = format!("{} hook --harness antigravity", legacy_shell_quote(exe));
+
+    let root = config
+        .as_object_mut()
+        .context("Antigravity hooks.json is not an object")?;
+    let gently = root
+        .entry("gently")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("Antigravity 'gently' hook entry is not an object")?;
+
+    let mut added = 0;
+    for event in ANTIGRAVITY_FLAT_EVENTS {
+        let arr = gently
+            .entry(*event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .with_context(|| format!("Antigravity hook event {event} is not an array"))?;
+        let mut found = false;
+        for handler in arr.iter_mut() {
+            // `type` is optional in Antigravity hooks.json and defaults to "command".
+            let is_command = matches!(
+                handler.get("type").and_then(Value::as_str),
+                None | Some("command")
+            );
+            if is_command
+                && handler
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|existing| existing == command || existing == legacy)
+            {
+                handler["type"] = json!("command");
+                handler["command"] = json!(command);
+                found = true;
+            }
+        }
+        if !found {
+            arr.push(json!({"type": "command", "command": command}));
+            added += 1;
+        }
+    }
+
+    for event in ANTIGRAVITY_TOOL_EVENTS {
+        let arr = gently
+            .entry(*event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .with_context(|| format!("Antigravity hook event {event} is not an array"))?;
+        for group in arr.iter_mut() {
+            if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                for handler in handlers {
+                    let is_command = matches!(
+                        handler.get("type").and_then(Value::as_str),
+                        None | Some("command")
+                    );
+                    if is_command
+                        && handler
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|existing| existing == legacy)
+                    {
+                        handler["type"] = json!("command");
+                        handler["command"] = json!(command);
+                    }
+                }
+            }
+        }
+        if hooks_contains_command(arr, &command) {
+            continue;
+        }
+        arr.push(json!({
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": command}]
+        }));
+        added += 1;
+    }
+
+    Ok((config, added))
+}
+
+fn stage_antigravity_mcp(path: &Path, exe: &Path, resolve_raw_values: bool) -> Result<Value> {
+    let mut config = read_json(path)?;
+    let servers = config
+        .as_object_mut()
+        .context("mcp_config.json is not an object")?
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("mcpServers is not an object")?;
+    let server = servers
+        .entry("gently")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("gently MCP server is not an object")?;
+    server.insert("command".into(), json!(exe.to_string_lossy()));
+    server.insert("args".into(), json!(["mcp"]));
+    if resolve_raw_values {
+        let env = server
+            .entry("env")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .context("gently MCP env is not an object")?;
+        env.insert("GENTLY_RESOLVE_RAW_VALUES".into(), json!("1"));
+    } else if let Some(env) = server.get_mut("env") {
+        let env = env
+            .as_object_mut()
+            .context("gently MCP env is not an object")?;
+        env.remove("GENTLY_RESOLVE_RAW_VALUES");
+        if env.is_empty() {
+            server.remove("env");
+        }
+    }
+    Ok(config)
+}
+
+fn uninstall_antigravity(home: &Path, exe: &Path, commands: &[String]) -> Result<UninstallCounts> {
+    let hooks_path = home.join(".gemini").join("config").join("hooks.json");
+    let mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
+    // Stage and validate both files before publishing any edit.
+    let mut mcp_config = mcp_path.exists().then(|| read_json(&mcp_path)).transpose()?;
+    let mut hooks_config = hooks_path
+        .exists()
+        .then(|| read_json(&hooks_path))
+        .transpose()?;
+    if let Some(config) = mcp_config.as_mut() {
+        config
+            .as_object_mut()
+            .context("MCP configuration must be an object")?;
+    }
+    let mut counts = UninstallCounts::default();
+    if let Some(servers) = mcp_config
+        .as_mut()
+        .and_then(|config| config.get_mut("mcpServers"))
+    {
+        let servers = servers
+            .as_object_mut()
+            .context("MCP servers must be an object")?;
+        for server in servers.values() {
+            server.as_object().context("MCP server must be an object")?;
+        }
+        let verdict = servers.get("gently").map(|server| {
+            let args = server["args"]
+                .as_array()
+                .and_then(|args| args.iter().map(Value::as_str).collect());
+            classify_server(server["command"].as_str(), args, exe)
+        });
+        if verdict == Some(Ownership::Managed) {
+            servers.remove("gently");
+        }
+        counts.include(UninstallCounts::server(verdict));
+    }
+    let hooks_changed = hooks_config
+        .as_mut()
+        .map(|config| remove_antigravity_hooks(config, commands))
+        .transpose()?
+        .unwrap_or_default();
+    if hooks_changed.changed() {
+        write_json(&hooks_path, hooks_config.as_ref().unwrap())?;
+    }
+    if counts.mcp > 0 {
+        write_json(&mcp_path, mcp_config.as_ref().unwrap())?;
+    }
+    counts.include(hooks_changed);
+    Ok(counts)
+}
+
+fn remove_antigravity_hooks(config: &mut Value, commands: &[String]) -> Result<UninstallCounts> {
+    let root = config
+        .as_object_mut()
+        .context("Antigravity hooks.json must be an object")?;
+    let mut counts = UninstallCounts::default();
+    let mut remove_gently_entry = false;
+
+    for (hook_name, spec) in root.iter_mut() {
+        let spec = spec
+            .as_object_mut()
+            .context("Antigravity named hook must be an object")?;
+        let mut removed_in_hook = 0usize;
+        let mut emptied_events = Vec::new();
+
+        for (event_name, value) in spec.iter_mut() {
+            let is_known_event = ANTIGRAVITY_FLAT_EVENTS.contains(&event_name.as_str())
+                || ANTIGRAVITY_TOOL_EVENTS.contains(&event_name.as_str());
+            if !is_known_event && !value.is_array() {
+                // Preserve non-array hook metadata such as `enabled` or user fields.
+                continue;
+            }
+            let arr = value
+                .as_array_mut()
+                .with_context(|| format!("Antigravity hook event {event_name} must be an array"))?;
+            let is_grouped = ANTIGRAVITY_TOOL_EVENTS.contains(&event_name.as_str())
+                || arr
+                    .iter()
+                    .any(|item| item.as_object().is_some_and(|o| o.contains_key("hooks")));
+            let mut removed_in_event = 0usize;
+            if is_grouped {
+                let mut emptied_groups = Vec::new();
+                for (index, group) in arr.iter_mut().enumerate() {
+                    let obj = group
+                        .as_object_mut()
+                        .context("Antigravity hook group must be an object")?;
+                    if let Some(handlers) = obj.get_mut("hooks") {
+                        let handlers = handlers
+                            .as_array_mut()
+                            .context("Antigravity hook handlers must be an array")?;
+                        for handler in handlers.iter() {
+                            handler
+                                .as_object()
+                                .context("Antigravity hook handler must be an object")?;
+                        }
+                        let found = UninstallCounts::handlers(
+                            handlers
+                                .iter()
+                                .map(|handler| classify(json_handler(handler), commands)),
+                        );
+                        handlers.retain(|handler| {
+                            classify(json_handler(handler), commands) != Ownership::Managed
+                        });
+                        let handlers_empty = handlers.is_empty();
+                        let group_is_ours = obj.keys().all(|k| {
+                            k == "hooks"
+                                || (k == "matcher"
+                                    && obj
+                                        .get("matcher")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|m| m == "*" || m.is_empty()))
+                        });
+                        if found.hooks > 0 && handlers_empty && group_is_ours {
+                            emptied_groups.push(index);
+                        }
+                        removed_in_event += found.hooks;
+                        counts.include(found);
+                    }
+                }
+                for index in emptied_groups.into_iter().rev() {
+                    arr.remove(index);
+                }
+            } else {
+                for handler in arr.iter() {
+                    handler
+                        .as_object()
+                        .context("Antigravity hook handler must be an object")?;
+                }
+                let found = UninstallCounts::handlers(
+                    arr.iter()
+                        .map(|handler| classify(json_handler(handler), commands)),
+                );
+                arr.retain(|handler| {
+                    classify(json_handler(handler), commands) != Ownership::Managed
+                });
+                removed_in_event += found.hooks;
+                counts.include(found);
+            }
+            if removed_in_event > 0 && arr.is_empty() {
+                emptied_events.push(event_name.clone());
+            }
+            removed_in_hook += removed_in_event;
+        }
+
+        for event_name in emptied_events {
+            spec.remove(&event_name);
+        }
+        if hook_name == "gently" && removed_in_hook > 0 && spec.is_empty() {
+            remove_gently_entry = true;
+        }
+    }
+
+    if remove_gently_entry {
+        root.remove("gently");
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod codex_tests {
     use super::*;
@@ -1157,5 +1498,148 @@ mod ownership_tests {
         let summary = uninstall_summary(Harness::Codex, &unread).join("\n");
         assert!(summary.contains("retained 1 unread legacy hook file(s)"));
         assert!(!summary.contains("duplicate"));
+    }
+
+    #[test]
+    fn antigravity_install_is_idempotent_preserves_user_hooks_and_uninstalls_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let exe = Path::new("/synthetic/bin/gently");
+        let cfg_dir = home.join(".gemini/config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("hooks.json"),
+            json!({
+                "lint-checker": {
+                    "PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./lint.sh"}]}]
+                },
+                "gently": {
+                    "enabled": false
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.join("mcp_config.json"),
+            json!({
+                "mcpServers": {
+                    "other": {"command": "other-mcp", "args": []},
+                    "gently": {"command": "old-gently", "args": ["mcp"], "env": {"KEEP": "yes", "GENTLY_RESOLVE_RAW_VALUES": "1"}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let first = install_antigravity_hooks(home, exe).unwrap();
+        assert_eq!(first, 6);
+        let second = install_antigravity_hooks(home, exe).unwrap();
+        assert_eq!(second, 0);
+        install_antigravity_mcp(home, exe, false).unwrap();
+
+        let hooks: Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("hooks.json")).unwrap())
+                .unwrap();
+        assert!(hooks["lint-checker"].is_object());
+        assert_eq!(hooks["gently"]["enabled"], json!(false));
+        assert_eq!(
+            hooks["gently"]["SessionStart"][0]["command"],
+            json!("'/synthetic/bin/gently' hook --harness antigravity")
+        );
+        assert_eq!(hooks["gently"]["PreToolUse"][0]["matcher"], json!("*"));
+        assert_eq!(
+            hooks["gently"]["PreToolUse"][0]["hooks"][0]["command"],
+            json!("'/synthetic/bin/gently' hook --harness antigravity")
+        );
+
+        let mcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg_dir.join("mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mcp["mcpServers"]["other"]["command"], json!("other-mcp"));
+        assert_eq!(
+            mcp["mcpServers"]["gently"]["command"],
+            json!("/synthetic/bin/gently")
+        );
+        assert!(mcp["mcpServers"]["gently"].get("type").is_none());
+        assert_eq!(mcp["mcpServers"]["gently"]["env"]["KEEP"], json!("yes"));
+        assert!(mcp["mcpServers"]["gently"]["env"]
+            .get("GENTLY_RESOLVE_RAW_VALUES")
+            .is_none());
+
+        install_antigravity_mcp(home, exe, true).unwrap();
+        let mcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg_dir.join("mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["gently"]["env"]["GENTLY_RESOLVE_RAW_VALUES"],
+            json!("1")
+        );
+
+        let commands = managed_commands(exe);
+        let counts = uninstall_antigravity(home, exe, &commands).unwrap();
+        assert_eq!(counts.hooks, 6);
+        assert_eq!(counts.mcp, 1);
+        assert_eq!(counts.retained, 0);
+        let hooks: Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("hooks.json")).unwrap())
+                .unwrap();
+        assert!(hooks["lint-checker"].is_object());
+        // User's explicit `enabled: false` preference kept `gently` non-empty.
+        assert_eq!(hooks["gently"], json!({"enabled": false}));
+        let mcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg_dir.join("mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(mcp["mcpServers"].get("gently").is_none());
+        assert!(mcp["mcpServers"].get("other").is_some());
+    }
+
+    #[test]
+    fn antigravity_init_deduplicates_default_type_and_uninstall_preserves_metadata_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let exe = Path::new("/synthetic/bin/gently");
+        let cfg_dir = home.join(".gemini/config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        // Flat handler omitting optional `type` + unrelated named hook with metadata keys.
+        std::fs::write(
+            cfg_dir.join("hooks.json"),
+            json!({
+                "gently": {
+                    "SessionStart": [{"command": "'/synthetic/bin/gently' hook --harness antigravity"}]
+                },
+                "team-linter": {
+                    "enabled": true,
+                    "description": "runs project linter",
+                    "PostToolUse": [{"matcher": "edit_file", "hooks": [{"command": "./lint.sh"}]}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let added = install_antigravity_hooks(home, exe).unwrap();
+        assert_eq!(added, 5, "SessionStart with omitted type must not duplicate");
+        let hooks: Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("hooks.json")).unwrap())
+                .unwrap();
+        assert_eq!(hooks["gently"]["SessionStart"].as_array().unwrap().len(), 1);
+        assert_eq!(hooks["gently"]["SessionStart"][0]["type"], json!("command"));
+
+        let commands = managed_commands(exe);
+        let counts = uninstall_antigravity(home, exe, &commands).unwrap();
+        assert_eq!(counts.hooks, 6);
+        assert_eq!(counts.retained, 0);
+        let hooks: Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("hooks.json")).unwrap())
+                .unwrap();
+        assert!(hooks.get("gently").is_none());
+        assert_eq!(
+            hooks["team-linter"]["description"],
+            json!("runs project linter")
+        );
     }
 }

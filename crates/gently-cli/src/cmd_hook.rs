@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::local_raw::{self, PolicyState};
 use crate::HarnessKind;
 use gently_core::{OtlpRequest, Resource, Span, SpanId, SpanKind, Status, TraceId};
-use gently_harness::{apply, ClaudeCode, Codex, Harness, Parsed, SpanOp};
+use gently_harness::{apply, Antigravity, ClaudeCode, Codex, Harness, Parsed, SpanOp};
 use gently_store::{CaptureOutcome, Store, StoreError};
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -95,6 +95,7 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
     let adapter: &dyn Harness = match harness {
         HarnessKind::Claude => &ClaudeCode,
         HarnessKind::Codex => &Codex,
+        HarnessKind::Antigravity => &Antigravity,
     };
     let mut parsed = match adapter.parse(&value) {
         Ok(parsed) => parsed,
@@ -134,62 +135,62 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
         .with_transcript_path(parsed.transcript_path.as_deref().unwrap_or_default());
 
     let capturing = prepared_raw.is_some();
+    let raw_ref = prepared_raw.as_ref().map(|raw| raw.reference().to_owned());
+    let result = store.transaction::<_, anyhow::Error>(|store| {
+        let resolved_turn_id =
+            enqueue_event(store, &cfg, &parsed, &value, &resource, prepared_raw)?;
+        store.capture_record(outcome, now_nanos())?;
+        Ok(resolved_turn_id)
+    });
+    let resolved_turn_id = match result {
+        Ok(turn_id) => turn_id,
+        Err(error) => {
+            if !capturing {
+                let _ = store.capture_record(CaptureOutcome::CaptureFailed, now_nanos());
+                return Err(error);
+            }
+            outcome = fallback_outcome(&error, local_raw::policy_health(&cfg));
+            // The ciphertext transaction has rolled back every lifecycle write and
+            // ref. An oversized payload or expired policy must not lose telemetry.
+            tracing::warn!("encrypted raw capture unavailable; preserving length-only telemetry");
+            let fallback = store.transaction::<_, anyhow::Error>(|store| {
+                let turn_id =
+                    enqueue_event(store, &cfg, &metadata_parsed, &value, &resource, None)?;
+                store.capture_record(outcome, now_nanos())?;
+                Ok(turn_id)
+            });
+            let turn_id = match fallback {
+                Ok(turn_id) => turn_id,
+                Err(error) => {
+                    let _ = store.capture_record(CaptureOutcome::CaptureFailed, now_nanos());
+                    return Err(error);
+                }
+            };
+            if strict_capture {
+                anyhow::bail!("encrypted capture could not be committed");
+            }
+            turn_id
+        }
+    };
     let receipt = if strict_capture {
-        let raw = prepared_raw
-            .as_ref()
-            .expect("strict capture requires encrypted raw");
         Some(CaptureReceipt {
             version: 1,
             captured: true,
             session_id: parsed.session_id.clone(),
             trace_id: gently_core::TraceId::from_session(&parsed.session_id).to_hex(),
-            turn_id: value
-                .get("turn_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            raw_refs: vec![raw.reference().to_owned()],
+            turn_id: resolved_turn_id,
+            raw_refs: vec![raw_ref.expect("strict capture requires encrypted raw")],
         })
     } else {
         None
     };
-    let result = store.transaction::<_, anyhow::Error>(|store| {
-        enqueue_event(store, &cfg, &parsed, &value, &resource, prepared_raw)?;
-        store.capture_record(outcome, now_nanos())?;
-        Ok(())
-    });
-    if let Err(error) = result {
-        if !capturing {
-            let _ = store.capture_record(CaptureOutcome::CaptureFailed, now_nanos());
-            return Err(error);
-        }
-        outcome = fallback_outcome(&error, local_raw::policy_health(&cfg));
-        // The ciphertext transaction has rolled back every lifecycle write and
-        // ref. An oversized payload or expired policy must not lose telemetry.
-        tracing::warn!("encrypted raw capture unavailable; preserving length-only telemetry");
-        let fallback = store.transaction::<_, anyhow::Error>(|store| {
-            enqueue_event(store, &cfg, &metadata_parsed, &value, &resource, None)?;
-            store.capture_record(outcome, now_nanos())?;
-            Ok(())
-        });
-        if let Err(error) = fallback {
-            let _ = store.capture_record(CaptureOutcome::CaptureFailed, now_nanos());
-            return Err(error);
-        }
-        if strict_capture {
-            anyhow::bail!("encrypted capture could not be committed");
-        }
-    }
 
     // Provisional spans whose close never arrives stay in `open_spans`: one
     // small row each, so a close that arrives days later still has its start.
 
     // Terminal events flush unconditionally so the last spans always ship;
     // other events throttle (skip the spawn if an exporter is already running).
-    let event = value
-        .get("hook_event_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    maybe_spawn_export(&cfg, is_terminal_event(harness, event));
+    maybe_spawn_export(&cfg, is_terminal_event(harness, &parsed.event_name));
     Ok(receipt)
 }
 
@@ -219,23 +220,26 @@ fn enqueue_event(
     value: &serde_json::Value,
     resource: &Resource,
     prepared_raw: Option<local_raw::PreparedRaw>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let now = now_nanos();
-    let spans = if is_point_event(parsed) {
+    let (spans, resolved_turn_id) = if is_point_event(parsed) {
         // The modelled span is itself the instant record, so it carries the
         // payload length/ref a separate `hook:` receipt would have held.
         let folded = fold_payload_attrs(parsed, value, prepared_raw.as_ref())?;
-        apply(store, &folded, now)?
+        let spans = apply(store, &folded, now)?;
+        let turn_id = resolved_turn_id(parsed, &spans);
+        (spans, turn_id)
     } else {
         let mut spans = apply(store, parsed, now)?;
-        let mut receipt = hook_receipt(parsed, value, now)?;
+        let turn_id = resolved_turn_id(parsed, &spans);
+        let mut receipt = hook_receipt(parsed, value, now, turn_id.as_deref())?;
         if let Some(raw) = &prepared_raw {
             receipt
                 .attributes
                 .push(("gently.hook_payload.raw_ref".into(), raw.reference().into()));
         }
         spans.push(receipt);
-        spans
+        (spans, turn_id)
     };
     if let Some(prepared_raw) = prepared_raw {
         let objects = prepared_raw.seal_for_spans(store, &spans)?;
@@ -266,7 +270,18 @@ fn enqueue_event(
         }
         store.outbox_enqueue(&serde_json::to_string(&req)?)?;
     }
-    Ok(())
+    Ok(resolved_turn_id)
+}
+
+fn resolved_turn_id(parsed: &Parsed, spans: &[Span]) -> Option<String> {
+    parsed.turn_id.clone().or_else(|| {
+        spans.iter().find_map(|span| {
+            span.attributes
+                .iter()
+                .find(|(key, _)| key == "gently.turn_id")
+                .map(|(_, value)| value.clone())
+        })
+    })
 }
 
 /// True when every op is an instant marker: its span is already the whole
@@ -301,9 +316,14 @@ fn fold_payload_attrs(
     Ok(folded)
 }
 
-fn hook_receipt(parsed: &Parsed, value: &serde_json::Value, now: u64) -> anyhow::Result<Span> {
+fn hook_receipt(
+    parsed: &Parsed,
+    value: &serde_json::Value,
+    now: u64,
+    turn_id: Option<&str>,
+) -> anyhow::Result<Span> {
     let bytes = serde_json::to_vec(value)?;
-    let event = value["hook_event_name"].as_str().unwrap_or_default();
+    let event = parsed.event_name.as_str();
     let mut attrs = vec![
         ("gently.event".into(), event.into()),
         ("gently.hook_payload.bytes".into(), bytes.len().to_string()),
@@ -323,6 +343,19 @@ fn hook_receipt(parsed: &Parsed, value: &serde_json::Value, now: u64) -> anyhow:
     // replaces the aggregate's attrs (for example, resume cache estimates).
     // Correlation keys stay namespaced so receipts never enter tool rollups.
     for op in &parsed.ops {
+        if let SpanOp::OpenTool {
+            tool_use_id: Some(id),
+            ..
+        }
+        | SpanOp::CloseTool {
+            tool_use_id: Some(id),
+            ..
+        } = op
+        {
+            if !id.is_empty() && !attrs.iter().any(|(existing, _)| existing == "gently.hook.tool_use_id") {
+                attrs.push(("gently.hook.tool_use_id".into(), id.clone()));
+            }
+        }
         for (key, value) in op.observation_attrs() {
             let key = match key.as_str() {
                 "gently.tool_name" | "gently.tool_use_id" | "gently.turn_id"
@@ -336,7 +369,7 @@ fn hook_receipt(parsed: &Parsed, value: &serde_json::Value, now: u64) -> anyhow:
             }
         }
     }
-    if let Some(tid) = parsed.turn_id.as_deref() {
+    if let Some(tid) = turn_id {
         attrs.push(("gently.turn_id".into(), tid.into()));
     }
     let parent_key = parsed
@@ -366,6 +399,7 @@ fn is_terminal_event(harness: HarnessKind, event: &str) -> bool {
     match harness {
         HarnessKind::Claude => matches!(event, "Stop" | "StopFailure" | "SessionEnd"),
         HarnessKind::Codex => matches!(event, "Stop" | "Interrupt" | "SessionEnd"),
+        HarnessKind::Antigravity => matches!(event, "Stop"),
     }
 }
 

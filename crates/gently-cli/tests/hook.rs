@@ -954,3 +954,106 @@ fn post_tool_batch_records_lengths_but_seals_nothing_because_calls_are_sealed_al
     assert!(!body.contains("raw_ref"));
     assert!(!body.contains("private response fixture"));
 }
+
+#[test]
+fn antigravity_hooks_capture_lifecycle_receipts_and_encrypted_raw_with_empty_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    enrollment(dir.path());
+    let payloads = [
+        r#"{"hookEventName":"SessionStart","conversationId":"ag-1","rootConversationId":"ag-1","cwd":"/workspace/demo","modelName":"gemini-4-carbon-low","transcriptPath":"/tmp/t.jsonl"}"#,
+        r#"{"hookEventName":"PreInvocation","conversationId":"ag-1","rootConversationId":"ag-1","invocationNum":0,"initialNumSteps":1,"lastUserInput":"private antigravity prompt"}"#,
+        r#"{"hookEventName":"PreToolUse","conversationId":"ag-1","rootConversationId":"ag-1","stepIdx":2,"toolCall":{"id":"call_ag_1","name":"run_command","args":{"CommandLine":"private_cmd"}}}"#,
+        r#"{"hookEventName":"PostToolUse","conversationId":"ag-1","rootConversationId":"ag-1","stepIdx":2,"error":"","result":"private tool output","toolCall":{"id":"call_ag_1","name":"run_command","args":{"CommandLine":"private_cmd"}}}"#,
+        r#"{"hookEventName":"PostInvocation","conversationId":"ag-1","rootConversationId":"ag-1","invocationNum":0,"initialNumSteps":1}"#,
+        r#"{"hookEventName":"Stop","conversationId":"ag-1","rootConversationId":"ag-1","executionNum":0,"terminationReason":"NO_TOOL_CALL","error":"","fullyIdle":true,"continuationActive":false}"#,
+    ];
+    for payload in payloads {
+        let out = Command::cargo_bin("gently")
+            .unwrap()
+            .args(["hook", "--harness", "antigravity"])
+            .env("GENTLY_STATE_DIR", dir.path())
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env("GENTLY_CAPTURE_RAW_VALUES", "1")
+            .env("GENTLY_RAW_MANIFEST", dir.path().join("manifest.json"))
+            .env("GENTLY_RAW_TRUST", dir.path().join("trust.json"))
+            .env_remove("GENTLY_RAW_IDENTITY")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .write_stdin(payload)
+            .assert()
+            .success();
+        assert!(
+            out.get_output().stdout.is_empty(),
+            "antigravity hook must emit empty stdout"
+        );
+    }
+
+    let store = Store::open(&runtime(dir.path()).join("state.db")).unwrap();
+    let names = queued_span_names(&store);
+    for expected in [
+        "session",
+        "hook:SessionStart",
+        "turn:1",
+        "hook:PreInvocation",
+        "run_command",
+        "hook:PreToolUse",
+        "hook:PostToolUse",
+        "PostInvocation",
+        "hook:Stop",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing {expected} in {names:?}"
+        );
+    }
+    assert!(!names.iter().any(|n| n == "hook:PostInvocation"));
+    assert_eq!(store.raw_objects_len().unwrap(), 6);
+
+    let queued = store.outbox_take_batch(20).unwrap();
+    let combined = queued
+        .iter()
+        .map(|(_, body)| body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(combined.contains(r#""stringValue":"antigravity""#));
+    assert!(combined.contains("gently.hook.tool_use_id"));
+    assert!(combined.contains("call_ag_1"));
+    assert!(combined.contains("gently.prompt.raw_ref"));
+    assert!(combined.contains("gently.tool_input.raw_ref"));
+    assert!(combined.contains("gently.tool_response.raw_ref"));
+    assert!(!combined.contains("private antigravity prompt"));
+    assert!(!combined.contains("private_cmd"));
+    assert!(!combined.contains("private tool output"));
+
+    // Counter-keyed turns stamp deterministic `turn:1` onto every turn member and
+    // turn-scoped hook receipt, while leaving session lifecycle spans untagged.
+    let all_spans: Vec<serde_json::Value> = queued
+        .iter()
+        .flat_map(|(_, body)| {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    for span in &all_spans {
+        let name = span["name"].as_str().unwrap();
+        let turn_id = span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attr| attr["key"] == "gently.turn_id")
+            .and_then(|attr| attr["value"]["stringValue"].as_str());
+        if matches!(name, "session" | "hook:SessionStart") {
+            assert_eq!(turn_id, None, "{name} should not carry gently.turn_id");
+        } else {
+            assert_eq!(
+                turn_id,
+                Some("turn:1"),
+                "{name} should carry synthetic turn:1"
+            );
+        }
+    }
+}

@@ -23,7 +23,7 @@ to its execution scope, so both main and subagent work can have a `turn:1`.
 | Span | Open | Close | What is exported |
 | --- | --- | --- | --- |
 | Session | `SessionStart` | `SessionEnd` | A provisional report on open and a report with closing status on close. |
-| Turn | `UserPromptSubmit`, or first reference to an unseen prompt/turn ID | `Stop`, Claude `StopFailure`, or Codex `Interrupt` | A provisional report, then a closing report when observed. |
+| Turn | `UserPromptSubmit`, Antigravity `PreInvocation` (`invocationNum == 0`), or first reference to an unseen prompt/turn ID | `Stop`, Claude `StopFailure`, or Codex `Interrupt` | A provisional report, then a closing report when observed. |
 | Tool | `PreToolUse` | `PostToolUse`, or Claude `PostToolUseFailure` | A provisional report, then a closing report when observed. |
 | Subagent | `SubagentStart` | `SubagentStop` | A provisional report, then a closing report when observed. |
 | Turn marker | Compaction, permission and other turn events | Same event | An instant span attached to a turn. |

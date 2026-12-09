@@ -7,11 +7,13 @@
 //! id derivation, timestamps - live in one applier. Adding Codex or Cursor means
 //! a new [`Harness`] impl and nothing else.
 
+mod antigravity;
 mod apply;
 mod claude;
 mod codex;
 mod hooks;
 
+pub use antigravity::Antigravity;
 pub use apply::apply;
 pub use claude::ClaudeCode;
 pub use codex::Codex;
@@ -40,6 +42,9 @@ pub trait Harness {
 /// The session context plus operations extracted from one hook event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parsed {
+    /// Harness-reported hook event name (e.g. `PreToolUse`, `Stop`), normalized
+    /// across snake_case (`hook_event_name`) and camelCase (`hookEventName`) schemas.
+    pub event_name: String,
     pub session_id: String,
     pub cwd: String,
     /// The harness-reported transcript path, when the payload carries one

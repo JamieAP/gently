@@ -68,7 +68,7 @@ class PublicRepoSanityTests(unittest.TestCase):
         self.assertNotIn(key, result.stderr + result.stdout)
 
     def test_private_artifacts_are_blocked_without_revealing_contents(self):
-        for name in [".env", "capture.jsonl", "state.db", "state.sqlite-wal", "state.sqlite3-shm", "state.sqlite3-journal", ".gently/raw/event.json", ".claude/settings.json", "capture.log", "scripts/__pycache__/module.pyc", "reader.age", "owner.enc", "export.zip", "export.har", "state.backup", "traces/event.json", ".aws/credentials"]:
+        for name in [".env", "capture.jsonl", "state.db", "state.sqlite-wal", "state.sqlite3-shm", "state.sqlite3-journal", ".gently/raw/event.json", ".claude/settings.json", ".gemini/config/hooks.json", "capture.log", "scripts/__pycache__/module.pyc", "reader.age", "owner.enc", "export.zip", "export.har", "state.backup", "traces/event.json", ".aws/credentials"]:
             with self.subTest(name=name):
                 self.stage(name, "private synthetic content\n")
                 result = self.run_git("commit", "-qm", "test", ack=True, check=False)
@@ -82,6 +82,7 @@ class PublicRepoSanityTests(unittest.TestCase):
             {"resourceSpans": []},
             {"resource_spans": []},
             {"hook_event_name": "SyntheticHook", "session_id": "fixture"},
+            {"hookEventName": "PreToolUse", "conversationId": "fixture"},
             {"context": {}, "ciphertext_b64": "synthetic"},
             {"trace_id": "fixture", "span_id": "fixture"},
             {"traceId": "fixture", "spanId": "fixture"},

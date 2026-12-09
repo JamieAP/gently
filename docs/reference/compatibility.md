@@ -12,6 +12,7 @@ future release or desktop execution mode exposes the same events.
 | Claude Desktop Code | Runtime 2.1.288 in app 2.19675.1; also checked 2.1.286 in 2.19675.0 | Claude Code hooks and user MCP configuration |
 | Codex CLI latest release, isolated | 0.160.1 | 12 enabled/trusted command hooks; native tool capture and MCP query |
 | Claude Code latest release, isolated | 2.1.291 | 31 observational command hooks; native tool capture and MCP query |
+| Antigravity CLI (`agy`) | 1.5.27 | 6 observational command hooks (`~/.gemini/config/hooks.json`); stdio MCP (`~/.gemini/config/mcp_config.json`) |
 
 The isolated versions are the latest releases listed in the official changelogs
 on 6 October. They were installed only in a temporary verification directory;
@@ -81,7 +82,14 @@ events for files the runtime already watches; Gently does not broaden that list.
 
 Codex reports opaque shell output without a universal tool-exit status. Gently
 preserves unset status rather than guessing from text; typed MCP `isError`
-results can establish success/failure. See [hook mappings](hooks.md).
+results can establish success/failure. Antigravity `PostToolUse` marks non-empty
+`error` as error and empty/absent `error` as OK; `run_command` non-zero shell exits
+may leave `error` empty with exit text inside `result`, which Gently does not parse.
+Antigravity has no `SessionEnd` hook (session spans rely on collector effective bounds)
+and currently supplies no native turn ID, so Gently synthesizes deterministic
+counter-keyed `gently.turn_id` values (`turn:<n>` at the root,
+`agent:<id>:turn:<n>` in subagents) so `gently turns`, `list_turns`, and
+`get_turn` work on Antigravity traces. See [hook mappings](hooks.md).
 
 ## Desktop queries without credential copies
 
@@ -118,7 +126,7 @@ collector indexes `turn_id` and serves `turns`, `turn_id` filters and
 | New | Old collector | `gently turns` / `list_turns` fail with HTTP 404. A turn-scoped trace read returns untagged rows, which the client rejects as "collector returned rows outside the requested turn; it predates turn-scoped reads". `turn_id` on `spans` and `stats` is silently ignored, so results are unscoped; check that `traces` rows contain `turn_count` first. |
 | New | Old local query watcher | Scoped, cursor and limit reads fail with a hint to restart `gently export --watch --serve-queries`. Only the bare first-page read falls back to the legacy request. |
 | Old | New collector | Extra fields (`turn_id`, `turn_count`) are ignored. |
-| Any | Claude Code before 2.1.196 | Counter-keyed turns have no prompt id, so they carry `gently.turn_ordinal` but no `turn_id` and are not listed by `turns`. |
+| Any | Claude Code before 2.1.196 / Antigravity without native turn ID | Counter-keyed turns synthesize deterministic `gently.turn_id` values (`turn:<n>`, or `agent:<id>:turn:<n>` in subagents) alongside `gently.turn_ordinal`, so newly captured sessions appear in `turns` (resetting local state mid-session restarts the counter). |
 | Any | Spans captured before the upgrade | Tagged by the collector's migration where an id attribute exists; historical Codex turn spans and their tools stay untagged. |
 
 Raw values are requested per call (`raw: 1` / `--raw`); the configuration flag

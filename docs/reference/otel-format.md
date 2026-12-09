@@ -49,7 +49,7 @@ and span attribute values use `stringValue`, including counts and byte lengths.
 | Key | Meaning |
 | --- | --- |
 | `service.name` | `gently` |
-| `gently.harness` | `claude-code` or `codex` |
+| `gently.harness` | `claude-code`, `codex` or `antigravity` |
 | `gently.session_id` | Harness session identifier |
 | `gently.tenant_id`, `gently.device_id` | Capture namespace; Worker verifies or injects these from authentication |
 | `gently.cwd` | Working directory from the hook |
@@ -88,12 +88,13 @@ Attributes vary with harness and event. Common metadata includes `gently.event`,
 or session-source values. They are not all present on every span.
 
 Spans that belong to a turn (tools, agents, marks, turn spans, and hook
-receipts) carry `gently.turn_id`, the harness prompt or turn id. Turn spans
-(`turn:N`) also carry `gently.turn_ordinal`, the per-session ordinal. Session
-roots and session-context observers carry neither. Counter-keyed turns (Claude
-Code before 2.1.196, which supplies no prompt id) carry only the ordinal. The
-collector lifts `gently.turn_id` into its indexed `turn_id` column and removes it
-from `attrs_json`; other attributes are untouched.
+receipts) carry `gently.turn_id` — the harness prompt/turn id when present, or
+a deterministic synthetic counter id (`turn:N`, or `agent:<id>:turn:N` inside
+subagents) for harnesses without a native turn id. Turn spans (`turn:N`) also
+carry `gently.turn_ordinal`, the per-session ordinal. Session roots and
+session-context observers carry neither. The collector lifts `gently.turn_id`
+into its indexed `turn_id` column and removes it from `attrs_json`; other
+attributes are untouched.
 
 Selected content has byte lengths and, only after approved encrypted capture,
 opaque references:

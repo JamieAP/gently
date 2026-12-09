@@ -758,7 +758,7 @@ fn hook_command_quotes_shell_metacharacters_in_binary_path() {
     std::fs::create_dir(&bin_dir).unwrap();
     let exe = bin_dir.join("gently");
     std::fs::copy(assert_cmd::cargo::cargo_bin("gently"), &exe).unwrap();
-    for harness in ["--claude", "--codex"] {
+    for harness in ["--claude", "--codex", "--antigravity"] {
         let home = tempfile::tempdir().unwrap();
         ProcessCommand::new(&exe)
             .args(["init", harness])
@@ -772,24 +772,42 @@ fn hook_command_quotes_shell_metacharacters_in_binary_path() {
             .success()
             .then_some(())
             .expect("fixture init succeeds");
-        let command = if harness == "--claude" {
+        let (command, payload): (String, &[u8]) = if harness == "--claude" {
             let config: Value = serde_json::from_str(
                 &std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
             )
             .unwrap();
-            config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        } else {
+            (
+                config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                br#"{"hook_event_name":"SessionStart","session_id":"quote-fixture","cwd":"/fixture"}"#,
+            )
+        } else if harness == "--codex" {
             let config: toml::Value = toml::from_str(
                 &std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap(),
             )
             .unwrap();
-            config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+            (
+                config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                br#"{"hook_event_name":"SessionStart","session_id":"quote-fixture","cwd":"/fixture"}"#,
+            )
+        } else {
+            let config: Value = serde_json::from_str(
+                &std::fs::read_to_string(home.path().join(".gemini/config/hooks.json")).unwrap(),
+            )
+            .unwrap();
+            (
+                config["gently"]["SessionStart"][0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                br#"{"hookEventName":"SessionStart","conversationId":"quote-fixture","cwd":"/fixture"}"#,
+            )
         };
         let mut child = ProcessCommand::new("/bin/sh")
             .arg("-c")
@@ -804,7 +822,7 @@ fn hook_command_quotes_shell_metacharacters_in_binary_path() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(br#"{"hook_event_name":"SessionStart","session_id":"quote-fixture","cwd":"/fixture"}"#).unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
@@ -868,4 +886,69 @@ gently = { command = "old-gently", args = ["mcp"], enabled = false, env = { USER
     assert!(parse()["mcp_servers"]["gently"]["env"]
         .get("GENTLY_RESOLVE_RAW_VALUES")
         .is_none());
+}
+
+#[test]
+fn init_and_uninstall_antigravity_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    run_init(dir.path(), "--antigravity");
+
+    let hooks_path = dir.path().join(".gemini/config/hooks.json");
+    let mcp_path = dir.path().join(".gemini/config/mcp_config.json");
+    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    for flat in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+        assert_eq!(hooks["gently"][flat].as_array().unwrap().len(), 1, "{flat}");
+        assert!(hooks["gently"][flat][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook --harness antigravity"));
+    }
+    for tool in ["PreToolUse", "PostToolUse"] {
+        assert_eq!(hooks["gently"][tool][0]["matcher"], "*");
+        assert!(hooks["gently"][tool][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook --harness antigravity"));
+    }
+    let mcp: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    assert_eq!(mcp["mcpServers"]["gently"]["args"], serde_json::json!(["mcp"]));
+
+    // Uninstall removes the managed gently entries cleanly.
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["uninstall", "--antigravity"])
+        .env("HOME", dir.path())
+        .env("GENTLY_STATE_DIR", dir.path().join(".gently"))
+        .env_remove("GENTLY_TOKEN")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .assert()
+        .success();
+    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert!(hooks.get("gently").is_none());
+    let mcp: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    assert!(mcp["mcpServers"].get("gently").is_none());
+}
+
+#[test]
+fn antigravity_init_validates_mcp_before_writing_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join(".gemini/config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let hooks_path = cfg_dir.join("hooks.json");
+    let mcp_path = cfg_dir.join("mcp_config.json");
+    std::fs::write(&mcp_path, "{ not valid json").unwrap();
+
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["init", "--antigravity"])
+        .env("HOME", dir.path())
+        .env("GENTLY_STATE_DIR", dir.path().join(".gently"))
+        .env_remove("GENTLY_TOKEN")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .assert()
+        .failure();
+    assert!(
+        !hooks_path.exists(),
+        "hooks.json must not be created when mcp_config.json fails validation"
+    );
 }

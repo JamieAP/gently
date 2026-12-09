@@ -18,6 +18,7 @@ cargo install --locked --path crates/gently-cli
 # Install only the coding agents you use:
 gently init --codex
 gently init --claude
+gently init --antigravity
 gently config --check
 gently status
 ```
@@ -114,7 +115,7 @@ coverage or explicit version refusal; never silently import old plaintext traces
 
 ## Uninstall
 
-Run `gently uninstall --codex` or `gently uninstall --claude` using the installed
+Run `gently uninstall --codex`, `gently uninstall --claude` or `gently uninstall --antigravity` using the installed
 executable before removing that binary. Uninstall matches exact managed commands
 and MCP arguments for that executable, including the legacy quoting form. It
 preserves custom wrappers, unrelated hooks/preferences, local state, policy and

@@ -47,6 +47,16 @@ and nothing is written to disk. Objects captured before the enrollment stay
 readable only by the readers they were encrypted to. Set either this variable
 or `GENTLY_BROKER_IDENTITY`, not both.
 
+**Security trade-off:** unlike a Secure Enclave reader (`GENTLY_BROKER_IDENTITY`),
+a software identity handed via `GENTLY_READER_IDENTITY` remains unlocked in the
+serving exporter's memory for the lifetime of the launcher. Any same-user
+process (including local coding agents) that can connect to `query.sock` can
+request raw decryption without an interactive hardware prompt. Every broker
+`raw_resolve` request records the calling peer's PID and outcome in the
+owner-only `<runtime_dir>/export.log` (without logging raw references or
+plaintext). If you require per-query biometric confirmation, use a Secure
+Enclave identity via `GENTLY_BROKER_IDENTITY` instead.
+
 ### Optional Mac Secure Enclave reader
 
 With a separately installed, trusted `age-plugin-se`, create a new identity
@@ -213,8 +223,10 @@ private query socket: `resolve_raw_values = true` is accepted when
 `GENTLY_QUERY_SOCKET` names an owner-only socket, and resolution is then
 performed by the unlocked `gently export --watch --serve-queries` watcher,
 provided its supervisor handed it a reader identity with `--identity-fd` (the
-local launchers do this when `GENTLY_BROKER_IDENTITY` names the file). The
-watcher decrypts in memory on behalf of same-user clients and never writes
+local launchers do this when `GENTLY_BROKER_IDENTITY` names the file or
+`GENTLY_READER_IDENTITY` injects a vault-held software identity). The
+watcher decrypts in memory on behalf of same-user clients, logs each caller's
+PID and resolution outcome to `export.log`, and never writes
 plaintext. A watcher started without an identity reports `raw reader is
 unavailable` to such clients while still serving metadata.
 
@@ -265,13 +277,14 @@ gently raw enrollment serve --socket "$RUN_DIR/enroll.sock" \
   --recipient AGE_PUBLIC_READER_RECIPIENT
 
 # workspace, same user: the handoff is private and goes only to a pipe
+# (pipe into your workspace provisioning script — Gently does not ship a consumer binary)
 gently raw enrollment request --socket "$RUN_DIR/enroll.sock" --tenant ci-run-42 \
-  | workspace-consumer
+  | ./your-workspace-setup.sh
 ```
 
 The handoff is one JSON line with `manifest`, `trust`, `identity_b64` (the
 plaintext age identity, base64) and `encrypted_identity_b64` (the same identity
-sealed to the owner recipients). The consumer writes `manifest` to
+sealed to the owner recipients). Your provisioning script writes `manifest` to
 `raw_manifest`, `trust` to `raw_trust`, the decoded identity to a private
 `raw_identity` file, and keeps `encrypted_identity_b64` with the export as
 `telemetry/reader.age`. To continue a retained workspace at a new epoch, pipe

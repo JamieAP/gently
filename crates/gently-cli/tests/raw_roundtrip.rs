@@ -132,9 +132,10 @@ fn capture_export_remote_fetch_and_enrolled_reader_decrypt_without_plaintext_per
     let base = format!("http://{}", listener.local_addr().unwrap());
     let cloud = Arc::new(Mutex::new(Cloud::default()));
     let shared = cloud.clone();
-    // Two event ciphertext uploads, one metadata upload, one query, two cache-miss downloads.
+    // Two event ciphertext uploads, one metadata upload, one metadata-only query,
+    // one --raw query, two cache-miss downloads.
     let server = std::thread::spawn(move || {
-        for _ in 0..6 {
+        for _ in 0..7 {
             let (mut stream, _) = listener.accept().unwrap();
             let (method, path, body) = request(&mut stream);
             let mut cloud = shared.lock().unwrap();
@@ -236,11 +237,26 @@ fn capture_export_remote_fetch_and_enrolled_reader_decrypt_without_plaintext_per
         }
         watcher
     };
+    // Without --raw, even an opted-in reader returns metadata only.
+    let mut metadata_command = command(reader.path(), "reader-host", &base);
+    #[cfg(unix)]
+    metadata_command.env_remove("GENTLY_TOKEN");
+    let metadata_only = metadata_command
+        .args(["spans", "--json"])
+        .env("GENTLY_RESOLVE_RAW_VALUES", "1")
+        .env("GENTLY_RAW_IDENTITY", &identity_path)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(!String::from_utf8(metadata_only).unwrap().contains(CANARY));
+
     let mut reader_command = command(reader.path(), "reader-host", &base);
     #[cfg(unix)]
     reader_command.env_remove("GENTLY_TOKEN");
     let result = reader_command
-        .args(["spans", "--json"])
+        .args(["spans", "--json", "--raw"])
         .env("GENTLY_RESOLVE_RAW_VALUES", "1")
         .env("GENTLY_RAW_IDENTITY", &identity_path)
         .assert()

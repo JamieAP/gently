@@ -18,13 +18,31 @@ changes appear under Unreleased.
 
 ### Added
 
+- Add Google Antigravity support across Antigravity CLI (`agy`), Antigravity
+  2.0 and Antigravity IDE (`gently.harness = "antigravity"`): new
+  `gently_harness::Antigravity` adapter for `SessionStart`, `PreInvocation`,
+  `PostInvocation`, `PreToolUse`, `PostToolUse` and `Stop` (with subagent
+  scoping via `rootConversationId`, allowlisted `terminationReason` status
+  mapping, and encrypted raw capture for `lastUserInput`, `toolCall.args`,
+  `result` and `error`), `gently init --antigravity` / `gently uninstall
+  --antigravity` managing `~/.gemini/config/hooks.json` and
+  `~/.gemini/config/mcp_config.json`, `--harness antigravity` on `hook`,
+  `capture`, `traces`, `spans` and MCP tools, collector metadata guards for
+  `lastUserInput`/`result`, and `.gemini`/Antigravity payload coverage in the
+  public-repo sanity gate.
+- Add `gently raw identity --plain` and `GENTLY_READER_IDENTITY` launcher
+  support so a vault-held software reader can be handed over a private pipe to
+  `gently export --serve-queries --identity-fd` without writing key material to
+  disk or exposing it in child environments. Broker `raw_resolve` requests now
+  audit the calling peer's PID and outcome to `export.log`.
 - Make the turn (one user prompt and everything it caused) a first-class query
   unit so multi-day sessions can be read turn by turn. Capture stamps
   `gently.turn_id` on every span in a turn and `gently.turn_ordinal` on turn
   spans; the collector lifts it to an indexed `spans.turn_id` column (migration
   `0002_turn_id.sql`, which also backfills existing rows from their attributes
-  and parent links, and `0003_turn_id_hook_prompt.sql`, which re-tags receipts
-  that carry both hook keys from the prompt id), adds `op=turns`, a `turn_id` filter on `spans`, `stats`
+  and parent links — see [Worker rollout order](docs/reference/worker.md#rollout-order)
+  for chunking on large remote D1 databases — and `0003_turn_id_hook_prompt.sql`,
+  which re-tags receipts that carry both hook keys from the prompt id), adds `op=turns`, a `turn_id` filter on `spans`, `stats`
   and paged `trace` reads, and `turn_count` on trace summaries. New CLI:
   `gently turns <trace>`, `gently trace --turn <ordinal|id>`,
   `--cursor`/`--page-limit`, `--raw`, `spans --turn-id`, `stats --trace-id

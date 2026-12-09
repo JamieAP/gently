@@ -118,8 +118,8 @@ pub fn metadata_only(parsed: &mut Parsed) {
 /// PostToolBatch repeats every call's input and response, already sealed once
 /// by that call's PostToolUse/PostToolUseFailure. Record lengths only; sealing
 /// again re-encrypted ~28% of all raw bytes.
-fn duplicates_sealed_content(raw: &Value) -> bool {
-    raw.get("hook_event_name").and_then(Value::as_str) == Some("PostToolBatch")
+fn duplicates_sealed_content(parsed: &Parsed) -> bool {
+    parsed.event_name == "PostToolBatch"
 }
 
 /// Remove unkeyed content hashes unconditionally, then attach opaque refs only
@@ -132,7 +132,7 @@ pub fn prepare(
     harness: &str,
 ) -> Result<Option<PreparedRaw>> {
     metadata_only(parsed);
-    if !cfg.capture_raw_values || duplicates_sealed_content(raw) {
+    if !cfg.capture_raw_values || duplicates_sealed_content(parsed) {
         return Ok(None);
     }
     let mut fields = BTreeMap::from([("gently.hook_payload".into(), serde_json::to_string(raw)?)]);
@@ -170,11 +170,10 @@ pub fn prepare(
         raw_ref: gently_raw::new_raw_ref(),
         session_id: parsed.session_id.clone(),
         harness: harness.into(),
-        event: raw
-            .get("hook_event_name")
-            .and_then(Value::as_str)
-            .context("raw event is missing")?
-            .into(),
+        event: {
+            ensure!(!parsed.event_name.is_empty(), "raw event is missing");
+            parsed.event_name.clone()
+        },
     };
     for op in &mut parsed.ops {
         let attrs = op_attrs_mut(op);
@@ -266,7 +265,7 @@ fn read_public_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 fn extract_field(raw: &Value, base: &str) -> Result<Option<String>> {
     let strings: &[&str] = match base {
-        "gently.prompt" => &["prompt", "user_prompt", "user"],
+        "gently.prompt" => &["prompt", "user_prompt", "user", "lastUserInput"],
         "gently.assistant" => &["last_assistant_message", "assistant", "assistant_message"],
         "gently.reason" => &["reason"],
         "gently.message.delta" => &["delta"],
@@ -281,17 +280,35 @@ fn extract_field(raw: &Value, base: &str) -> Result<Option<String>> {
             return Ok(Some(value.into()));
         }
     }
-    let json_field = match base {
-        "gently.tool_input" => "tool_input",
-        "gently.tool_response" => "tool_response",
-        "gently.tool_calls" => "tool_calls",
-        "gently.error_details" => "error_details",
-        _ => return Ok(None),
-    };
-    raw.get(json_field)
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(Into::into)
+    match base {
+        "gently.tool_input" => raw
+            .get("tool_input")
+            .or_else(|| raw.get("toolCall").and_then(|tc| tc.get("args")))
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(Into::into),
+        "gently.tool_response" => {
+            if let Some(value) = raw.get("tool_response") {
+                return Ok(Some(serde_json::to_string(value)?));
+            }
+            match raw.get("result") {
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                Some(v) if !v.is_null() => Ok(Some(serde_json::to_string(v)?)),
+                _ => Ok(None),
+            }
+        }
+        "gently.tool_calls" => raw
+            .get("tool_calls")
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(Into::into),
+        "gently.error_details" => raw
+            .get("error_details")
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(Into::into),
+        _ => Ok(None),
+    }
 }
 
 fn op_attrs(op: &SpanOp) -> &Attrs {
@@ -616,5 +633,44 @@ mod tests {
                 .to_string(),
         );
         assert!(row_references(&row).is_err());
+    }
+
+    #[test]
+    fn extract_field_supports_antigravity_camel_case_and_nested_tool_call() {
+        let pre_inv = json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "c1",
+            "lastUserInput": "private antigravity prompt"
+        });
+        assert_eq!(
+            extract_field(&pre_inv, "gently.prompt").unwrap().as_deref(),
+            Some("private antigravity prompt")
+        );
+
+        let post_tool = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "c1",
+            "toolCall": {"id": "call_1", "name": "run_command", "args": {"CommandLine": "echo hi"}},
+            "result": "Command exited with code 0.",
+            "error": "private error"
+        });
+        assert_eq!(
+            extract_field(&post_tool, "gently.tool_input")
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"CommandLine":"echo hi"}"#)
+        );
+        assert_eq!(
+            extract_field(&post_tool, "gently.tool_response")
+                .unwrap()
+                .as_deref(),
+            Some("Command exited with code 0.")
+        );
+        assert_eq!(
+            extract_field(&post_tool, "gently.error")
+                .unwrap()
+                .as_deref(),
+            Some("private error")
+        );
     }
 }

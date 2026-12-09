@@ -19,7 +19,7 @@ gently spans --trace-id TRACE_ID --status 2 --kind 3 --json
 ```
 
 Replace `TRACE_ID` with an ID from the first command. Use `--harness claude-code`
-for Claude Code captures. The last command selects error-status tool/client
+for Claude Code or `--harness antigravity` for Antigravity captures. The last command selects error-status tool/client
 spans. A failed or interrupted turn can also have status `2`, so a status filter
 alone does not mean tool failure.
 
@@ -102,10 +102,13 @@ duplicate span IDs, and parent cycles do.
 gently init --claude
 # Or:
 gently init --codex
+# Or:
+gently init --antigravity
 ```
 
 Restart the agent to load its registration. Claude Code registration can be
-checked with `claude mcp get gently`. Codex hooks also need to be trusted through
+checked with `claude mcp get gently`, and Antigravity registration with
+`agy mcp list`. Codex hooks also need to be trusted through
 `/hooks` inside Codex.
 
 The MCP server uses stdio and read-only tools. It needs either collector

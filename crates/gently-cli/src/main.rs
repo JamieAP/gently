@@ -40,6 +40,7 @@ use query_client::{RawMode, SpanFilters, StatsFilters, TraceFilters, TurnFilters
 pub(crate) enum HarnessKind {
     Claude,
     Codex,
+    Antigravity,
 }
 
 #[derive(Parser)]
@@ -64,10 +65,24 @@ enum Command {
     },
     /// Remove only this executable's managed hooks and MCP registrations.
     Uninstall {
-        #[arg(long, required_unless_present = "codex", conflicts_with = "codex")]
+        #[arg(
+            long,
+            required_unless_present_any = ["codex", "antigravity"],
+            conflicts_with_all = ["codex", "antigravity"]
+        )]
         claude: bool,
-        #[arg(long, required_unless_present = "claude", conflicts_with = "claude")]
+        #[arg(
+            long,
+            required_unless_present_any = ["claude", "antigravity"],
+            conflicts_with_all = ["claude", "antigravity"]
+        )]
         codex: bool,
+        #[arg(
+            long,
+            required_unless_present_any = ["claude", "codex"],
+            conflicts_with_all = ["claude", "codex"]
+        )]
+        antigravity: bool,
     },
     /// Harness hook entrypoint (reads the event JSON on stdin). Never writes
     /// stdout and always exits 0.
@@ -139,11 +154,14 @@ enum Command {
     /// Install gently's hooks and MCP server into a harness.
     Init {
         /// Install into Claude Code (`~/.claude`).
-        #[arg(long, conflicts_with = "codex")]
+        #[arg(long, conflicts_with_all = ["codex", "antigravity"])]
         claude: bool,
         /// Install into Codex (`~/.codex/config.toml`).
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "antigravity")]
         codex: bool,
+        /// Install into Antigravity (`~/.gemini/config`).
+        #[arg(long, default_value_t = false)]
+        antigravity: bool,
         /// Allow MCP queries to decrypt raw prompt/tool values on this reader.
         #[arg(long, default_value_t = false)]
         resolve_raw_values: bool,
@@ -153,7 +171,7 @@ enum Command {
         /// Maximum number of traces to return.
         #[arg(long)]
         limit: Option<u32>,
-        /// Only traces from this harness: claude-code or codex.
+        /// Only traces from this harness: claude-code, codex, or antigravity.
         #[arg(long)]
         harness: Option<String>,
         /// Only the trace of this exact session id.
@@ -236,7 +254,7 @@ enum Command {
         /// Only spans of this exact session id.
         #[arg(long)]
         session_id: Option<String>,
-        /// Only spans from this harness: claude-code or codex.
+        /// Only spans from this harness: claude-code, codex, or antigravity.
         #[arg(long)]
         harness: Option<String>,
         /// Only spans of this tool, e.g. Bash.
@@ -322,7 +340,10 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::State { command } => cmd_state::run(command),
         Command::Uninstall { claude: true, .. } => cmd_init::run_uninstall(Harness::Claude),
         Command::Uninstall { codex: true, .. } => cmd_init::run_uninstall(Harness::Codex),
-        Command::Uninstall { .. } => anyhow::bail!("choose --claude or --codex"),
+        Command::Uninstall {
+            antigravity: true, ..
+        } => cmd_init::run_uninstall(Harness::Antigravity),
+        Command::Uninstall { .. } => anyhow::bail!("choose --claude, --codex, or --antigravity"),
         Command::Hook { .. } => unreachable!("handled in main"),
         Command::Capture { harness, json } => cmd_hook::capture(harness, json),
         Command::Export {
@@ -358,10 +379,13 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Init {
             claude: _,
             codex,
+            antigravity,
             resolve_raw_values,
         } => {
             if codex {
                 cmd_init::run_codex(resolve_raw_values)
+            } else if antigravity {
+                cmd_init::run_antigravity(resolve_raw_values)
             } else {
                 cmd_init::run_claude(resolve_raw_values)
             }

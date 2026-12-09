@@ -5,24 +5,26 @@ checkout. Synthetic fixtures exercise selected payloads and lifecycle cases;
 they do not establish compatibility with every release or desktop integration.
 See the [checked compatibility baseline](compatibility.md) when upgrading.
 
-The [Claude hook reference](https://code.claude.com/docs/en/hooks) and
-[Codex hook documentation](https://learn.chatgpt.com/docs/hooks) describe their
-respective products. Re-run `gently init --claude` or `gently init --codex` after
+The [Claude hook reference](https://code.claude.com/docs/en/hooks),
+[Codex hook documentation](https://learn.chatgpt.com/docs/hooks) and
+[Antigravity hook documentation](https://antigravity.google/docs/hooks) describe their
+respective products. Re-run `gently init --claude`, `gently init --codex` or
+`gently init --antigravity` after
 updating Gently to register newly supported events, then restart the agent.
 Codex registrations also require the agent's hook trust step.
 
 ## Installed mappings
 
-| Action | Claude Code | Codex |
-| --- | --- | --- |
-| Session open/close | `SessionStart` / `SessionEnd` | `SessionStart` / `SessionEnd` |
-| Turn open/close | `UserPromptSubmit` / `Stop` | `UserPromptSubmit` / `Stop` |
-| Failed or interrupted turn | `StopFailure` closes with error status. | `Interrupt` closes with unset status and an interruption attribute. |
-| Tool open/close | `PreToolUse` / `PostToolUse`; `PostToolUseFailure` closes with error status. | `PreToolUse` / `PostToolUse` |
-| Subagent open/close | `SubagentStart` / `SubagentStop` | `SubagentStart` / `SubagentStop` |
-| Compaction markers | `PreCompact`, `PostCompact` | `PreCompact`, `PostCompact` |
-| Turn markers | `PermissionRequest`, `PermissionDenied`, `PostToolBatch`, `UserPromptExpansion`, `TaskCreated`, `TaskCompleted`, `Elicitation`, `ElicitationResult` | `PermissionRequest` |
-| Context markers | `Setup`, `Notification`, `InstructionsLoaded`, `ConfigChange`, `CwdChanged`, `DirectoryAdded`, `FileChanged`, `MessageDisplay`, `TeammateIdle`, `PreModelSwitch`, `PostModelSwitch` | — |
+| Action | Claude Code | Codex | Antigravity |
+| --- | --- | --- | --- |
+| Session open/close | `SessionStart` / `SessionEnd` | `SessionStart` / `SessionEnd` | `SessionStart` / — |
+| Turn open/close | `UserPromptSubmit` / `Stop` | `UserPromptSubmit` / `Stop` | `PreInvocation` (`invocationNum == 0`) / `Stop` |
+| Failed or interrupted turn | `StopFailure` closes with error status. | `Interrupt` closes with unset status and an interruption attribute. | `Stop` maps `ERROR` / limit reasons to error status and `USER_CANCELED` to unset status with `gently.interrupted = "true"`. |
+| Tool open/close | `PreToolUse` / `PostToolUse`; `PostToolUseFailure` closes with error status. | `PreToolUse` / `PostToolUse` | `PreToolUse` / `PostToolUse` (non-empty `error` closes with error status) |
+| Subagent open/close | `SubagentStart` / `SubagentStop` | `SubagentStart` / `SubagentStop` | Child conversations with `rootConversationId != conversationId` scope under `agent:<conversationId>` in the root trace. |
+| Compaction markers | `PreCompact`, `PostCompact` | `PreCompact`, `PostCompact` | — |
+| Turn markers | `PermissionRequest`, `PermissionDenied`, `PostToolBatch`, `UserPromptExpansion`, `TaskCreated`, `TaskCompleted`, `Elicitation`, `ElicitationResult` | `PermissionRequest` | Follow-up `PreInvocation` (`invocationNum > 0`), `PostInvocation` |
+| Context markers | `Setup`, `Notification`, `InstructionsLoaded`, `ConfigChange`, `CwdChanged`, `DirectoryAdded`, `FileChanged`, `MessageDisplay`, `TeammateIdle`, `PreModelSwitch`, `PostModelSwitch` | — | — |
 
 A turn marker attaches to the current or inferred turn. Context markers attach
 to the session or executing subagent without inventing a turn. Unknown events
@@ -31,10 +33,11 @@ also emits an immutable `hook:<Event>` receipt with a complete payload byte leng
 except instant markers, whose own span carries `gently.hook_payload.bytes`.
 Opt-in encrypted capture and explicit reader resolution can retain and return
 that normalized JSON.
-Init registers 31 Claude and 12 Codex events. Claude worktree create/remove
+Init registers 31 Claude, 12 Codex and 6 Antigravity events. Claude worktree create/remove
 handlers are intentionally excluded because they replace Git operations.
 
-Both adapters require string `session_id` and `hook_event_name` fields. Other
+Claude and Codex adapters require string `session_id` and `hook_event_name` fields;
+Antigravity requires camelCase string `conversationId` and `hookEventName` fields. Other
 missing fields may degrade correlation rather than reject the event. Malformed
 JSON or missing required fields cannot produce a normal span record; the hook
 contains processing errors, so its exit code is not a capture check.
@@ -79,7 +82,10 @@ Permission markers retain namespaced `gently.hook.tool_name` and
 so they do not add tool executions to usage or duration rollups. Historical
 permission markers remain queryable and are also excluded from those rollups.
 
-Claude `PostToolUse` maps to success; `PostToolUseFailure` maps to error. Codex
+Claude `PostToolUse` maps to success; `PostToolUseFailure` maps to error.
+Antigravity `PostToolUse` maps a non-empty `error` field to error and empty/absent
+`error` to success (measuring `toolCall.args`, `result` and `error` as byte lengths
+without parsing shell exit text in `result`). Codex
 opaque tool results remain unset. A Codex tool named with the `mcp__` prefix and
 a structured result containing a `content` array is treated as an MCP result:
 boolean `isError: true` means error; false or absent means success. Malformed
@@ -100,5 +106,6 @@ before enabling raw content options.
 
 - [Claude adapter and fixtures](https://github.com/JamieAP/gently/blob/main/crates/gently-harness/src/claude.rs)
 - [Codex adapter and fixtures](https://github.com/JamieAP/gently/blob/main/crates/gently-harness/src/codex.rs)
+- [Antigravity adapter and fixtures](https://github.com/JamieAP/gently/blob/main/crates/gently-harness/src/antigravity.rs)
 - [Stateful span application](https://github.com/JamieAP/gently/blob/main/crates/gently-harness/src/apply.rs)
 - [Default hook registration](https://github.com/JamieAP/gently/blob/main/crates/gently-cli/src/cmd_init.rs)

@@ -40,9 +40,9 @@ pub fn apply(
         .unwrap_or_else(|| "session".into());
     let mut emitted = Vec::new();
 
-    let turn_stamp = turn_attrs(parsed.turn_id.as_deref(), None);
     for op in &parsed.ops {
         let before = emitted.len();
+        let mut op_turn_id = parsed.turn_id.clone();
         match op {
             SpanOp::OpenSession { attrs } => {
                 emitted.push(open_provisional(
@@ -76,6 +76,12 @@ pub fn apply(
             }
             SpanOp::OpenTurn { attrs } => {
                 let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), true)?;
+                op_turn_id = Some(effective_turn_id(
+                    root,
+                    parsed.agent_id.as_deref(),
+                    parsed.turn_id.as_deref(),
+                    &turn.key,
+                ));
                 let attrs = merge_attrs(attrs.clone(), &turn_attrs(None, Some(turn.ordinal)));
                 let parent = context_parent;
                 // Provisional turn so an interrupted turn (no Stop) still appears;
@@ -94,6 +100,12 @@ pub fn apply(
             }
             SpanOp::CloseTurn { status, attrs } => {
                 let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                op_turn_id = Some(effective_turn_id(
+                    root,
+                    parsed.agent_id.as_deref(),
+                    parsed.turn_id.as_deref(),
+                    &turn.key,
+                ));
                 let attrs = merge_attrs(attrs.clone(), &turn_attrs(None, Some(turn.ordinal)));
                 let mut span = close(
                     store,
@@ -117,6 +129,12 @@ pub fn apply(
             } => {
                 let key = tool_key(tool_use_id.as_deref(), tool_name);
                 let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                op_turn_id = Some(effective_turn_id(
+                    root,
+                    parsed.agent_id.as_deref(),
+                    parsed.turn_id.as_deref(),
+                    &turn.key,
+                ));
                 ensure_turn_span(
                     store,
                     session,
@@ -151,6 +169,12 @@ pub fn apply(
                 // Post hooks can be the first observable tool event. Resolve
                 // an inferred turn so these spans remain attached to the tree.
                 let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                op_turn_id = Some(effective_turn_id(
+                    root,
+                    parsed.agent_id.as_deref(),
+                    parsed.turn_id.as_deref(),
+                    &turn.key,
+                ));
                 ensure_turn_span(
                     store,
                     session,
@@ -191,6 +215,15 @@ pub fn apply(
                 let key = format!("agent:{agent_id}");
                 let parent = match parent_tool_use_id {
                     Some(tu) => {
+                        if op_turn_id.is_none() {
+                            let n = store.current_turn(session)?;
+                            op_turn_id = Some(effective_turn_id(
+                                root,
+                                parsed.agent_id.as_deref(),
+                                None,
+                                &turn_key(n),
+                            ));
+                        }
                         let tool_key = format!("tool:{tu}");
                         // Lifecycle agent_id names the child, so its caller can
                         // be any execution scope in this root session. Use a
@@ -207,6 +240,12 @@ pub fn apply(
                     }
                     None => {
                         let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                        op_turn_id = Some(effective_turn_id(
+                            root,
+                            parsed.agent_id.as_deref(),
+                            parsed.turn_id.as_deref(),
+                            &turn.key,
+                        ));
                         ensure_turn_span(
                             store,
                             session,
@@ -219,6 +258,9 @@ pub fn apply(
                         SpanId::derive(session, &turn.key)
                     }
                 };
+                // Persist turn_id on open agent spans so a later CloseAgent on
+                // counter-keyed harnesses retains the turn that spawned it.
+                let open_attrs = merge_attrs(attrs.clone(), &turn_attrs(op_turn_id.as_deref(), None));
                 // Provisional agent span so a subagent whose SubagentStop never
                 // fires (unreliable per #7881) still appears; CloseAgent finalizes.
                 emitted.push(open_provisional(
@@ -230,7 +272,7 @@ pub fn apply(
                     &key,
                     SpanKind::Internal,
                     now_nanos,
-                    attrs,
+                    &open_attrs,
                 )?);
             }
             SpanOp::CloseAgent {
@@ -253,6 +295,12 @@ pub fn apply(
                 )?;
                 if span.parent_span_id.is_none() {
                     let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                    op_turn_id = Some(effective_turn_id(
+                        root,
+                        parsed.agent_id.as_deref(),
+                        parsed.turn_id.as_deref(),
+                        &turn.key,
+                    ));
                     ensure_turn_span(
                         store,
                         session,
@@ -263,6 +311,16 @@ pub fn apply(
                         &mut emitted,
                     )?;
                     span.parent_span_id = Some(SpanId::derive(session, &turn.key));
+                } else if op_turn_id.is_none()
+                    && !span.attributes.iter().any(|(k, _)| k == "gently.turn_id")
+                {
+                    let n = store.current_turn(session)?;
+                    op_turn_id = Some(effective_turn_id(
+                        root,
+                        parsed.agent_id.as_deref(),
+                        None,
+                        &turn_key(n),
+                    ));
                 }
                 emitted.push(span);
             }
@@ -281,6 +339,12 @@ pub fn apply(
             }
             SpanOp::Mark { name, attrs } => {
                 let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
+                op_turn_id = Some(effective_turn_id(
+                    root,
+                    parsed.agent_id.as_deref(),
+                    parsed.turn_id.as_deref(),
+                    &turn.key,
+                ));
                 ensure_turn_span(
                     store,
                     session,
@@ -306,6 +370,7 @@ pub fn apply(
             }
         }
         if op.belongs_to_turn() {
+            let turn_stamp = turn_attrs(op_turn_id.as_deref(), None);
             for span in &mut emitted[before..] {
                 span.attributes = merge_attrs(std::mem::take(&mut span.attributes), &turn_stamp);
             }
@@ -314,8 +379,38 @@ pub fn apply(
     Ok(emitted)
 }
 
+/// Maximum `turn_id` length accepted by the collector's query validator.
+const MAX_SYNTHETIC_TURN_ID_LEN: usize = 256;
+
 fn turn_key(n: u64) -> String {
     format!("turn:{n}")
+}
+
+/// Effective `gently.turn_id` for a turn-scoped op: prefer the harness-supplied
+/// turn/prompt id, and otherwise synthesize a deterministic scope-unique key
+/// (`turn:<n>` at the root, `agent:<id>:turn:<n>` inside subagents) so
+/// counter-keyed harnesses work with `gently turns`, `list_turns`, and `get_turn`.
+fn effective_turn_id(
+    root: &str,
+    agent_id: Option<&str>,
+    parsed_turn_id: Option<&str>,
+    turn_key: &str,
+) -> String {
+    if let Some(tid) = parsed_turn_id {
+        return tid.to_string();
+    }
+    match agent_id {
+        None => turn_key.to_string(),
+        Some(id) => {
+            let scoped = format!("agent:{id}:{turn_key}");
+            if scoped.len() <= MAX_SYNTHETIC_TURN_ID_LEN {
+                scoped
+            } else {
+                let hash = SpanId::derive(root, &format!("agent:{id}")).to_hex();
+                format!("agent:{hash}:{turn_key}")
+            }
+        }
+    }
 }
 
 /// The turn an op belongs to: its logical key (the span-id seed), display name,
@@ -581,7 +676,7 @@ fn close(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClaudeCode, Codex, Harness};
+    use crate::{Antigravity, ClaudeCode, Codex, Harness};
     use serde_json::json;
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -963,9 +1058,9 @@ mod tests {
     }
 
     #[test]
-    fn counter_turns_carry_ordinal_without_turn_id() {
+    fn counter_turns_synthesize_scoped_turn_ids_and_ordinals() {
         let (_d, s) = store();
-        let out = apply(
+        let prompt = apply(
             &s,
             &ClaudeCode
                 .parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s"}))
@@ -973,9 +1068,80 @@ mod tests {
             100,
         )
         .unwrap();
-        let turn = out.iter().find(|x| x.name == "turn:1").unwrap();
+        let turn = prompt.iter().find(|x| x.name == "turn:1").unwrap();
         assert!(has_attr(turn, "gently.turn_ordinal", "1"));
-        assert!(lacks_attr(turn, "gently.turn_id"));
+        assert!(has_attr(turn, "gently.turn_id", "turn:1"));
+
+        let tool = apply(
+            &s,
+            &ClaudeCode
+                .parse(&json!({"hook_event_name":"PreToolUse","session_id":"s","tool_name":"Bash","tool_use_id":"t1"}))
+                .unwrap(),
+            120,
+        )
+        .unwrap();
+        assert!(has_attr(&tool[0], "gently.turn_id", "turn:1"));
+        assert!(lacks_attr(&tool[0], "gently.turn_ordinal"));
+
+        // Subagent counter turns stay scoped so they never collide with root turn:1.
+        let child = apply(
+            &s,
+            &Antigravity
+                .parse(&json!({
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "child-1",
+                    "rootConversationId": "s",
+                    "invocationNum": 0
+                }))
+                .unwrap(),
+            130,
+        )
+        .unwrap();
+        assert!(has_attr(&child[0], "gently.turn_ordinal", "1"));
+        assert!(has_attr(&child[0], "gently.turn_id", "agent:child-1:turn:1"));
+
+        // Very long agent ids hash down to stay within the 256-byte collector bound.
+        let long_agent = "a".repeat(300);
+        let long_child = apply(
+            &s,
+            &Antigravity
+                .parse(&json!({
+                    "hookEventName": "PreInvocation",
+                    "conversationId": long_agent,
+                    "rootConversationId": "s",
+                    "invocationNum": 0
+                }))
+                .unwrap(),
+            140,
+        )
+        .unwrap();
+        let tid = long_child[0]
+            .attributes
+            .iter()
+            .find(|(k, _)| k == "gently.turn_id")
+            .map(|(_, v)| v.as_str())
+            .expect("long subagent turn_id");
+        assert!(tid.starts_with("agent:") && tid.ends_with(":turn:1"));
+        assert!(tid.len() <= MAX_SYNTHETIC_TURN_ID_LEN);
+
+        // Inferred pre-prompt counter turn gets turn:0 on both turn and tool.
+        let inferred = apply(
+            &s,
+            &Antigravity
+                .parse(&json!({
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "pre-prompt",
+                    "rootConversationId": "pre-prompt",
+                    "toolCall": {"id": "c1", "name": "read_file", "args": {}}
+                }))
+                .unwrap(),
+            150,
+        )
+        .unwrap();
+        assert_eq!(inferred[0].name, "turn:0");
+        assert!(has_attr(&inferred[0], "gently.turn_ordinal", "0"));
+        assert!(has_attr(&inferred[0], "gently.turn_id", "turn:0"));
+        assert!(has_attr(&inferred[1], "gently.turn_id", "turn:0"));
     }
 
     #[test]
@@ -1512,5 +1678,154 @@ mod tests {
             .unwrap();
         let spans = apply(&store, &parsed, 10).unwrap();
         assert_eq!(spans[0].parent_span_id, Some(stored));
+    }
+
+    #[test]
+    fn antigravity_lifecycle_connects_session_turns_tools_invocations_and_subagents() {
+        let (_d, store) = store();
+        let h = Antigravity;
+        let sess = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "ag-root",
+                "rootConversationId": "ag-root",
+                "cwd": "/workspace/demo",
+                "modelName": "gemini-4-carbon-low"
+            }))
+            .unwrap(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(sess.len(), 1);
+        assert_eq!(sess[0].name, "session");
+
+        let t1_open = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "ag-root",
+                "rootConversationId": "ag-root",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "run tests"
+            }))
+            .unwrap(),
+            200,
+        )
+        .unwrap();
+        assert_eq!(t1_open.len(), 1);
+        assert_eq!(t1_open[0].name, "turn:1");
+        assert_eq!(t1_open[0].parent_span_id, Some(sess[0].span_id));
+
+        let pre_tool = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "ag-root",
+                "rootConversationId": "ag-root",
+                "stepIdx": 2,
+                "toolCall": {"id": "call_1", "name": "run_command", "args": {"CommandLine": "cargo test"}}
+            }))
+            .unwrap(),
+            300,
+        )
+        .unwrap();
+        assert_eq!(pre_tool.len(), 1);
+        assert_eq!(pre_tool[0].name, "run_command");
+        assert_eq!(pre_tool[0].parent_span_id, Some(t1_open[0].span_id));
+
+        let post_tool = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "ag-root",
+                "rootConversationId": "ag-root",
+                "stepIdx": 2,
+                "error": "",
+                "result": "ok",
+                "toolCall": {"id": "call_1", "name": "run_command", "args": {"CommandLine": "cargo test"}}
+            }))
+            .unwrap(),
+            450,
+        )
+        .unwrap();
+        assert_eq!(post_tool.len(), 1);
+        assert_eq!(post_tool[0].span_id, pre_tool[0].span_id);
+        assert_eq!(post_tool[0].start_unix_nano, 300);
+        assert_eq!(post_tool[0].end_unix_nano, 450);
+        assert_eq!(post_tool[0].status, Status::Ok);
+
+        let post_inv = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "PostInvocation",
+                "conversationId": "ag-root",
+                "rootConversationId": "ag-root",
+                "invocationNum": 0,
+                "initialNumSteps": 1
+            }))
+            .unwrap(),
+            460,
+        )
+        .unwrap();
+        assert_eq!(post_inv.len(), 1);
+        assert_eq!(post_inv[0].name, "PostInvocation");
+        assert_eq!(post_inv[0].parent_span_id, Some(t1_open[0].span_id));
+
+        let child_sess = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "ag-child",
+                "rootConversationId": "ag-root"
+            }))
+            .unwrap(),
+            470,
+        )
+        .unwrap();
+        assert_eq!(child_sess[0].trace_id, sess[0].trace_id);
+        assert_eq!(child_sess[0].name, "agent:ag-child");
+        assert_eq!(child_sess[0].parent_span_id, Some(sess[0].span_id));
+
+        let child_tool = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "ag-child",
+                "rootConversationId": "ag-root",
+                "toolCall": {"id": "call_c1", "name": "read_file", "args": {"Path": "lib.rs"}}
+            }))
+            .unwrap(),
+            480,
+        )
+        .unwrap();
+        // Child's inferred turn:0 + read_file, both inside root trace under agent:ag-child.
+        assert_eq!(child_tool.len(), 2);
+        assert_eq!(child_tool[0].trace_id, sess[0].trace_id);
+        assert_eq!(child_tool[0].parent_span_id, Some(child_sess[0].span_id));
+        assert_eq!(child_tool[1].parent_span_id, Some(child_tool[0].span_id));
+
+        let stop = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "Stop",
+                "conversationId": "ag-root",
+                "rootConversationId": "ag-root",
+                "executionNum": 0,
+                "terminationReason": "NO_TOOL_CALL",
+                "error": "",
+                "fullyIdle": true,
+                "continuationActive": false
+            }))
+            .unwrap(),
+            600,
+        )
+        .unwrap();
+        assert_eq!(stop.len(), 1);
+        assert_eq!(stop[0].span_id, t1_open[0].span_id);
+        assert_eq!(stop[0].start_unix_nano, 200);
+        assert_eq!(stop[0].end_unix_nano, 600);
+        assert_eq!(stop[0].status, Status::Ok);
     }
 }
