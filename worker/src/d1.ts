@@ -31,17 +31,101 @@ const projection = (span: string) =>
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 1000;
+const MAX_OFFSET = 10_000;
+const MAX_FILTER_TERMS = 16;
+const MAX_FILTER_LEN = 256;
 const START_ASC = "start_asc";
 const START_DESC = "start_desc";
 const LAST_ACTIVITY = "last_activity";
 const LAST_ACTIVITY_ASC = "last_activity_asc";
 const LAST_ACTIVITY_DESC = "last_activity_desc";
 
+export const TOOL_CATEGORIES: Record<string, readonly string[]> = {
+  shell: ["Bash", "exec_command", "shell", "shell_command", "run_command", "command_status", "send_command_input"],
+  file_read: ["Read", "read_file", "view_file", "view_file_outline", "view_code_item", "NotebookRead", "list_dir"],
+  file_write: [
+    "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "edit_file", "write_file",
+    "write_to_file", "replace_file_content", "multi_replace_file_content",
+  ],
+  search: ["Grep", "Glob", "find_by_name", "grep_search", "LS"],
+  subagent: ["Agent", "Task", "invoke_subagent", "spawn_agent", "send_message", "wait", "swarm"],
+  web: ["WebFetch", "WebSearch", "search_web", "read_url_content"],
+  mcp: ["call_mcp_tool"],
+};
+
 function clampLimit(raw: string | null, def = DEFAULT_LIMIT): number {
   if (!raw) return def;
   const n = parseInt(raw, 10);
   if (isNaN(n) || n < 1) return def;
   return Math.min(n, MAX_LIMIT);
+}
+
+function clampOffset(raw: string | null | undefined): number {
+  if (raw === null || raw === undefined || raw === "") return 0;
+  if (!/^[0-9]{1,5}$/.test(raw)) throw new ClientError(400, "Invalid offset");
+  return Math.min(Number(raw), MAX_OFFSET);
+}
+
+function boolFilter(name: string, raw: string | null | undefined): boolean | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new ClientError(400, `Invalid ${name}: expected true or false`);
+}
+
+function nonNegativeIntFilter(name: string, raw: string | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (!/^[0-9]{1,6}$/.test(raw)) throw new ClientError(400, `Invalid ${name}`);
+  return Number(raw);
+}
+
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, "\\$&").replace(/\*/g, "%");
+}
+
+function buildPatternFilter(column: "tool_name" | "name", raw: string, bindings: (string | number)[]): string {
+  if (raw.length > MAX_FILTER_LEN) throw new ClientError(400, `Invalid ${column}`);
+  if (!raw.includes(",") && !raw.includes("*")) {
+    bindings.push(raw);
+    return `${column} = ?`;
+  }
+  const terms = raw.split(",").map(t => t.trim()).filter(Boolean);
+  if (terms.length === 0 || terms.length > MAX_FILTER_TERMS) {
+    throw new ClientError(400, `Invalid ${column}`);
+  }
+  const parts: string[] = [];
+  for (const term of terms) {
+    if (term.includes("*")) {
+      parts.push(`LOWER(${column}) LIKE LOWER(?) ESCAPE '\\'`);
+      bindings.push(escapeLikePattern(term));
+    } else {
+      parts.push(`LOWER(${column}) = LOWER(?)`);
+      bindings.push(term);
+    }
+  }
+  return `(${parts.join(" OR ")})`;
+}
+
+function buildToolCategoryFilter(raw: string, bindings: (string | number)[]): string {
+  const categories = raw.split(",").map(c => c.trim().toLowerCase()).filter(Boolean);
+  if (categories.length === 0 || categories.length > 8) {
+    throw new ClientError(400, "Invalid tool_category");
+  }
+  const parts: string[] = [];
+  for (const category of categories) {
+    const names = TOOL_CATEGORIES[category];
+    if (!names) {
+      throw new ClientError(400, `Invalid tool_category: expected one of ${Object.keys(TOOL_CATEGORIES).join(", ")}`);
+    }
+    if (category === "mcp") {
+      parts.push("(tool_name LIKE 'mcp\\_\\_%' ESCAPE '\\' OR LOWER(tool_name) = 'call_mcp_tool')");
+    } else {
+      const placeholders = names.map(() => "?").join(", ");
+      parts.push(`LOWER(tool_name) IN (${placeholders})`);
+      for (const name of names) bindings.push(name.toLowerCase());
+    }
+  }
+  return `(${parts.join(" OR ")})`;
 }
 
 function startOrder(raw: string | null | undefined, def = START_DESC): string {
@@ -312,11 +396,17 @@ export interface TraceSummary {
   trace_id: string;
   session_id: string | null;
   harness: string | null;
+  device_id: string | null;
+  cwd: string | null;
+  models: string[];
   start: string;
   last_activity: string;
+  duration_ms: number | null;
   span_count: number;
+  tool_count: number;
   error_count: number;
   turn_count: number;
+  subagent_count: number;
   // Token usage of the trace's model_request spans; null when none.
   usage: UsageSummary | null;
 }
@@ -329,19 +419,60 @@ const TOOL_EXECUTION = `tool_name IS NOT NULL AND NOT EXISTS (
     AND json_extract(a.value, '$.value.stringValue') IN ('PermissionRequest', 'PermissionDenied')
 )`;
 
+const TRACE_CWD = (tenantBinding: string, traceCol: string) => `COALESCE(
+  (SELECT json_extract(a.value, '$.value.stringValue')
+   FROM spans cs
+   LEFT JOIN span_resources cr
+     ON cr.id = cs.resource_id AND cr.tenant_id = cs.tenant_id AND cr.device_id = cs.source_device_id
+   JOIN json_each(COALESCE(cs.resource_json, cr.resource_json)) a
+   WHERE cs.tenant_id = ${tenantBinding} AND cs.trace_id = ${traceCol}
+     AND json_extract(a.value, '$.key') = 'gently.cwd'
+     AND NULLIF(json_extract(a.value, '$.value.stringValue'), '') IS NOT NULL
+   LIMIT 1),
+  (SELECT u.cwd FROM usage_counted u
+   WHERE u.tenant_id = ${tenantBinding} AND u.trace_id = ${traceCol} AND NULLIF(u.cwd, '') IS NOT NULL
+   LIMIT 1)
+)`;
+
+const TRACE_MODELS = (tenantBinding: string, traceCol: string) => `(
+  SELECT json_group_array(model) FROM (
+    SELECT DISTINCT model FROM (
+      SELECT u.model AS model FROM usage_counted u
+      WHERE u.tenant_id = ${tenantBinding} AND u.trace_id = ${traceCol} AND NULLIF(u.model, '') IS NOT NULL
+      UNION
+      SELECT json_extract(a.value, '$.value.stringValue') AS model
+      FROM spans ms, json_each(ms.attrs_json) a
+      WHERE ms.tenant_id = ${tenantBinding} AND ms.trace_id = ${traceCol}
+        AND ms.attrs_json LIKE '%gently.model%'
+        AND json_extract(a.value, '$.key') = 'gently.model'
+        AND NULLIF(json_extract(a.value, '$.value.stringValue'), '') IS NOT NULL
+    )
+    ORDER BY model
+  )
+)`;
+
 export async function traces(
   env: Env,
   tenantId: string,
   params: {
     limit?: string | null;
+    offset?: string | null;
     harness?: string | null;
     session_id?: string | null;
+    device_id?: string | null;
+    cwd?: string | null;
+    model?: string | null;
+    has_errors?: string | null;
+    min_turns?: string | null;
     since?: string | null;
     until?: string | null;
     order?: string | null;
   },
 ): Promise<TraceSummary[]> {
   const limit = clampLimit(params.limit ?? null);
+  const offset = clampOffset(params.offset);
+  const hasErrors = boolFilter("has_errors", params.has_errors);
+  const minTurns = nonNegativeIntFilter("min_turns", params.min_turns);
   const conditions: string[] = ["tenant_id = ?"];
   const bindings: (string | number)[] = [tenantId];
 
@@ -357,38 +488,105 @@ export async function traces(
     conditions.push("session_id = ?");
     bindings.push(params.session_id);
   }
+  if (params.device_id) {
+    conditions.push("source_device_id = ?");
+    bindings.push(params.device_id);
+  }
   if (params.until) {
     conditions.push("start_unix_nano <= ?");
     bindings.push(params.until);
   }
+  if (params.cwd) {
+    if (params.cwd.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid cwd");
+    conditions.push(`(
+      EXISTS (
+        SELECT 1 FROM spans cs
+        LEFT JOIN span_resources cr
+          ON cr.id = cs.resource_id AND cr.tenant_id = cs.tenant_id AND cr.device_id = cs.source_device_id
+        JOIN json_each(COALESCE(cs.resource_json, cr.resource_json)) a
+        WHERE cs.tenant_id = spans.tenant_id AND cs.trace_id = spans.trace_id
+          AND INSTR(LOWER(COALESCE(cs.resource_json, cr.resource_json, '')), LOWER(?)) > 0
+          AND json_extract(a.value, '$.key') = 'gently.cwd'
+          AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+      )
+      OR EXISTS (
+        SELECT 1 FROM usage_counted u
+        WHERE u.tenant_id = spans.tenant_id AND u.trace_id = spans.trace_id
+          AND INSTR(LOWER(COALESCE(u.cwd, '')), LOWER(?)) > 0
+      )
+    )`);
+    bindings.push(params.cwd, params.cwd, params.cwd);
+  }
+  if (params.model) {
+    if (params.model.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid model");
+    conditions.push(`(
+      EXISTS (
+        SELECT 1 FROM usage_counted u
+        WHERE u.tenant_id = spans.tenant_id AND u.trace_id = spans.trace_id
+          AND INSTR(LOWER(COALESCE(u.model, '')), LOWER(?)) > 0
+      )
+      OR EXISTS (
+        SELECT 1 FROM spans ms, json_each(ms.attrs_json) a
+        WHERE ms.tenant_id = spans.tenant_id AND ms.trace_id = spans.trace_id
+          AND ms.attrs_json LIKE '%gently.model%'
+          AND json_extract(a.value, '$.key') = 'gently.model'
+          AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+      )
+    )`);
+    bindings.push(params.model, params.model);
+  }
+
+  const havingParts: string[] = [];
+  const havingBindings: (string | number)[] = [];
+  if (hasErrors === true) {
+    havingParts.push(`SUM(status = 2 AND (${TOOL_EXECUTION})) > 0`);
+  } else if (hasErrors === false) {
+    havingParts.push(`SUM(status = 2 AND (${TOOL_EXECUTION})) = 0`);
+  }
+  if (minTurns !== null) {
+    havingParts.push("COUNT(DISTINCT turn_id) >= ?");
+    havingBindings.push(minTurns);
+  }
 
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const having = havingParts.length > 0 ? `HAVING ${havingParts.join(" AND ")}` : "";
   const order = traceOrder(params.order);
 
-  // Usage is looked up per returned trace only, after the limit.
+  // Usage, cwd and models are looked up per returned trace only, after the limit.
   const stmt = env.DB.prepare(
-    `SELECT page.*, ${usageSummary("u.tenant_id = ? AND u.trace_id = page.trace_id")} AS usage FROM (
+    `SELECT page.*,
+            ${TRACE_CWD("?", "page.trace_id")} AS cwd,
+            ${TRACE_MODELS("?", "page.trace_id")} AS models,
+            (CAST(page.last_activity AS REAL) - CAST(page.start AS REAL)) / 1e6 AS duration_ms,
+            ${usageSummary("u.tenant_id = ? AND u.trace_id = page.trace_id")} AS usage FROM (
      SELECT trace_id, session_id, harness,
+            MIN(source_device_id) AS device_id,
             MIN(start_unix_nano) AS start,
             MAX(COALESCE(end_unix_nano, start_unix_nano)) AS last_activity,
             COUNT(*) AS span_count,
+            SUM(${TOOL_EXECUTION}) AS tool_count,
             -- error_count is failed TOOL calls only. Turn spans carry status=2 on
             -- StopFailure (an aborted/interrupted turn - common in long autonomous
             -- loops) and the session root can too; counting those would drown the
             -- tool-failure signal. The status stays on those spans for rendering;
             -- it just doesn't count here. tool_name IS NOT NULL ⇒ it's a tool span.
             SUM(status = 2 AND (${TOOL_EXECUTION})) AS error_count,
-            COUNT(DISTINCT turn_id) AS turn_count
+            COUNT(DISTINCT turn_id) AS turn_count,
+            SUM(name LIKE 'agent:%') AS subagent_count
      FROM spans
      ${where}
      GROUP BY trace_id
+     ${having}
      ORDER BY ${order.column} ${order.direction}
-     LIMIT ?) page
+     LIMIT ? OFFSET ?) page
      ORDER BY ${order.column} ${order.direction}`,
-  ).bind(tenantId, ...bindings, limit);
+  ).bind(tenantId, tenantId, tenantId, tenantId, tenantId, ...bindings, ...havingBindings, limit, offset);
 
-  const result = await stmt.all<TraceSummary>();
-  return result.results.map(parseUsageSummary);
+  const result = await stmt.all<TraceSummary & { models?: string | string[] }>();
+  return result.results.map(row => ({
+    ...parseUsageSummary(row),
+    models: typeof row.models === "string" ? JSON.parse(row.models) : (Array.isArray(row.models) ? row.models : []),
+  }));
 }
 
 // One turn of a trace: a user prompt and everything it caused. `turn_span_id`,
@@ -697,6 +895,7 @@ export async function spans(
     session_id?: string | null;
     harness?: string | null;
     tool_name?: string | null;
+    tool_category?: string | null;
     turn_id?: string | null;
     name?: string | null;
     status?: string | null;
@@ -704,10 +903,12 @@ export async function spans(
     since?: string | null;
     until?: string | null;
     limit?: string | null;
+    offset?: string | null;
     order?: string | null;
   },
 ): Promise<SpanRow[]> {
   const limit = clampLimit(params.limit ?? null);
+  const offset = clampOffset(params.offset);
   const conditions: string[] = ["tenant_id = ?"];
   const bindings: (string | number)[] = [tenantId];
 
@@ -724,16 +925,17 @@ export async function spans(
     bindings.push(params.harness);
   }
   if (params.tool_name) {
-    conditions.push("tool_name = ?");
-    bindings.push(params.tool_name);
+    conditions.push(buildPatternFilter("tool_name", params.tool_name, bindings));
+  }
+  if (params.tool_category) {
+    conditions.push(buildToolCategoryFilter(params.tool_category, bindings));
   }
   if (params.turn_id) {
     conditions.push("turn_id = ?");
     bindings.push(params.turn_id);
   }
   if (params.name) {
-    conditions.push("name = ?");
-    bindings.push(params.name);
+    conditions.push(buildPatternFilter("name", params.name, bindings));
   }
   const status = intFilter(params.status);
   if (status !== null) {
@@ -758,9 +960,9 @@ export async function spans(
   const direction = startOrder(params.order, START_DESC);
 
   const result = await env.DB.prepare(
-    `SELECT ${projection("spans")} FROM spans ${where} ORDER BY start_unix_nano ${direction} LIMIT ?`,
+    `SELECT ${projection("spans")} FROM spans ${where} ORDER BY start_unix_nano ${direction} LIMIT ? OFFSET ?`,
   )
-    .bind(...bindings, limit)
+    .bind(...bindings, limit, offset)
     .all<SpanRow>();
   return result.results;
 }

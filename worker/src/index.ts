@@ -95,8 +95,14 @@ export default {
         if (op === "traces") {
           const result = await traces(env, tenantId, {
             limit: url.searchParams.get("limit"),
+            offset: url.searchParams.get("offset"),
             harness: url.searchParams.get("harness"),
             session_id: url.searchParams.get("session_id"),
+            device_id: url.searchParams.get("device_id"),
+            cwd: url.searchParams.get("cwd"),
+            model: url.searchParams.get("model"),
+            has_errors: url.searchParams.get("has_errors"),
+            min_turns: url.searchParams.get("min_turns"),
             since: url.searchParams.get("since"),
             until: url.searchParams.get("until"),
             order: url.searchParams.get("order"),
@@ -135,6 +141,7 @@ export default {
             session_id: url.searchParams.get("session_id"),
             harness: url.searchParams.get("harness"),
             tool_name: url.searchParams.get("tool_name"),
+            tool_category: url.searchParams.get("tool_category"),
             turn_id: url.searchParams.get("turn_id"),
             name: url.searchParams.get("name"),
             status: url.searchParams.get("status"),
@@ -142,6 +149,7 @@ export default {
             since: url.searchParams.get("since"),
             until: url.searchParams.get("until"),
             limit: url.searchParams.get("limit"),
+            offset: url.searchParams.get("offset"),
             order: url.searchParams.get("order"),
           });
           return jsonResponse(result);

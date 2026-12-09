@@ -18,14 +18,26 @@ pub struct TraceSummary {
     pub trace_id: String,
     pub session_id: Option<String>,
     pub harness: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
     pub start: Option<String>,
     #[serde(default)]
     pub last_activity: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<f64>,
     pub span_count: i64,
+    #[serde(default)]
+    pub tool_count: Option<i64>,
     pub error_count: Option<i64>,
     /// Distinct turns in the trace; `None` from a collector that predates turns.
     #[serde(default)]
     pub turn_count: Option<i64>,
+    #[serde(default)]
+    pub subagent_count: Option<i64>,
     /// Token usage of the trace's API responses; `None` when none were
     /// recorded or the collector predates usage rollups.
     #[serde(default)]
@@ -247,12 +259,14 @@ pub struct SpanFilters {
     pub session_id: Option<String>,
     pub harness: Option<String>,
     pub tool_name: Option<String>,
+    pub tool_category: Option<String>,
     pub name: Option<String>,
     pub status: Option<String>,
     pub kind: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
     pub limit: Option<u32>,
+    pub offset: Option<u32>,
     pub order: Option<String>,
 }
 
@@ -260,8 +274,14 @@ pub struct SpanFilters {
 #[derive(Clone, Debug, Default)]
 pub struct TraceFilters {
     pub limit: Option<u32>,
+    pub offset: Option<u32>,
     pub harness: Option<String>,
     pub session_id: Option<String>,
+    pub device_id: Option<String>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub has_errors: Option<bool>,
+    pub min_turns: Option<u32>,
     pub since: Option<String>,
     pub until: Option<String>,
     pub order: Option<String>,
@@ -597,11 +617,29 @@ impl QueryClient {
         if let Some(l) = f.limit {
             p.push(("limit", l.to_string()));
         }
+        if let Some(o) = f.offset {
+            p.push(("offset", o.to_string()));
+        }
         if let Some(v) = &f.harness {
             p.push(("harness", v.clone()));
         }
         if let Some(v) = &f.session_id {
             p.push(("session_id", v.clone()));
+        }
+        if let Some(v) = &f.device_id {
+            p.push(("device_id", v.clone()));
+        }
+        if let Some(v) = &f.cwd {
+            p.push(("cwd", v.clone()));
+        }
+        if let Some(v) = &f.model {
+            p.push(("model", v.clone()));
+        }
+        if let Some(v) = f.has_errors {
+            p.push(("has_errors", v.to_string()));
+        }
+        if let Some(v) = f.min_turns {
+            p.push(("min_turns", v.to_string()));
         }
         if let Some(v) = &f.since {
             p.push(("since", v.clone()));
@@ -617,7 +655,7 @@ impl QueryClient {
 
     /// Requesting raw values needs the reader to be enabled for them; the
     /// config flag is the permission, [`RawMode`] the per-call request.
-    fn check_raw(&self, raw: RawMode) -> Result<()> {
+    pub fn check_raw(&self, raw: RawMode) -> Result<()> {
         anyhow::ensure!(
             raw == RawMode::Metadata || self.resolve_raw_values,
             QueryFailure::RawNotEnabled
@@ -819,6 +857,9 @@ impl QueryClient {
         if let Some(v) = &f.tool_name {
             p.push(("tool_name", v.clone()));
         }
+        if let Some(v) = &f.tool_category {
+            p.push(("tool_category", v.clone()));
+        }
         if let Some(v) = &f.name {
             p.push(("name", v.clone()));
         }
@@ -836,6 +877,9 @@ impl QueryClient {
         }
         if let Some(v) = f.limit {
             p.push(("limit", v.to_string()));
+        }
+        if let Some(v) = f.offset {
+            p.push(("offset", v.to_string()));
         }
         if let Some(v) = &f.order {
             p.push(("order", v.clone()));
