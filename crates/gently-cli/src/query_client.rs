@@ -663,6 +663,169 @@ impl QueryClient {
         Ok(())
     }
 
+    /// Inspect the ephemeral in-memory FTS5 index inside the unlocked local broker.
+    pub async fn fts_status(&self) -> Result<serde_json::Value> {
+        #[cfg(unix)]
+        if let Some(path) = &self.query_socket {
+            return crate::query_broker::query(
+                path,
+                &self.broker_base,
+                &self.tenant_id,
+                &[("op", "fts_status".into())],
+                self.timeout,
+            )
+            .await;
+        }
+        Ok(serde_json::json!({
+            "exists": false,
+            "ephemeral": true,
+            "storage": "broker_memory_only",
+            "broker_active": false,
+            "spans": 0,
+            "traces": 0,
+            "approx_text_bytes": 0,
+            "last_indexed_iso": serde_json::Value::Null,
+        }))
+    }
+
+    /// Clear the ephemeral in-memory FTS5 index inside the unlocked local broker.
+    pub async fn fts_clear(&self) -> Result<serde_json::Value> {
+        #[cfg(unix)]
+        if let Some(path) = &self.query_socket {
+            return crate::query_broker::query(
+                path,
+                &self.broker_base,
+                &self.tenant_id,
+                &[("op", "fts_clear".into())],
+                self.timeout,
+            )
+            .await;
+        }
+        Ok(serde_json::json!({
+            "cleared": true,
+            "ephemeral": true,
+            "broker_active": false,
+        }))
+    }
+
+    /// Populate or rebuild the ephemeral in-memory FTS5 index inside the unlocked
+    /// local broker. Zero plaintext is ever written to disk.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fts_index(
+        &self,
+        harness: Option<&str>,
+        cwd: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+        limit: u32,
+        rebuild: bool,
+    ) -> Result<serde_json::Value> {
+        self.check_raw(RawMode::Resolve)?;
+        #[cfg(unix)]
+        if let Some(path) = &self.query_socket {
+            let mut p: Vec<(&str, String)> = vec![
+                ("op", "fts_index".into()),
+                ("limit", limit.clamp(1, 500).to_string()),
+            ];
+            if let Some(v) = harness {
+                p.push(("harness", v.to_string()));
+            }
+            if let Some(v) = cwd {
+                p.push(("cwd", v.to_string()));
+            }
+            if let Some(v) = since {
+                p.push(("since", v.to_string()));
+            }
+            if let Some(v) = until {
+                p.push(("until", v.to_string()));
+            }
+            if rebuild {
+                p.push(("rebuild", "true".into()));
+            }
+            return crate::query_broker::query(
+                path,
+                &self.broker_base,
+                &self.tenant_id,
+                &p,
+                self.timeout.max(std::time::Duration::from_secs(120)),
+            )
+            .await;
+        }
+        anyhow::bail!(
+            "in-memory FTS5 indexing requires an unlocked local query broker (start scripts/collector-local or run `gently service unlock`); for one-off queries without a broker, use `gently search --live`"
+        )
+    }
+
+    /// Query the unlocked broker's ephemeral in-memory FTS5 index when available.
+    /// Returns `Ok(None)` when no broker index is currently populated so callers
+    /// can fall back cleanly to bounded live in-memory decryption.
+    pub async fn fts_search(
+        &self,
+        req: &crate::explore::ContentSearchRequest,
+    ) -> Result<Option<serde_json::Value>> {
+        self.check_raw(RawMode::Resolve)?;
+        #[cfg(unix)]
+        if let Some(path) = &self.query_socket {
+            let mut p: Vec<(&str, String)> = vec![
+                ("op", "fts_search".into()),
+                ("query", req.query.clone()),
+                ("limit", req.limit.clamp(1, 100).to_string()),
+            ];
+            if let Some(v) = &req.trace_id {
+                p.push(("trace_id", v.clone()));
+            }
+            if let Some(v) = &req.session_id {
+                p.push(("session_id", v.clone()));
+            }
+            if let Some(v) = &req.harness {
+                p.push(("harness", v.clone()));
+            }
+            if let Some(v) = &req.cwd {
+                p.push(("cwd", v.clone()));
+            }
+            if let Some(v) = &req.tool_name {
+                p.push(("tool_name", v.clone()));
+            }
+            if let Some(v) = &req.tool_category {
+                p.push(("tool_category", v.clone()));
+            }
+            if let Some(v) = &req.status {
+                p.push(("status", v.clone()));
+            }
+            if let Some(v) = &req.since {
+                p.push(("since", v.clone()));
+            }
+            if let Some(v) = &req.until {
+                p.push(("until", v.clone()));
+            }
+            match crate::query_broker::query::<serde_json::Value>(
+                path,
+                &self.broker_base,
+                &self.tenant_id,
+                &p,
+                self.timeout,
+            )
+            .await
+            {
+                Ok(val) => {
+                    if val.get("indexed").and_then(serde_json::Value::as_bool) == Some(true) {
+                        return Ok(Some(val));
+                    }
+                    return Ok(None);
+                }
+                Err(err)
+                    if err
+                        .downcast_ref::<crate::query_broker::UnsupportedQueryOperation>()
+                        .is_some() =>
+                {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+
     /// Raw resolution charges every assembled row against its 8 MiB budget,
     /// so with it requested the read stops there rather than after every page.
     fn trace_assembly<'a>(

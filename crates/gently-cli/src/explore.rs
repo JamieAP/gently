@@ -720,7 +720,8 @@ pub async fn session_overview(
                 }
             }
             if let Some(resp) = attrs
-                .get("gently.assistant_message")
+                .get("gently.assistant")
+                .or_else(|| attrs.get("gently.assistant_message"))
                 .or_else(|| attrs.get("gently.response"))
                 .and_then(Value::as_str)
             {
@@ -784,7 +785,8 @@ pub async fn session_overview(
                     }
                 }
                 if let Some(resp) = attrs
-                    .get("gently.assistant_message")
+                    .get("gently.assistant")
+                    .or_else(|| attrs.get("gently.assistant_message"))
                     .or_else(|| attrs.get("gently.response"))
                     .and_then(Value::as_str)
                 {
@@ -941,8 +943,10 @@ pub async fn list_errors(
             for (src, dst) in [
                 ("gently.tool_input", "tool_input_preview"),
                 ("gently.tool_error", "tool_error_preview"),
+                ("gently.tool_response", "tool_output_preview"),
                 ("gently.tool_output", "tool_output_preview"),
                 ("gently.error", "error_preview"),
+                ("gently.error_details", "error_details_preview"),
                 ("gently.event", "event"),
             ] {
                 if let Some(val) = attrs.get(src).and_then(Value::as_str) {
@@ -1436,12 +1440,17 @@ pub fn extract_searchable_text(row: &SpanRow) -> String {
     let mut chunks = Vec::new();
     for key in [
         "gently.prompt",
+        "gently.assistant",
         "gently.assistant_message",
         "gently.response",
         "gently.tool_input",
+        "gently.tool_response",
         "gently.tool_output",
         "gently.tool_error",
         "gently.error",
+        "gently.error_details",
+        "gently.reason",
+        "gently.compact_summary",
         "gently.model",
     ] {
         if let Some(s) = attrs

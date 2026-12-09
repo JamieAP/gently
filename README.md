@@ -156,7 +156,7 @@ gently trace TRACE_ID --waterfall            # render timeline + integrity check
 gently trace TRACE_ID --turn -1              # inspect the latest turn (1-based or negative ordinal)
 gently spans --tool-category shell --last 2h # cross-harness semantic category & wildcard span search
 gently search "wrangler" --last 7d           # local search over decrypted prompts, tool I/O, and errors
-gently index --last 30d                      # build optional local-only FTS5 index (~/.gently/search.db)
+gently index --last 30d                      # build ephemeral in-memory FTS5 index in unlocked broker (zero disk plaintext)
 gently stats                                 # per-tool counts, errors, and average duration
 gently usage                                 # token usage rollups (Claude Code & Codex)
 ```
@@ -180,7 +180,7 @@ For saved or piped JSON without a collector or token: `gently waterfall < trace.
 | | `get_trace` / `get_trace_page` | Read a full trace or bounded cursor page (`1–100` rows), accepting `trace_id`, prefix, or `session_id` |
 | | `get_span_context` | Inspect one span with its ancestor chain and neighboring spans before/after |
 | | `compare_turns` | Side-by-side duration, tool, error, and token diff between two turns |
-| **Search & debugging** | `search_content` | Local fuzzy/regex search over decrypted prompts, replies, tool I/O, errors, and touched files (uses optional local FTS5 index or bounded live decrypt-and-grep; collector stays blind) |
+| **Search & debugging** | `search_content` | Local fuzzy/regex search over decrypted prompts, replies, tool I/O, errors, and touched files (uses unlocked broker's ephemeral in-memory FTS5 index or bounded live RAM decrypt-and-grep; zero plaintext on disk; collector stays blind) |
 | | `list_errors` | Failure-first view of `status=2` spans with decoded fields and truncated input/error previews |
 | | `files_touched` | Extract read/written/searched file paths locally across Claude, Codex, and Antigravity tool inputs |
 | | `search_spans` | Cross-harness span search with `tool_category`, comma lists, `*` wildcards, ISO-8601/`last` bounds, and `view="compact"` |

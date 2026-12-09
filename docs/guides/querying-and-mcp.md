@@ -141,19 +141,19 @@ watchers to enable this; the bundled local launchers pass the flag.
 | `get_span_context` | `trace_id?` / `session_id?`, `span_id`, `window?` (0-20, default 3), `raw?`, `jq?` | Target span with ancestor chain and neighboring spans in compact decoded form |
 | `list_subagents` | `trace_id?` / `session_id?`, `jq?` | Subagents in a trace with type, status, duration, and span/tool/error counts |
 | `files_touched` | `trace_id?` / `session_id?`, `turn_id?`, `ordinal?`, `jq?` | File paths read, written, or searched (extracted locally from decrypted tool inputs) |
-| `search_content` | `query`, `regex?`, `case_sensitive?`, `source?` (`auto` \| `live`), `trace_id?`, `session_id?`, `harness?`, `cwd?`, `tool_name?`, `tool_category?`, `status?`, `last?`, `since?`, `until?`, `limit?`, `max_spans?`, `jq?` | Local fuzzy/regex search over decrypted content with bounded snippets (uses optional `~/.gently/search.db` FTS5 index when present; collector never sees search terms or plaintext) |
+| `search_content` | `query`, `regex?`, `case_sensitive?`, `source?` (`auto` \| `live`), `trace_id?`, `session_id?`, `harness?`, `cwd?`, `tool_name?`, `tool_category?`, `status?`, `last?`, `since?`, `until?`, `limit?`, `max_spans?`, `jq?` | Local fuzzy/regex search over decrypted content with bounded snippets (uses unlocked broker's ephemeral in-memory FTS5 index when populated, else bounded live RAM decryption; zero plaintext on disk; collector stays blind) |
 | `compare_turns` | `trace_id?` / `session_id?`, `turn_a`, `turn_b`, `jq?` | Side-by-side duration, tool, error, and token diff between two turns (by `turn_id` or ordinal) |
 | `trace_stats` | `trace_id?` / `session_id?`, `turn_id?`, `jq?` | Per-tool counts, errors, and mean duration |
 | `token_usage` | `group_by?`, `last_days?`, `last?`, `since?`, `until?`, `harness?`, `session_id?`, `trace_id?`, `turn_id?`, `model?`, `agent?`, `cwd?`, `order?`, `limit?` (1-1000, default 20), `jq?` | Token usage rollup `{group_by, groups, totals, truncated, recorded, pricing?, note?}` |
 | `response_fields` | `tool?`, `jq?` | Common response fields and filter examples |
 | `span_attr_keys` | Same filters as `search_spans`, plus `jq?` | `span_attrs`, `resource_attrs`, and `spans_scanned` |
 
-### Local content search and optional FTS5 index
+### Local content search and ephemeral in-memory FTS5 index
 
-`gently search` and MCP `search_content` search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths **strictly locally** (requiring raw-reader permission; the cloud collector never sees search terms or plaintext).
+`gently search` and MCP `search_content` search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths **strictly in local RAM** (requiring `resolve_raw_values` permission and an unlocked reader; zero plaintext is ever written to disk, and the cloud collector never sees search terms or plaintext).
 
-- **Live mode (default when no local index exists, or with `--live` / `--regex`):** narrows candidate spans by metadata filters and decrypts up to `max_spans` spans in memory, returning bounded snippets.
-- **Optional local FTS5 index (`gently index`):** builds an owner-only (`0600`) SQLite FTS5 index at `<state_dir>/search.db` for fast BM25-ranked cross-month lookup. It is strictly local, never synced to the collector, never created automatically, and can be inspected with `gently index --status` or removed anytime with `gently index --clear`.
+- **Live mode (default when unindexed, or with `--live` / `--regex`):** narrows candidate spans by metadata filters and decrypts up to `max_spans` spans in memory, returning bounded snippets.
+- **Ephemeral broker FTS5 index (`gently index`):** builds a RAM-only SQLite FTS5 index inside the unlocked local query broker (`Connection::open_in_memory()`, `PRAGMA temp_store = MEMORY`, `PRAGMA secure_delete = ON`, core dumps disabled, hard cap of 25,000 spans / 64 MiB text). Zero bytes are written to disk, access stays gated on the unlocked raw reader + `resolve_raw_values`, and the index is automatically destroyed on `gently service lock`, stopping the collector watcher, logout, or crash. Inspect with `gently index --status` or wipe immediately with `gently index --clear`.
 
 `response_fields` does not fetch collector data, although server startup still
 requires credentials or a local query socket. `span_attr_keys` inspects only the returned search window;

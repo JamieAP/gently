@@ -133,7 +133,10 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                 }
                 ServiceCommand::Status => rt.block_on(client(&cfg, "status")),
                 ServiceCommand::Unlock => rt.block_on(client(&cfg, "unlock")),
-                ServiceCommand::Lock => rt.block_on(client(&cfg, "lock")),
+                ServiceCommand::Lock => {
+                    let _ = crate::search_index::remove_legacy_disk_index(&cfg.state_dir);
+                    rt.block_on(client(&cfg, "lock"))
+                }
                 _ => unreachable!(),
             }
         }

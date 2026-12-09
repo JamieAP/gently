@@ -304,16 +304,16 @@ pub fn search(cmd: SearchCommand, fmt: Format) -> Result<()> {
         limit: cmd.limit.clamp(1, 100),
         max_spans: cmd.max_spans,
     };
-    let use_fts = !cmd.live
-        && !cmd.regex
-        && !cmd.case_sensitive
-        && crate::search_index::exists(&cfg.state_dir);
-    let result = if use_fts {
-        crate::search_index::search_fts(&cfg.state_dir, &cfg.tenant_id, &req)?
-    } else {
-        let client = QueryClient::new(&cfg)?;
-        runtime()?.block_on(crate::explore::search_content_live(&client, &req))?
-    };
+    let client = QueryClient::new(&cfg)?;
+    let use_fts = !cmd.live && !cmd.regex && !cmd.case_sensitive;
+    let result = runtime()?.block_on(async {
+        if use_fts {
+            if let Some(res) = client.fts_search(&req).await? {
+                return Ok(res);
+            }
+        }
+        crate::explore::search_content_live(&client, &req).await
+    })?;
     if let Format::Json = fmt {
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
@@ -350,16 +350,30 @@ pub struct IndexCommand {
 pub fn index(cmd: IndexCommand, fmt: Format) -> Result<()> {
     let cfg = Config::load()?;
     if cmd.clear {
-        crate::search_index::clear(&cfg.state_dir)?;
+        let removed_legacy = crate::search_index::remove_legacy_disk_index(&cfg.state_dir);
+        let broker_res = QueryClient::new(&cfg).ok().and_then(|client| {
+            runtime()
+                .ok()
+                .and_then(|rt| rt.block_on(client.fts_clear()).ok())
+        });
         if let Format::Json = fmt {
-            println!("{}", serde_json::json!({"cleared": true}));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "cleared": true,
+                    "ephemeral": true,
+                    "legacy_disk_removed": removed_legacy,
+                    "broker": broker_res,
+                })
+            );
         } else {
-            println!("Cleared local search index.");
+            println!("Cleared ephemeral in-memory search index.");
         }
         return Ok(());
     }
+    let client = QueryClient::new(&cfg)?;
     if cmd.status {
-        let info = crate::search_index::status(&cfg.state_dir, &cfg.tenant_id)?;
+        let info = runtime()?.block_on(client.fts_status())?;
         println!("{}", serde_json::to_string_pretty(&info)?);
         return Ok(());
     }
@@ -375,39 +389,36 @@ pub fn index(cmd: IndexCommand, fmt: Format) -> Result<()> {
         cmd.since.as_deref(),
         cmd.until.as_deref(),
     )?;
-    let client = QueryClient::new(&cfg)?;
-    let summary = runtime()?.block_on(crate::search_index::index_sessions(
-        &client,
-        &cfg.state_dir,
-        &cfg.tenant_id,
-        &crate::search_index::IndexOptions {
-            harness: cmd.harness,
-            cwd: cmd.cwd,
-            since,
-            until,
-            limit: cmd.limit,
-            rebuild: cmd.rebuild,
-        },
+    let summary = runtime()?.block_on(client.fts_index(
+        cmd.harness.as_deref(),
+        cmd.cwd.as_deref(),
+        since.as_deref(),
+        until.as_deref(),
+        cmd.limit,
+        cmd.rebuild,
     ))?;
     if let Format::Json = fmt {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "traces_indexed": summary.traces_indexed,
-                "spans_indexed": summary.spans_indexed,
-                "total_spans": summary.total_spans,
-                "total_traces": summary.total_traces,
-                "path": summary.db_path.display().to_string(),
-            }))?
-        );
+        println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
+        let spans_indexed = summary
+            .get("spans_indexed")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let traces_indexed = summary
+            .get("traces_indexed")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total_spans = summary
+            .get("total_spans")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let total_traces = summary
+            .get("total_traces")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         println!(
-            "Indexed {} spans across {} traces ({} total spans / {} traces in {}).",
-            summary.spans_indexed,
-            summary.traces_indexed,
-            summary.total_spans,
-            summary.total_traces,
-            summary.db_path.display()
+            "Indexed {} spans across {} traces in broker RAM ({} total spans / {} traces; ephemeral, zero plaintext on disk).",
+            spans_indexed, traces_indexed, total_spans, total_traces
         );
     }
     Ok(())

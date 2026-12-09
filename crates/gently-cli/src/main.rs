@@ -347,7 +347,7 @@ enum Command {
         /// Case-sensitive matching.
         #[arg(long)]
         case_sensitive: bool,
-        /// Bypass local FTS5 index and perform bounded live local decrypt-and-grep.
+        /// Bypass broker in-memory FTS5 index and perform bounded live local decrypt-and-grep.
         #[arg(long)]
         live: bool,
         #[arg(long)]
@@ -379,7 +379,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Build, inspect, or clear the optional local-only FTS5 search index (~/.gently/search.db).
+    /// Build, inspect, or clear the ephemeral in-memory FTS5 search index in the unlocked local broker (zero plaintext on disk).
     Index {
         #[arg(long)]
         harness: Option<String>,
@@ -392,16 +392,16 @@ enum Command {
         since: Option<String>,
         #[arg(long)]
         until: Option<String>,
-        /// Max recent traces to index (default 100).
-        #[arg(long, default_value_t = 100)]
+        /// Max recent traces to index (default 50, max 500).
+        #[arg(long, default_value_t = 50)]
         limit: u32,
-        /// Drop and rebuild the local search index from scratch.
+        /// Drop and rebuild the ephemeral in-memory search index from scratch.
         #[arg(long)]
         rebuild: bool,
-        /// Show local search index status without modifying it.
+        /// Show ephemeral in-memory search index status without modifying it.
         #[arg(long, conflicts_with = "clear")]
         status: bool,
-        /// Remove the local search index file.
+        /// Clear the ephemeral in-memory search index (and remove any legacy disk index).
         #[arg(long)]
         clear: bool,
         #[arg(long)]

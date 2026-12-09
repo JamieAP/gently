@@ -31,7 +31,6 @@ pub fn run() -> Result<()> {
         client: &client,
         runtime: &runtime,
         state_dir: &cfg.state_dir,
-        tenant_id: &cfg.tenant_id,
         capture_usage: cfg.capture_usage,
     };
     serve(stdin_lock(), &mut std::io::stdout(), &tools)
@@ -125,7 +124,6 @@ struct Tools<'a> {
     client: &'a QueryClient,
     runtime: &'a tokio::runtime::Runtime,
     state_dir: &'a std::path::Path,
-    tenant_id: &'a str,
     /// Whether this device reads Claude transcripts for usage.
     capture_usage: bool,
 }
@@ -750,12 +748,13 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                 limit: limit_arg(&args).unwrap_or(20) as usize,
                 max_spans: u32_arg(&args, "max_spans").unwrap_or(200),
             };
-            let use_fts = source.as_deref() != Some("live")
-                && !is_regex
-                && !case_sensitive
-                && crate::search_index::exists(tools.state_dir);
+            let use_fts = source.as_deref() != Some("live") && !is_regex && !case_sensitive;
             if use_fts {
-                crate::search_index::search_fts(tools.state_dir, tools.tenant_id, &req)?
+                if let Some(res) = rt.block_on(client.fts_search(&req))? {
+                    res
+                } else {
+                    rt.block_on(crate::explore::search_content_live(client, &req))?
+                }
             } else {
                 rt.block_on(crate::explore::search_content_live(client, &req))?
             }
@@ -1289,7 +1288,7 @@ fn tool_specs() -> Value {
         },
         {
             "name": "search_content",
-            "description": "Search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths locally with bounded snippets. Uses the local FTS5 index (~/.gently/search.db) when present, else performs bounded live local decryption. The collector never sees search terms or plaintext.",
+            "description": "Search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths locally with bounded snippets. Uses the unlocked broker's ephemeral in-memory FTS5 index when populated (zero plaintext on disk), else performs bounded live local decryption in RAM. The collector never sees search terms or plaintext.",
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["query"], "properties": {
                 "query": {"type": "string", "description": "keyword, phrase, or regex pattern (when regex=true)"},
                 "regex": {"type": "boolean", "description": "treat query as a regular expression (forces live local scan)"},
