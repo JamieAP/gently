@@ -118,7 +118,7 @@ function buildToolCategoryFilter(raw: string, bindings: (string | number)[]): st
       throw new ClientError(400, `Invalid tool_category: expected one of ${Object.keys(TOOL_CATEGORIES).join(", ")}`);
     }
     if (category === "mcp") {
-      parts.push("(tool_name LIKE 'mcp\\_\\_%' ESCAPE '\\' OR LOWER(tool_name) = 'call_mcp_tool')");
+      parts.push("(LOWER(tool_name) LIKE 'mcp\\_%' ESCAPE '\\' OR LOWER(tool_name) = 'call_mcp_tool')");
     } else {
       const placeholders = names.map(() => "?").join(", ");
       parts.push(`LOWER(tool_name) IN (${placeholders})`);

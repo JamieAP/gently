@@ -284,7 +284,7 @@ pub fn status_label(status: i64) -> &'static str {
 /// Cross-harness semantic category for a tool name (matches Worker `TOOL_CATEGORIES`).
 pub fn tool_category(tool_name: &str) -> &'static str {
     let lower = tool_name.to_ascii_lowercase();
-    if lower.starts_with("mcp__") || lower == "call_mcp_tool" {
+    if lower.starts_with("mcp_") || lower == "call_mcp_tool" {
         return "mcp";
     }
     match lower.as_str() {
@@ -673,7 +673,30 @@ pub async fn session_overview(
             turn_id: None,
         })
         .await?;
-    let rows = client.trace(trace_id, raw).await?;
+    // Assemble the full trace in metadata-only mode so large sessions (thousands
+    // of spans with big tool outputs) never hit the 8 MiB raw budget.
+    let rows = client.trace(trace_id, RawMode::Metadata).await?;
+    // When raw=1 is requested, selectively resolve only prompt/turn/stop spans
+    // so prompt and response previews work even on large sessions.
+    let raw_preview_rows = if raw == RawMode::Resolve {
+        client
+            .spans(
+                &SpanFilters {
+                    trace_id: Some(trace_id.to_string()),
+                    name: Some(
+                        "turn:*,hook:UserPromptSubmit,hook:PreInvocation,hook:Stop,Stop".into(),
+                    ),
+                    limit: Some(200),
+                    order: Some("start_asc".into()),
+                    ..Default::default()
+                },
+                RawMode::Resolve,
+            )
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let mut session_id: Option<String> = None;
     let mut harness: Option<String> = None;
@@ -686,6 +709,26 @@ pub async fn session_overview(
     let mut turn_tools: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let mut turn_prompt_preview: BTreeMap<String, String> = BTreeMap::new();
     let mut turn_response_preview: BTreeMap<String, String> = BTreeMap::new();
+
+    for row in &raw_preview_rows {
+        let attrs = decode_otlp_kv(row.attrs_json.as_deref());
+        if let Some(turn_id) = &row.turn_id {
+            if !turn_prompt_preview.contains_key(turn_id) {
+                if let Some(prompt) = attrs.get("gently.prompt").and_then(Value::as_str) {
+                    turn_prompt_preview
+                        .insert(turn_id.clone(), truncate_preview(prompt, MAX_PREVIEW_CHARS));
+                }
+            }
+            if let Some(resp) = attrs
+                .get("gently.assistant_message")
+                .or_else(|| attrs.get("gently.response"))
+                .and_then(Value::as_str)
+            {
+                turn_response_preview
+                    .insert(turn_id.clone(), truncate_preview(resp, MAX_PREVIEW_CHARS));
+            }
+        }
+    }
 
     for row in &rows {
         if session_id.is_none() {
@@ -751,14 +794,22 @@ pub async fn session_overview(
             }
         }
         if row.name.starts_with("agent:") {
+            let eff_start = row
+                .effective_start_unix_nano
+                .as_deref()
+                .unwrap_or(&row.start_unix_nano);
+            let eff_end = row
+                .effective_end_unix_nano
+                .as_deref()
+                .or(row.end_unix_nano.as_deref());
             subagents.push(json!({
                 "span_id": row.span_id,
                 "name": row.name,
                 "agent_id": attrs.get("gently.agent_id"),
                 "agent_type": attrs.get("gently.agent_type"),
                 "status": status_label(row.status),
-                "start_iso": format_iso_utc(&row.start_unix_nano),
-                "duration_ms": duration_ms(Some(&row.start_unix_nano), row.end_unix_nano.as_deref()),
+                "start_iso": format_iso_utc(eff_start),
+                "duration_ms": duration_ms(Some(eff_start), eff_end),
             }));
         }
         if row.status == 2 && row.tool_name.is_some() {
@@ -977,6 +1028,14 @@ pub async fn list_subagents(client: &QueryClient, trace_id: &str) -> Result<Valu
                 }
             }
             if row.name.starts_with("agent:") || !agent_spans.contains_key(aid) {
+                let eff_start = row
+                    .effective_start_unix_nano
+                    .as_deref()
+                    .unwrap_or(&row.start_unix_nano);
+                let eff_end = row
+                    .effective_end_unix_nano
+                    .as_deref()
+                    .or(row.end_unix_nano.as_deref());
                 agent_spans.insert(
                     aid.to_string(),
                     json!({
@@ -987,9 +1046,9 @@ pub async fn list_subagents(client: &QueryClient, trace_id: &str) -> Result<Valu
                         "turn_id": row.turn_id,
                         "name": row.name,
                         "status": status_label(row.status),
-                        "start_iso": format_iso_utc(&row.start_unix_nano),
-                        "end_iso": row.end_unix_nano.as_deref().and_then(format_iso_utc),
-                        "duration_ms": duration_ms(Some(&row.start_unix_nano), row.end_unix_nano.as_deref()),
+                        "start_iso": format_iso_utc(eff_start),
+                        "end_iso": eff_end.and_then(format_iso_utc),
+                        "duration_ms": duration_ms(Some(eff_start), eff_end),
                     }),
                 );
             }
