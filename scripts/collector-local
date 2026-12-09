@@ -3,12 +3,15 @@
 set -eu
 umask 077
 
+check_only=false
+replace=false
 case ${1-} in
-  '') check_only=false ;;
+  '') ;;
   --check) check_only=true ;;
-  *) printf '%s\n' 'Usage: collector-local [--check]' >&2; exit 2 ;;
+  --replace) replace=true ;;
+  *) printf '%s\n' 'Usage: collector-local [--check | --replace]' >&2; exit 2 ;;
 esac
-[ "$#" -le 1 ] || { printf '%s\n' 'Usage: collector-local [--check]' >&2; exit 2; }
+[ "$#" -le 1 ] || { printf '%s\n' 'Usage: collector-local [--check | --replace]' >&2; exit 2; }
 
 # Resolve the installed gently-collector symlink as well as direct invocations.
 script_path=$0
@@ -57,5 +60,9 @@ export WRANGLER_LOG=none
 # Wrangler records every request and D1 call into a local trace store unless
 # this is off; `[observability]` in the config governs deployed Workers only.
 export X_LOCAL_OBSERVABILITY=false
+if [ "$replace" = true ]; then
+  exec "$python_bin" \
+    "$repo_dir/scripts/collector-supervise.py" --replace "$node_bin" "$gently_bin" "$repo_dir"
+fi
 exec "$python_bin" \
   "$repo_dir/scripts/collector-supervise.py" "$node_bin" "$gently_bin" "$repo_dir"

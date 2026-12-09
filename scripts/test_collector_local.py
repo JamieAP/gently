@@ -343,6 +343,78 @@ class LauncherTests(unittest.TestCase):
         self.assert_stopped("watch.pid")
         self.assert_stopped("collector.pid")
 
+    def test_sighup_stops_both_services_without_orphans(self):
+        self.executable("node", 'import os,time\nfrom pathlib import Path\n'
+            'Path(os.environ["FIXTURE_DIR"],"collector.pid").write_text(str(os.getpid()))\n'
+            'time.sleep(60)\n')
+        process = subprocess.Popen([str(self.repo / "scripts/collector-local")],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: process.kill() if process.poll() is None else None)
+        deadline = time.monotonic() + 5
+        while not all((self.root / name).exists() for name in ["watch.pid", "collector.pid"]):
+            self.assertLess(time.monotonic(), deadline, "synthetic services did not start")
+            time.sleep(0.01)
+        process.send_signal(__import__("signal").SIGHUP)
+        stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertNotIn(b"synthetic-fixture-only", stdout + stderr)
+        self.assert_stopped("watch.pid")
+        self.assert_stopped("collector.pid")
+
+    def test_duplicate_launch_fails_fast_and_replace_bounces_cleanly(self):
+        self.executable("node", 'import os,time\nfrom pathlib import Path\n'
+            'Path(os.environ["FIXTURE_DIR"],"collector.pid").write_text(str(os.getpid()))\n'
+            'time.sleep(60)\n')
+        first = subprocess.Popen([str(self.repo / "scripts/collector-local")],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: first.kill() if first.poll() is None else None)
+        deadline = time.monotonic() + 5
+        while not all((self.root / name).exists() for name in ["watch.pid", "collector.pid"]):
+            self.assertLess(time.monotonic(), deadline, "first supervisor did not start")
+            time.sleep(0.01)
+        first_watch_pid = int((self.root / "watch.pid").read_text())
+        first_collector_pid = int((self.root / "collector.pid").read_text())
+
+        # Bare second launch fails fast without harming the running supervisor.
+        second = subprocess.run([str(self.repo / "scripts/collector-local")],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(second.returncode, 1)
+        self.assertIn("--replace", second.stderr)
+        self.assertIsNone(first.poll())
+
+        # Explicit --replace stops the previous supervisor + children and starts fresh.
+        (self.root / "watch.pid").unlink()
+        (self.root / "collector.pid").unlink()
+        replacement = subprocess.Popen([str(self.repo / "scripts/collector-local"), "--replace"],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: replacement.kill() if replacement.poll() is None else None)
+        first_out, first_err = first.communicate(timeout=10)
+        self.assertEqual(first.returncode, 0, first_err)
+        self.assertNotIn(b"synthetic-fixture-only", first_out + first_err)
+        for old_pid in (first_watch_pid, first_collector_pid):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(old_pid, 0)
+        deadline = time.monotonic() + 5
+        while not all((self.root / name).exists() for name in ["watch.pid", "collector.pid"]):
+            self.assertLess(time.monotonic(), deadline, "replacement supervisor did not start")
+            time.sleep(0.01)
+        self.assertNotEqual(int((self.root / "watch.pid").read_text()), first_watch_pid)
+        replacement.send_signal(__import__("signal").SIGTERM)
+        _, rep_err = replacement.communicate(timeout=10)
+        self.assertEqual(replacement.returncode, 0, rep_err)
+        self.assert_stopped("watch.pid")
+        self.assert_stopped("collector.pid")
+
+    def test_symlink_collector_lock_is_refused(self):
+        runtime_dir = self.home / ".gently/tenants/personal/devices/fixture-host"
+        runtime_dir.mkdir(parents=True)
+        target = self.root / "unrelated"
+        target.write_text("keep")
+        (runtime_dir / "collector.lock").symlink_to(target)
+        result = self.launch(self.repo / "scripts/collector-local", 1)
+        self.assertIn("lock path", result.stderr)
+        self.assertEqual(target.read_text(), "keep")
+
 
 if __name__ == "__main__":
     unittest.main()

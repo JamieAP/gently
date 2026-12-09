@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Keep the collector and authenticated exporter alive as one foreground job."""
+import fcntl
 import signal
 import json
 import os
@@ -208,6 +209,71 @@ def stop_children(children):
         child.wait()
 
 
+def acquire_supervisor_lock(setup, replace=False):
+    """Hold an exclusive flock on a private per-tenant/device lock file.
+    With replace=True, gracefully SIGTERM the lock-holding supervisor and wait
+    for it to tear down its children before acquiring the lock."""
+    runtime_dir = Path(setup["state_dir"]) / "tenants" / setup["tenant_id"] / "devices" / setup["device_id"]
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    dir_meta = runtime_dir.lstat()
+    if not stat.S_ISDIR(dir_meta.st_mode) or dir_meta.st_uid != os.geteuid():
+        raise RuntimeError("Local collector runtime directory must be an owned directory.")
+    os.chmod(runtime_dir, 0o700)
+    lock_path = runtime_dir / "collector.lock"
+    flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError:
+        raise RuntimeError("Local collector lock path must be a private regular file.") from None
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_nlink != 1:
+            raise RuntimeError("Local collector lock path must be an owned, unlinked regular file.")
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not replace:
+                raise RuntimeError(
+                    "Another local collector supervisor is already running for this tenant and device; "
+                    "stop it first or re-run with --replace."
+                ) from None
+            signaled_pid = None
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    raw = os.read(fd, 64).decode("ascii", errors="ignore").strip()
+                except OSError:
+                    raw = ""
+                if raw.isdigit():
+                    pid = int(raw)
+                    if pid > 1 and pid != os.getpid() and pid != signaled_pid:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                            signaled_pid = pid
+                        except ProcessLookupError:
+                            pass
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            "Timed out waiting for the previous local collector supervisor to exit."
+                        ) from None
+                    time.sleep(0.05)
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def main():
     os.umask(0o077)
     if sys.argv[1] == "--check":
@@ -221,14 +287,16 @@ def main():
             os.set_inheritable(identity_fd, True)
         environment.pop("GENTLY_BROKER_IDENTITY", None)
         os.execvpe(gently, exporter_command(gently, identity_fd), environment)
-    node, gently, repo = sys.argv[1:]
+    args = sys.argv[1:]
+    replace = False
+    if args and args[0] == "--replace":
+        replace = True
+        args = args[1:]
+    node, gently, repo = args
     repo = Path(repo)
     private_collector_state(repo)
-    # Resolve the identity before any child inherits this environment.
-    identity_fd = identity_descriptor()
-    environment = local_environment(public_setup(gently))
-    environment.pop("GENTLY_BROKER_IDENTITY", None)
-    apply_schema(node, repo, environment)
+    setup = public_setup(gently)
+    lock_fd = acquire_supervisor_lock(setup, replace=replace)
     children = []
     stopping = False
 
@@ -238,18 +306,25 @@ def main():
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    # Only the Worker receives this server credential map. No secret files or
-    # command arguments are created; Wrangler disk diagnostics remain disabled.
-    worker_env = dict(environment)
-    token = worker_env.pop("GENTLY_TOKEN")
-    worker_env.pop("GENTLY_RAW_IDENTITY", None)
-    worker_env["GENTLY_HOSTS"] = json.dumps([{
-        "token": token,
-        "tenant_id": worker_env["GENTLY_TENANT_ID"],
-        "device_id": worker_env["GENTLY_DEVICE_ID"],
-        "capabilities": ["ingest", "read"],
-    }])
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, stop)
     try:
+        # Resolve the identity before any child inherits this environment.
+        identity_fd = identity_descriptor()
+        environment = local_environment(setup)
+        environment.pop("GENTLY_BROKER_IDENTITY", None)
+        apply_schema(node, repo, environment)
+        # Only the Worker receives this server credential map. No secret files or
+        # command arguments are created; Wrangler disk diagnostics remain disabled.
+        worker_env = dict(environment)
+        token = worker_env.pop("GENTLY_TOKEN")
+        worker_env.pop("GENTLY_RAW_IDENTITY", None)
+        worker_env["GENTLY_HOSTS"] = json.dumps([{
+            "token": token,
+            "tenant_id": worker_env["GENTLY_TENANT_ID"],
+            "device_id": worker_env["GENTLY_DEVICE_ID"],
+            "capabilities": ["ingest", "read"],
+        }])
         children.append(subprocess.Popen(exporter_command(gently, identity_fd), cwd=repo, env=environment,
             start_new_session=True, pass_fds=() if identity_fd is None else (identity_fd,)))
         if identity_fd is not None:
@@ -280,6 +355,7 @@ def main():
         return 0
     finally:
         stop_children(children)
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
