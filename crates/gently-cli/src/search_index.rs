@@ -20,6 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
+use zeroize::Zeroize;
 
 const LEGACY_SEARCH_DB_FILE: &str = "search.db";
 
@@ -129,14 +130,14 @@ impl InMemorySearchIndex {
         let mut capped = false;
         let tx = self.conn.transaction()?;
         for row in rows {
-            let content = extract_searchable_text(row);
+            let mut content = extract_searchable_text(row);
             let files: Vec<String> = extract_span_files(row)
                 .into_iter()
                 .map(|(p, _, _)| p)
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let touched_files = files.join("\n");
+            let mut touched_files = files.join("\n");
             if content.is_empty() && touched_files.is_empty() {
                 continue;
             }
@@ -159,6 +160,8 @@ impl InMemorySearchIndex {
                 .saturating_sub(prev_len.unwrap_or(0))
                 .saturating_add(new_len);
             if next_spans > MAX_INDEXED_SPANS || next_bytes > MAX_INDEX_TEXT_BYTES {
+                content.zeroize();
+                touched_files.zeroize();
                 capped = true;
                 break;
             }
@@ -169,7 +172,7 @@ impl InMemorySearchIndex {
             let category = row.tool_name.as_deref().map(tool_category);
             let start_iso = format_iso_utc(&row.start_unix_nano);
 
-            tx.execute(
+            let exec_res = tx.execute(
                 "INSERT INTO indexed_spans (
                    tenant_id, span_id, trace_id, session_id, turn_id, harness, cwd,
                    name, tool_name, tool_category, status, start_unix_nano, start_iso,
@@ -202,10 +205,13 @@ impl InMemorySearchIndex {
                     row.status,
                     row.start_unix_nano,
                     start_iso,
-                    touched_files,
-                    content,
+                    &touched_files,
+                    &content,
                 ],
-            )?;
+            );
+            content.zeroize();
+            touched_files.zeroize();
+            exec_res?;
             self.span_count = next_spans;
             self.approx_text_bytes = next_bytes;
             upserted += 1;

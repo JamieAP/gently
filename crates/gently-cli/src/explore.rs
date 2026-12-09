@@ -1327,6 +1327,7 @@ pub async fn search_content_live(
     client: &QueryClient,
     req: &ContentSearchRequest,
 ) -> Result<Value> {
+    client.check_raw(RawMode::Resolve)?;
     let matcher = Matcher::build(&req.query, req.regex, req.case_sensitive)?;
     let max_spans = req.max_spans.clamp(1, MAX_SEARCH_SPANS);
 

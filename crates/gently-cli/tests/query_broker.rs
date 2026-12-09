@@ -692,7 +692,7 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
         let mut unlocked = spawn_with_identity(dir.path(), &url);
         wait_ready(&mut unlocked, &socket);
 
-        // CLI without resolve_raw_values = true fails closed.
+        // CLI without resolve_raw_values = true fails closed on index AND live cwd search.
         assert_cmd::Command::cargo_bin("gently")
             .unwrap()
             .args(["index", "--json"])
@@ -703,6 +703,37 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
             .env("GENTLY_COLLECTOR_URL", &url)
             .assert()
             .failure();
+        assert_cmd::Command::cargo_bin("gently")
+            .unwrap()
+            .args([
+                "search",
+                "needle",
+                "--live",
+                "--cwd",
+                "nonexistent",
+                "--json",
+            ])
+            .env("GENTLY_STATE_DIR", dir.path())
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env_remove("GENTLY_TOKEN")
+            .env("GENTLY_COLLECTOR_URL", &url)
+            .assert()
+            .failure();
+
+        // Duplicate or invalid broker FTS parameters are rejected.
+        for bad_params in [
+            serde_json::json!([["op", "fts_search"], ["query", "a"], ["query", "b"]]),
+            serde_json::json!([["op", "fts_search"], ["query", "a"], ["limit", "abc"]]),
+            serde_json::json!([["op", "fts_index"], ["rebuild", "maybe"]]),
+            serde_json::json!([["op", "fts_index"], ["limit", "notanumber"]]),
+        ] {
+            let err = request(
+                &socket,
+                serde_json::json!({"tenant_id":"personal","collector_url":url,"params":bad_params}),
+            );
+            assert_eq!(err["error"], "unsupported query parameter");
+        }
 
         // Enable resolve_raw_values in config.toml.
         std::fs::write(

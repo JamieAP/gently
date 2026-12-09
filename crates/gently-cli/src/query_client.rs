@@ -752,7 +752,7 @@ impl QueryClient {
             .await;
         }
         anyhow::bail!(
-            "in-memory FTS5 indexing requires an unlocked local query broker (start scripts/collector-local or run `gently service unlock`); for one-off queries without a broker, use `gently search --live`"
+            "in-memory FTS5 indexing requires an unlocked local query watcher with a raw reader (start scripts/collector-local or `gently export --watch --serve-queries --identity-fd <fd>`); for one-off queries without a watcher, use `gently search --live`"
         )
     }
 
@@ -1302,7 +1302,7 @@ const SAFE_REASONS: &[&str] = &[
     "shutdown",
 ];
 
-fn validate_public_attributes(blob: &str) -> Result<()> {
+pub(crate) fn validate_public_attributes(blob: &str) -> Result<()> {
     use serde_json::Value;
     fn check_key(key: &str, value: &Value) -> Result<()> {
         let base = key.strip_prefix("gently.").unwrap_or(key);

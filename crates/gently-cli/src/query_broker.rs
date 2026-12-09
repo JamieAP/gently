@@ -113,6 +113,7 @@ impl QueryBroker {
         let search_index = std::sync::Arc::new(std::sync::Mutex::new(
             None::<crate::search_index::InMemorySearchIndex>,
         ));
+        let index_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let index_op_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let mut requests = tokio::task::JoinSet::new();
         loop {
@@ -132,6 +133,7 @@ impl QueryBroker {
                     let tenant = cfg.tenant_id.clone();
                     let raw_identities = raw_identities.clone();
                     let search_index = search_index.clone();
+                    let index_epoch = index_epoch.clone();
                     let index_op_lock = index_op_lock.clone();
                     requests.spawn(async move {
                         let _ = respond(
@@ -141,6 +143,7 @@ impl QueryBroker {
                             &tenant,
                             raw_identities,
                             search_index,
+                            index_epoch,
                             index_op_lock,
                             timeout,
                         )
@@ -218,6 +221,7 @@ async fn respond(
     search_index: std::sync::Arc<
         std::sync::Mutex<Option<crate::search_index::InMemorySearchIndex>>,
     >,
+    index_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     index_op_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     timeout: Duration,
 ) -> Result<()> {
@@ -265,6 +269,7 @@ async fn respond(
             tenant,
             raw_identities.as_deref(),
             &search_index,
+            &index_epoch,
             &index_op_lock,
         ),
     )
@@ -290,6 +295,7 @@ async fn forward(
     tenant: &str,
     raw_identities: Option<&gently_raw::ReaderIdentities>,
     search_index: &std::sync::Mutex<Option<crate::search_index::InMemorySearchIndex>>,
+    index_epoch: &std::sync::atomic::AtomicU64,
     index_op_lock: &tokio::sync::Mutex<()>,
 ) -> Result<Value> {
     anyhow::ensure!(
@@ -313,6 +319,9 @@ async fn forward(
         };
     }
     if request.params.as_slice() == [("op".to_owned(), "fts_clear".to_owned())] {
+        // Bump epoch BEFORE clearing so any concurrent fts_index build observes
+        // the clear and aborts instead of repopulating plaintext into RAM.
+        index_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         {
             let mut guard = search_index
                 .lock()
@@ -337,6 +346,7 @@ async fn forward(
             tenant,
             raw_identities,
             search_index,
+            index_epoch,
             index_op_lock,
         )
         .await;
@@ -419,33 +429,40 @@ async fn handle_fts_index(
     tenant: &str,
     raw_identities: Option<&gently_raw::ReaderIdentities>,
     search_index: &std::sync::Mutex<Option<crate::search_index::InMemorySearchIndex>>,
+    index_epoch: &std::sync::atomic::AtomicU64,
     index_op_lock: &tokio::sync::Mutex<()>,
 ) -> Result<Value> {
     let identities = raw_identities.context("raw reader is unavailable")?;
-    let mut op_count = 0usize;
+    let mut seen_keys = std::collections::BTreeSet::new();
     for (key, _) in params {
-        if key == "op" {
-            op_count += 1;
-        }
         anyhow::ensure!(
             matches!(
                 key.as_str(),
                 "op" | "harness" | "cwd" | "since" | "until" | "limit" | "rebuild"
-            ),
+            ) && seen_keys.insert(key.as_str()),
             "unsupported query parameter"
         );
     }
-    anyhow::ensure!(op_count == 1, "unsupported query parameter");
+    anyhow::ensure!(seen_keys.contains("op"), "unsupported query parameter");
 
     let _op_guard = index_op_lock
         .try_lock()
         .map_err(|_| anyhow::anyhow!("in-memory index build already in progress"))?;
 
-    let limit = param_value(params, "limit")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(50)
-        .clamp(1, 500);
-    let rebuild = param_value(params, "rebuild") == Some("true");
+    let limit = match param_value(params, "limit") {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("unsupported query parameter"))?
+            .clamp(1, 500),
+        None => 50,
+    };
+    let rebuild = match param_value(params, "rebuild") {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => anyhow::bail!("unsupported query parameter"),
+    };
+
+    let start_epoch = index_epoch.load(std::sync::atomic::Ordering::SeqCst);
 
     let mut trace_params: Vec<(&str, String)> = vec![
         ("op", "traces".into()),
@@ -462,6 +479,10 @@ async fn handle_fts_index(
         serde_json::from_value(traces_val).context("invalid traces response")?;
 
     {
+        anyhow::ensure!(
+            index_epoch.load(std::sync::atomic::Ordering::SeqCst) == start_epoch,
+            "in-memory search index was cleared during build"
+        );
         let mut guard = search_index
             .lock()
             .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
@@ -476,6 +497,10 @@ async fn handle_fts_index(
     let mut capped = false;
 
     for trace in &traces {
+        anyhow::ensure!(
+            index_epoch.load(std::sync::atomic::Ordering::SeqCst) == start_epoch,
+            "in-memory search index was cleared during build"
+        );
         let already_capped = {
             let guard = search_index
                 .lock()
@@ -490,6 +515,15 @@ async fn handle_fts_index(
             Ok(rows) => rows,
             Err(_) => continue,
         };
+        // Reject collector rows that carry prohibited unencrypted raw fields.
+        for row in &rows {
+            for blob in [row.attrs_json.as_deref(), row.resource_json.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                crate::query_client::validate_public_attributes(blob)?;
+            }
+        }
         let mut refs = std::collections::BTreeSet::new();
         for row in &rows {
             if let Ok(found) = crate::local_raw::row_references(row) {
@@ -499,11 +533,18 @@ async fn handle_fts_index(
             }
         }
         let mut payloads = std::collections::BTreeMap::new();
+        let mut trace_payload_bytes = 0usize;
         for r in refs {
+            if trace_payload_bytes >= crate::search_index::MAX_INDEX_TEXT_BYTES {
+                capped = true;
+                break;
+            }
             match client.fetch_raw(&r).await {
                 Ok(object) => match resolve_raw_payload(client, object, Some(identities)).await {
                     Ok(payload) => {
                         if payload.context.tenant_id == tenant && payload.context.raw_ref == r {
+                            let added: usize = payload.fields.values().map(String::len).sum();
+                            trace_payload_bytes = trace_payload_bytes.saturating_add(added);
                             payloads.insert(r, payload);
                         } else {
                             raw_skipped += 1;
@@ -527,10 +568,13 @@ async fn handle_fts_index(
             let mut guard = search_index
                 .lock()
                 .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
-            let idx = guard.get_or_insert_with(|| {
-                crate::search_index::InMemorySearchIndex::new()
-                    .expect("in-memory sqlite initialization")
-            });
+            anyhow::ensure!(
+                index_epoch.load(std::sync::atomic::Ordering::SeqCst) == start_epoch,
+                "in-memory search index was cleared during build"
+            );
+            let idx = guard
+                .as_mut()
+                .context("in-memory search index was cleared during build")?;
             idx.upsert_trace(tenant, trace.cwd.as_deref(), &rows)?
         };
         spans_indexed += added;
@@ -549,9 +593,13 @@ async fn handle_fts_index(
         let mut guard = search_index
             .lock()
             .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
+        anyhow::ensure!(
+            index_epoch.load(std::sync::atomic::Ordering::SeqCst) == start_epoch,
+            "in-memory search index was cleared during build"
+        );
         let idx = guard
             .as_mut()
-            .context("in-memory search index unavailable")?;
+            .context("in-memory search index was cleared during build")?;
         idx.mark_indexed_now()?;
         let (ts, tt) = idx.counts(tenant)?;
         (ts, tt, idx.approx_text_bytes())
@@ -612,11 +660,8 @@ fn handle_fts_search(
     search_index: &std::sync::Mutex<Option<crate::search_index::InMemorySearchIndex>>,
 ) -> Result<Value> {
     anyhow::ensure!(raw_identities.is_some(), "raw reader is unavailable");
-    let mut op_count = 0usize;
+    let mut seen_keys = std::collections::BTreeSet::new();
     for (key, _) in params {
-        if key == "op" {
-            op_count += 1;
-        }
         anyhow::ensure!(
             matches!(
                 key.as_str(),
@@ -631,16 +676,19 @@ fn handle_fts_search(
                     | "since"
                     | "until"
                     | "limit"
-            ),
+            ) && seen_keys.insert(key.as_str()),
             "unsupported query parameter"
         );
     }
-    anyhow::ensure!(op_count == 1, "unsupported query parameter");
+    anyhow::ensure!(seen_keys.contains("op"), "unsupported query parameter");
     let query = crate::explore::validate_search_query(param_value(params, "query").unwrap_or(""))?;
-    let limit = param_value(params, "limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(20)
-        .clamp(1, 100);
+    let limit = match param_value(params, "limit") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("unsupported query parameter"))?
+            .clamp(1, 100),
+        None => 20,
+    };
     let req = crate::explore::ContentSearchRequest {
         query,
         regex: false,
