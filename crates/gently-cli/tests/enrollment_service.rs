@@ -33,9 +33,19 @@ fn spawn_service(
     reader_text: &[u8],
     owner_reader_recipient: &str,
 ) -> Child {
+    // Serialize pipe creation + FD_CLOEXEC + spawn across parallel test threads
+    // so a sibling test's long-lived daemon child never inherits this pipe's
+    // write end and blocks EOF on `--identity-fd`.
+    static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let mut descriptors = [-1; 2];
     assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
     let (read_fd, write_fd) = (descriptors[0], descriptors[1]);
+    unsafe {
+        assert_eq!(libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        assert_eq!(libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+    }
     let child_fd = 198;
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("gently"));
     command
@@ -75,6 +85,7 @@ fn spawn_service(
     writer.write_all(reader_text).unwrap();
     writer.write_all(b"\n").unwrap();
     drop(writer);
+    drop(_guard);
     child
 }
 
