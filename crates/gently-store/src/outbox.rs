@@ -1,6 +1,7 @@
 //! The export outbox: completed OTLP span JSON awaiting delivery.
 
 use crate::{Result, Store};
+use rusqlite::OptionalExtension;
 
 impl Store {
     /// Append one completed span's OTLP/JSON to the outbox.
@@ -19,6 +20,19 @@ impl Store {
             .conn
             .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))?;
         Ok(n as usize)
+    }
+
+    /// Enqueue time of the oldest buffered row, or `None` when the outbox is empty.
+    pub fn outbox_oldest_created_unix_nano(&self) -> Result<Option<u64>> {
+        let oldest: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT created_unix_nano FROM outbox ORDER BY id ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(oldest.map(|nanos| nanos as u64))
     }
 
     /// Take up to `n` oldest rows as `(id, span_json)` for a send batch.
@@ -77,6 +91,33 @@ mod tests {
         let ids: Vec<i64> = batch.iter().map(|(id, _)| *id).collect();
         s.outbox_delete(&ids).unwrap();
         assert_eq!(s.outbox_len().unwrap(), 0);
+    }
+
+    #[test]
+    fn oldest_created_follows_the_smallest_id_and_is_none_when_empty() {
+        let (_d, s) = store();
+        assert_eq!(s.outbox_oldest_created_unix_nano().unwrap(), None);
+        s.outbox_enqueue("{\"a\":1}").unwrap();
+        s.outbox_enqueue("{\"a\":2}").unwrap();
+        s.conn
+            .execute(
+                "UPDATE outbox SET created_unix_nano = 5000000000 WHERE id = (SELECT min(id) FROM outbox)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            s.outbox_oldest_created_unix_nano().unwrap(),
+            Some(5_000_000_000)
+        );
+        let ids: Vec<i64> = s
+            .outbox_take_batch(1)
+            .unwrap()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        s.outbox_delete(&ids).unwrap();
+        let rest = s.outbox_oldest_created_unix_nano().unwrap().unwrap();
+        assert!(rest > 5_000_000_000);
     }
 
     #[test]

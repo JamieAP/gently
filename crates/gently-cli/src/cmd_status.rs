@@ -5,17 +5,38 @@
 //! whether spans are flowing.
 
 use crate::config::Config;
+use crate::export_state::{self, ExportState};
 use anyhow::Result;
 use comfy_table::{Cell, Table};
 use gently_store::Store;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn run(json: bool) -> Result<()> {
+fn now_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+fn ago(when: Option<u64>) -> String {
+    crate::export_state::ago(when, now_nanos())
+}
+
+/// Exit code of `gently status --check` when the export queue is stalled.
+const STALLED_EXIT_CODE: i32 = 3;
+/// Exit code of `gently status --check` when envelopes sit in quarantine.
+const REJECTING_EXIT_CODE: i32 = 4;
+
+/// Where to send a user whose export is stalled.
+const STALLED_HINT: &str = "see `gently status` docs: start the collector or exporter (docs/guides/troubleshooting.md#export-stalled)";
+
+pub fn run(json: bool, check: bool) -> Result<()> {
     let cfg = Config::load()?;
     cfg.ensure_state_dir()?;
     let store = Store::open(&cfg.state_db())?;
 
     let pending = store.outbox_len()?;
+    let oldest_pending = store.outbox_oldest_created_unix_nano()?;
     let quarantined = store.quarantine_len()?;
     let h = store.health_snapshot()?;
     let raw = store.raw_objects_stats(&cfg.tenant_id)?;
@@ -23,6 +44,21 @@ pub fn run(json: bool) -> Result<()> {
     let disk = store.storage_stats()?;
     let policy = crate::local_raw::policy_health(&cfg);
     let expires = policy.expires();
+    let now = now_nanos();
+    let state = export_state::classify(
+        now,
+        pending,
+        oldest_pending,
+        h.last_ok_unix_nano,
+        export_state::Quarantine {
+            count: quarantined,
+            newest_unix_nano: store.quarantine_newest_unix_nano()?,
+        },
+        export_state::STATUS_STALE_AFTER_SECS,
+    );
+    if check {
+        return check_exit(&state, now);
+    }
     let last_outcome = capture.last_outcome.map(|v| v.label());
     let degraded = matches!(
         policy,
@@ -49,9 +85,11 @@ pub fn run(json: bool) -> Result<()> {
             serde_json::json!({
                 "collector_url": collector,
                 "capture": {"degraded": degraded, "last_capture_unix_nano": capture.last_capture_unix_nano,
-                    "last_outcome": last_outcome, "counts": capture.counts},
+                    "last_outcome": last_outcome, "counts": capture.counts,
+                    "usage": cfg.capture_usage},
                 "policy": {"state": policy.label(), "expires_unix_secs": expires},
-                "export": {"pending": pending, "quarantined": quarantined,
+                "export": {"state": state.label(), "oldest_pending_unix_nano": oldest_pending,
+                    "pending": pending, "quarantined": quarantined,
                     "consecutive_failures": h.consecutive_failures,
                     "last_attempt_unix_nano": h.last_attempt_unix_nano,
                     "last_ok_unix_nano": h.last_ok_unix_nano},
@@ -71,6 +109,25 @@ pub fn run(json: bool) -> Result<()> {
 
     let mut t = Table::new();
     t.set_header(vec!["field", "value"]);
+    t.add_row(vec![
+        Cell::new("export_state"),
+        Cell::new(match state {
+            ExportState::Stalled { .. } => {
+                format!(
+                    "{} \u{2014} {STALLED_HINT}",
+                    export_state::summary(&state, now)
+                )
+            }
+            _ => export_state::summary(&state, now),
+        }),
+    ]);
+    t.add_row(vec![
+        Cell::new("usage_capture"),
+        Cell::new(match cfg.capture_usage {
+            true => "on (Claude transcripts are read for token usage)".to_string(),
+            false => format!("off \u{2014} {}", crate::usage_report::CAPTURE_OFF),
+        }),
+    ]);
     t.add_row(vec![Cell::new("capture_degraded"), Cell::new(degraded)]);
     t.add_row(vec![
         Cell::new("last_capture"),
@@ -167,22 +224,18 @@ pub fn run(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Human-readable "time since" for a unix-nanos instant.
-fn ago(when: Option<u64>) -> String {
-    let Some(when) = when else {
-        return "never".into();
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    if now < when {
-        return "just now".into();
-    }
-    let secs = (now - when) / 1_000_000_000;
-    match secs {
-        0..=59 => format!("{secs}s ago"),
-        60..=3599 => format!("{}m ago", secs / 60),
-        _ => format!("{}h ago", secs / 3600),
+/// `--check`: silent when the queue is idle or flowing; otherwise the summary
+/// on stderr and a distinct exit code, so cron or a login item can alert.
+fn check_exit(state: &ExportState, now: u64) -> Result<()> {
+    match state {
+        ExportState::Stalled { .. } => {
+            eprintln!("{}", export_state::summary(state, now));
+            std::process::exit(STALLED_EXIT_CODE)
+        }
+        ExportState::Rejecting { .. } => {
+            eprintln!("{}", export_state::summary(state, now));
+            std::process::exit(REJECTING_EXIT_CODE)
+        }
+        ExportState::Idle | ExportState::Flowing => Ok(()),
     }
 }

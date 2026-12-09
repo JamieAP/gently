@@ -1,5 +1,6 @@
 import type { Row } from "./otlp.js";
 import { ClientError } from "./http.js";
+import { parseUsageSummary, usageSummary, type UsageSummary } from "./usage.js";
 
 export interface Env {
   DB: D1Database;
@@ -125,22 +126,78 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
       OR ${hasAttr(prefix, "gently.event", "PostToolUseFailure")}
     THEN CASE WHEN ${hasAttr(prefix, "gently.tool_duration_ms")} THEN 2 ELSE 1 END
     ELSE 0 END)`;
+  // Usage reports rank by how much they can know: a live report (2) over a
+  // backfilled original read from its own session's transcript or rollout
+  // (1) over a copy (0: a response copied into another session's transcript,
+  // live or backfilled). Every lower-ranked report also carries
+  // gently.usage.copied, which collectors before ranks treat as "record only
+  // when nothing is stored", so none of them can displace a stored report.
+  const usageRank = (attrs: string) => `(CASE
+    WHEN NOT EXISTS (SELECT 1 FROM json_each(${attrs}) c WHERE json_extract(c.value, '$.key') = 'gently.usage.copied'
+      AND json_extract(c.value, '$.value.stringValue') = 'true') THEN 2
+    WHEN EXISTS (SELECT 1 FROM json_each(${attrs}) b WHERE json_extract(b.value, '$.key') = 'gently.usage.backfill'
+      AND json_extract(b.value, '$.value.stringValue') = 'original') THEN 1
+    ELSE 0 END)`;
   const incomingQuality = "(SELECT incoming_quality FROM decision)";
+  // When rank decides, times never blend: the kept report's stand.
+  const rankDecides = "(SELECT rank_decides FROM decision)";
   const storedQuality = "(SELECT stored_quality FROM decision)";
   const newer = "(SELECT prefer_incoming FROM decision)";
   const pick = (col: string) => `${col} = CASE WHEN ${newer} THEN excluded.${col} ELSE ${col} END`;
+  // A later report never degrades what is stored: a turn id is never cleared,
+  // a usage report that omits the executing agent keeps the stored one (a late
+  // block read after its agent closed), and usage counts keep whichever report
+  // has the larger output_tokens (Claude writes one line per content block, so
+  // a partial live read can be followed by a final backfill or vice versa)
+  // without ever degrading attribution.
+  const KEPT_USAGE_KEYS = "('gently.agent_id', 'gently.agent_type')";
+  const isUsageCountKey = (alias: string) =>
+    `(json_extract(${alias}.value, '$.key') LIKE 'gently.usage.%' AND json_extract(${alias}.value, '$.key') NOT IN ('gently.usage.copied', 'gently.usage.backfill'))`;
+  const incomingMoreComplete = "(SELECT incoming_more_complete FROM decision)";
+  const countsFromOther =
+    `(CASE WHEN ${newer} THEN (SELECT stored_more_complete FROM decision) ELSE ${incomingMoreComplete} END)`;
+  const mergedAttrs = `CASE WHEN excluded.name = 'model_request' AND (${newer} OR ${incomingMoreComplete}) THEN (
+      SELECT json_group_array(json(v)) FROM (
+        SELECT a.value AS v FROM json_each(CASE WHEN ${newer} THEN excluded.attrs_json ELSE spans.attrs_json END) a
+        WHERE NOT (${countsFromOther} AND ${isUsageCountKey("a")})
+        UNION ALL
+        SELECT o.value FROM json_each(CASE WHEN ${newer} THEN spans.attrs_json ELSE excluded.attrs_json END) o
+        WHERE (${countsFromOther} AND ${isUsageCountKey("o")})
+          OR (${newer} AND json_extract(o.value, '$.key') IN ${KEPT_USAGE_KEYS}
+            AND NOT EXISTS (SELECT 1 FROM json_each(excluded.attrs_json) n
+              WHERE json_extract(n.value, '$.key') = json_extract(o.value, '$.key')))))
+    ELSE CASE WHEN ${newer} THEN excluded.attrs_json ELSE spans.attrs_json END END`;
   // Materialize the previous report and merge decision once, before mutation.
   // Re-expanding JSON predicates for every column makes batch SQL unnecessarily
   // large and repeatedly scans the same attribute array.
   const sql = `WITH previous AS MATERIALIZED (
          SELECT ${quality("spans.")} AS quality,
-           COALESCE(end_unix_nano, start_unix_nano) AS endpoint
+           COALESCE(end_unix_nano, start_unix_nano) AS endpoint,
+           CASE WHEN name = 'model_request' THEN ${usageRank("spans.attrs_json")} ELSE 2 END AS rank,
+           CASE WHEN name = 'model_request' THEN COALESCE((
+             SELECT CAST(json_extract(a.value, '$.value.stringValue') AS INTEGER)
+             FROM json_each(spans.attrs_json) a
+             WHERE json_extract(a.value, '$.key') = 'gently.usage.output_tokens'
+             LIMIT 1), -1) ELSE -1 END AS output_tokens
          FROM spans WHERE tenant_id = ?1 AND span_id = ?2
        ), decision AS MATERIALIZED (
          SELECT ?18 AS incoming_quality, COALESCE(MAX(quality), 0) AS stored_quality,
-           (?18 > COALESCE(MAX(quality), 0) OR
-             (?18 = COALESCE(MAX(quality), 0) AND
-               CAST(COALESCE(?9, ?8) AS INTEGER) >= CAST(MAX(endpoint) AS INTEGER))) AS prefer_incoming
+           (?20 != COALESCE(MAX(rank), ?20) OR ?20 < 2) AS rank_decides,
+           (?21 > COALESCE(MAX(output_tokens), -1)) AS incoming_more_complete,
+           (COALESCE(MAX(output_tokens), -1) > ?21) AS stored_more_complete,
+           -- A lower-ranked usage report records a call only when nothing
+           -- better is stored: a copy carries no turn, a session root parent
+           -- and the fork's resource; a backfill knows no live turn span or
+           -- pane. A higher-ranked one always replaces it. Equal ranks below
+           -- live keep the first report, so a re-run changes nothing.
+           CASE
+             WHEN COUNT(*) = 0 THEN 1
+             WHEN ?20 > MAX(rank) THEN 1
+             WHEN ?20 < MAX(rank) OR ?20 < 2 THEN 0
+             ELSE (?18 > COALESCE(MAX(quality), 0) OR
+               (?18 = COALESCE(MAX(quality), 0) AND
+                 CAST(COALESCE(?9, ?8) AS INTEGER) >= CAST(MAX(endpoint) AS INTEGER)))
+           END AS prefer_incoming
          FROM previous
        )
        INSERT INTO spans
@@ -152,12 +209,12 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
          (SELECT id FROM span_resources WHERE tenant_id = ?1 AND device_id = ?3 AND resource_json = ?16), ?17)
        ON CONFLICT(tenant_id, span_id) DO UPDATE SET
          start_unix_nano = CASE
-           WHEN ${incomingQuality} = 2 OR ${storedQuality} = 2
+           WHEN ${rankDecides} OR ${incomingQuality} = 2 OR ${storedQuality} = 2
            THEN CASE WHEN ${newer} THEN excluded.start_unix_nano ELSE spans.start_unix_nano END
            WHEN CAST(excluded.start_unix_nano AS INTEGER) < CAST(start_unix_nano AS INTEGER)
            THEN excluded.start_unix_nano ELSE start_unix_nano END,
          end_unix_nano = CASE
-           WHEN ${incomingQuality} != ${storedQuality} OR ${incomingQuality} = 2
+           WHEN ${rankDecides} OR ${incomingQuality} != ${storedQuality} OR ${incomingQuality} = 2
            THEN CASE WHEN ${newer} THEN excluded.end_unix_nano ELSE spans.end_unix_nano END
            WHEN CAST(COALESCE(excluded.end_unix_nano, excluded.start_unix_nano) AS INTEGER)
               > CAST(COALESCE(end_unix_nano, start_unix_nano) AS INTEGER)
@@ -170,8 +227,8 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
          ${pick("harness")},
          ${pick("tool_name")},
          ${pick("tool_use_id")},
-         ${pick("turn_id")},
-         ${pick("attrs_json")},
+         turn_id = CASE WHEN ${newer} THEN COALESCE(excluded.turn_id, turn_id) ELSE turn_id END,
+         attrs_json = ${mergedAttrs},
          ${pick("resource_json")},
          ${pick("resource_id")},
          ${pick("ingested_unix_nano")}
@@ -197,6 +254,8 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
       r.ingested_unix_nano,
       toolReportQuality(r),
       r.turn_id,
+      usageReportRank(r),
+      usageOutputTokens(r),
     ),
   );
 
@@ -220,6 +279,25 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
   }
 }
 
+/** The rank `usageRank` gives a stored row, for the incoming report. */
+function usageReportRank(row: Row): number {
+  if (row.name !== "model_request") return 2;
+  const attrs = JSON.parse(row.attrs_json) as Array<{key: string; value?: {stringValue?: string}}>;
+  const has = (key: string, value: string) => attrs.some(a => a.key === key && a.value?.stringValue === value);
+  if (!has("gently.usage.copied", "true")) return 2;
+  return has("gently.usage.backfill", "original") ? 1 : 0;
+}
+
+/** Reported output_tokens on an incoming model_request span, or -1 if absent. */
+function usageOutputTokens(row: Row): number {
+  if (row.name !== "model_request") return -1;
+  const attrs = JSON.parse(row.attrs_json) as Array<{key: string; value?: {stringValue?: string}}>;
+  const raw = attrs.find(a => a.key === "gently.usage.output_tokens")?.value?.stringValue;
+  if (raw === undefined) return -1;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : -1;
+}
+
 function toolReportQuality(row: Row): number {
   if (row.tool_name === null) return 0;
   const attrs = JSON.parse(row.attrs_json) as Array<{key: string; value?: {stringValue?: string}}>;
@@ -239,6 +317,8 @@ export interface TraceSummary {
   span_count: number;
   error_count: number;
   turn_count: number;
+  // Token usage of the trace's model_request spans; null when none.
+  usage: UsageSummary | null;
 }
 
 // Older producers lifted tool_name onto permission markers. Keep those rows
@@ -285,8 +365,10 @@ export async function traces(
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
   const order = traceOrder(params.order);
 
+  // Usage is looked up per returned trace only, after the limit.
   const stmt = env.DB.prepare(
-    `SELECT trace_id, session_id, harness,
+    `SELECT page.*, ${usageSummary("u.tenant_id = ? AND u.trace_id = page.trace_id")} AS usage FROM (
+     SELECT trace_id, session_id, harness,
             MIN(start_unix_nano) AS start,
             MAX(COALESCE(end_unix_nano, start_unix_nano)) AS last_activity,
             COUNT(*) AS span_count,
@@ -301,11 +383,12 @@ export async function traces(
      ${where}
      GROUP BY trace_id
      ORDER BY ${order.column} ${order.direction}
-     LIMIT ?`,
-  ).bind(...bindings, limit);
+     LIMIT ?) page
+     ORDER BY ${order.column} ${order.direction}`,
+  ).bind(tenantId, ...bindings, limit);
 
   const result = await stmt.all<TraceSummary>();
-  return result.results;
+  return result.results.map(parseUsageSummary);
 }
 
 // One turn of a trace: a user prompt and everything it caused. `turn_span_id`,
@@ -324,6 +407,8 @@ export interface TurnSummary {
   tool_count: number;
   error_count: number;
   prompt_bytes: number | null;
+  // Token usage of the turn's model_request spans; null when none.
+  usage: UsageSummary | null;
 }
 
 // Both CTEs group by turn_id under the (tenant_id, trace_id, turn_id, position)
@@ -356,7 +441,8 @@ export function turnsSql(bounds: { since: boolean; until: boolean }, direction: 
             WHERE json_extract(a.value, '$.key') = 'gently.turn_ordinal'),
            CASE WHEN head.name LIKE 'turn:%' AND substr(head.name, 6) GLOB '[0-9]*' THEN CAST(substr(head.name, 6) AS INTEGER) END
          ) AS ordinal,
-         turn.start, turn.end, turn.span_count, turn.tool_count, turn.error_count, turn.prompt_bytes
+         turn.start, turn.end, turn.span_count, turn.tool_count, turn.error_count, turn.prompt_bytes,
+         ${usageSummary("u.tenant_id = ?1 AND u.trace_id = ?2 AND u.turn_id = turn.turn_id")} AS usage
   FROM turn LEFT JOIN head ON head.turn_id = turn.turn_id
   WHERE 1 = 1 ${bounds.since ? "AND turn.start >= ?3" : ""} ${bounds.until ? "AND turn.start <= ?4" : ""}
   ORDER BY turn.start ${direction}
@@ -381,7 +467,7 @@ export async function turns(
   const res = await env.DB.prepare(sql)
     .bind(tenantId, traceId, params.since ?? null, params.until ?? null, clampLimit(params.limit ?? null, MAX_LIMIT))
     .all<TurnSummary>();
-  return res.results;
+  return res.results.map(parseUsageSummary);
 }
 
 export interface SpanRow {

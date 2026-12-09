@@ -314,7 +314,7 @@ def main():
                         "GENTLY_RAW_IDENTITY": str(identity)}
 
             for index, (device_env, identity) in enumerate([(reader, identities[0]), (backup, identities[1])]):
-                text = private_terminal([binary, "spans", "--session-id", "acceptance-claude", "--json"],
+                text = private_terminal([binary, "spans", "--raw", "--session-id", "acceptance-claude", "--json"],
                                         query_env(device_env, identity), reader_prompts(index))
                 require(CANARIES[0] in text, "enrolled reader failed remote historical decryption")
             mcp_requests = [
@@ -324,7 +324,7 @@ def main():
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search_spans",
-                 "arguments": {"session_id": "acceptance-codex"}}},
+                 "arguments": {"session_id": "acceptance-codex", "raw": 1}}},
             ]
             protocol = "".join(json.dumps(request) + "\n" for request in mcp_requests).encode()
             mcp_output = private_terminal([binary, "mcp"], query_env(reader, identities[0]),
@@ -407,17 +407,17 @@ def main():
             command([binary, "export", "--retry-raw-quarantine"], export_env)
             require(scalar("SELECT count(*) FROM raw_objects WHERE rejected_status IS NOT NULL") == 0,
                     "explicit raw quarantine retry failed")
-            text = private_terminal([binary, "spans", "--session-id", "epoch-two", "--json"],
+            text = private_terminal([binary, "spans", "--raw", "--session-id", "epoch-two", "--json"],
                                     query_env(reader, identities[0]), reader_prompts())
             require(CANARIES[2] in text, "remaining reader cannot decrypt new epoch")
-            revoked_text = private_terminal([binary, "spans", "--session-id", "epoch-two", "--json"],
+            revoked_text = private_terminal([binary, "spans", "--raw", "--session-id", "epoch-two", "--json"],
                                             query_env(backup, identities[1]), ["Reader passphrase: "], ok=False)
             require(CANARIES[2] not in revoked_text, "removed recipient decrypted the new epoch")
-            historical = private_terminal([binary, "spans", "--session-id", "acceptance-claude", "--json"],
+            historical = private_terminal([binary, "spans", "--raw", "--session-id", "acceptance-claude", "--json"],
                                           query_env(backup, identities[1]), ["Reader passphrase: "])
             require(CANARIES[0] in historical, "revocation unexpectedly erased historical reader access")
             # An encrypted identity without a tty must fail only at raw access.
-            revoked = command([binary, "spans", "--session-id", "epoch-two", "--json"],
+            revoked = command([binary, "spans", "--raw", "--session-id", "epoch-two", "--json"],
                               query_env(backup, identities[1]), ok=False)
             require(revoked.returncode != 0 and CANARIES[2].encode() not in revoked.stdout,
                     "noninteractive raw access disclosed plaintext")

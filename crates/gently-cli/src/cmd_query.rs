@@ -229,6 +229,45 @@ pub fn stats(filters: StatsFilters, fmt: Format) -> Result<()> {
     Ok(())
 }
 
+/// `gently usage`: a token rollup, weighted when a price table is set.
+pub fn usage(
+    mut filters: crate::usage_report::UsageFilters,
+    last: Option<String>,
+    prices: Option<std::path::PathBuf>,
+    fmt: Format,
+) -> Result<()> {
+    let cfg = Config::load()?;
+    if let Some(window) = last {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        filters.since = Some(crate::usage_report::since_last(&window, now)?);
+    }
+    let prices = crate::usage_report::price_table(&cfg.state_dir, prices.as_deref())?;
+    let client = QueryClient::new(&cfg)?;
+    let report = runtime()?.block_on(crate::usage_report::report(
+        &client,
+        &filters,
+        prices.as_ref(),
+    ))?;
+    match fmt {
+        Format::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::usage_report::with_capture_hint(
+                report.to_json()?,
+                cfg.capture_usage
+            ))?
+        ),
+        Format::Table => {
+            println!("{}", crate::usage_report::render(&report));
+            if !cfg.capture_usage {
+                println!("\n{}", crate::usage_report::CAPTURE_OFF);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn status_label(code: i64) -> &'static str {
     match code {
         1 => "ok",

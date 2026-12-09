@@ -14,6 +14,7 @@ const DEFAULT_PREFER_QUIC: bool = true;
 const DEFAULT_EXPORT_BATCH: usize = 512;
 const DEFAULT_EXPORT_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_STALE_EXPORT_WARNING_HOURS: u64 = 6;
 
 pub fn check_setup() -> Result<()> {
     let cfg = Config::load()?;
@@ -125,8 +126,13 @@ pub struct Config {
     pub export_timeout_secs: u64,
     /// Per-request query/MCP timeout.
     pub query_timeout_secs: u64,
+    /// Hours of stalled export before a new session is warned; 0 disables.
+    pub stale_export_warning_hours: u64,
     /// Retain full prompt/tool values locally; disabled unless explicitly enabled.
     pub capture_raw_values: bool,
+    /// Read per-response token usage from Claude transcripts at turn, subagent
+    /// and session ends. Only counts, model and ids are kept. On by default.
+    pub capture_usage: bool,
     pub tenant_id: String,
     pub device_id: String,
     pub sync_raw_values: bool,
@@ -149,7 +155,9 @@ struct FileConfig {
     export_batch: Option<usize>,
     export_timeout_secs: Option<u64>,
     query_timeout_secs: Option<u64>,
+    stale_export_warning_hours: Option<u64>,
     capture_raw_values: Option<bool>,
+    capture_usage: Option<bool>,
     tenant_id: Option<String>,
     device_id: Option<String>,
     sync_raw_values: Option<bool>,
@@ -197,6 +205,9 @@ impl Config {
             read_token: std::env::var("GENTLY_READ_TOKEN").unwrap_or_default(),
             state_dir,
             capture_raw_values,
+            // Off unless the file or the environment turns it on: an absent
+            // key never starts reading transcripts after an upgrade.
+            capture_usage: env_bool("GENTLY_CAPTURE_USAGE", file.capture_usage)?,
             tenant_id: env_or(
                 "GENTLY_TENANT_ID",
                 file.tenant_id.unwrap_or_else(|| "personal".into()),
@@ -221,6 +232,9 @@ impl Config {
             query_timeout_secs: env_u64("GENTLY_QUERY_TIMEOUT_SECS")?
                 .or(file.query_timeout_secs)
                 .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS),
+            stale_export_warning_hours: env_u64("GENTLY_STALE_EXPORT_WARNING_HOURS")?
+                .or(file.stale_export_warning_hours)
+                .unwrap_or(DEFAULT_STALE_EXPORT_WARNING_HOURS),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -411,5 +425,9 @@ mod tests {
         assert_eq!(cfg.export_batch, DEFAULT_EXPORT_BATCH);
         assert_eq!(cfg.export_timeout_secs, DEFAULT_EXPORT_TIMEOUT_SECS);
         assert_eq!(cfg.query_timeout_secs, DEFAULT_QUERY_TIMEOUT_SECS);
+        assert_eq!(
+            cfg.stale_export_warning_hours,
+            DEFAULT_STALE_EXPORT_WARNING_HOURS
+        );
     }
 }

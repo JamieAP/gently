@@ -312,32 +312,10 @@ fn extract_field(raw: &Value, base: &str) -> Result<Option<String>> {
 }
 
 fn op_attrs(op: &SpanOp) -> &Attrs {
-    match op {
-        SpanOp::OpenSession { attrs }
-        | SpanOp::CloseSession { attrs, .. }
-        | SpanOp::OpenTurn { attrs }
-        | SpanOp::CloseTurn { attrs, .. }
-        | SpanOp::OpenTool { attrs, .. }
-        | SpanOp::CloseTool { attrs, .. }
-        | SpanOp::OpenAgent { attrs, .. }
-        | SpanOp::CloseAgent { attrs, .. }
-        | SpanOp::Mark { attrs, .. }
-        | SpanOp::MarkContext { attrs, .. } => attrs,
-    }
+    op.observation_attrs()
 }
 fn op_attrs_mut(op: &mut SpanOp) -> &mut Attrs {
-    match op {
-        SpanOp::OpenSession { attrs }
-        | SpanOp::CloseSession { attrs, .. }
-        | SpanOp::OpenTurn { attrs }
-        | SpanOp::CloseTurn { attrs, .. }
-        | SpanOp::OpenTool { attrs, .. }
-        | SpanOp::CloseTool { attrs, .. }
-        | SpanOp::OpenAgent { attrs, .. }
-        | SpanOp::CloseAgent { attrs, .. }
-        | SpanOp::Mark { attrs, .. }
-        | SpanOp::MarkContext { attrs, .. } => attrs,
-    }
+    op.observation_attrs_mut()
 }
 
 /// Unique raw refs needed to hydrate a collector row. Field names and reference

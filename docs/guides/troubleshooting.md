@@ -20,6 +20,7 @@ authentication.
 | `capture_degraded`, `last_capture`, `last_capture_outcome` | Check whether hooks stored encrypted content, metadata only, or encountered a fixed capture-failure category. A recent hook timestamp alone does not prove delivery. |
 | `capture_<outcome>` | Cumulative counts per fixed category. `policy_unavailable`, `policy_expired`, `oversized`, `raw_capacity`, `seal_failed` and `raw_store_failed` kept metadata but dropped ciphertext; `invalid_hook` and `capture_failed` lost the event. See [`gently status`](../reference/cli.md#gently-status---json). |
 | `recipient_policy`, `policy_expires_unix_secs` | Signed policy is checked without unlocking a reader. Renewal is needed when expired; `expiring_soon` means at most seven days remain. |
+| `export_state` | The first row. `idle` means nothing is queued, `flowing` means spans are queued but export is keeping up, and `STALLED: ...` means the oldest queued span is more than an hour old and no export has succeeded within the last hour. See [Export stalled](#export-stalled). |
 | `pending (outbox)` | A growing count means events are queued faster than they are delivered, or export is unavailable. |
 | `last_success` | A recent value proves some export succeeded; `never` means this state database has no successful export recorded. |
 | `last_export` | Time since an export attempt, including failures. |
@@ -40,10 +41,12 @@ appears in the collector.
 | --- | --- |
 | `gently` or `--waterfall` is not found | Install or update from the repository with `cargo install --path crates/gently-cli --locked`; check `PATH` and `gently --version`. |
 | No new local activity | Run `gently init` for the intended agent, restart it, and make sure it uses the installed hooks. Review/trust Codex hooks inside Codex. |
+| `export_state` is `STALLED` | See [Export stalled](#export-stalled). |
 | Queue grows, with no export attempts | Tokenless hooks only queue. Start a token-bearing export watcher or use the local collector launcher. |
 | `collector_url is not configured` | Set the base URL in the active state directory's config, or supply `GENTLY_COLLECTOR_URL`. |
 | `token is not configured` | Export needs a token supplied through your secret manager. Unix CLI/MCP queries can use an unlocked watcher with `--serve-queries`, provided the state directory and collector URL match. |
 | Export or query returns `401`/`403` | Confirm the process and collector use the same token without displaying it. Export stops on rejection and retains the queue; correct the token and restart the watcher. |
+| A query fails with "No local query watcher answered" | Start the local collector launcher (`./scripts/collector-local`) or `gently service unlock`, then confirm `gently status` shows `export_state` as `flowing` or `idle`. |
 | Local connection refused | Start `./scripts/collector-local` and leave its terminal open. Check that the configured URL is `http://127.0.0.1:8787`. |
 | Raw retention is missing | Check `recipient_policy` and `last_capture_outcome` in `gently status`. `unavailable` or `policy_unavailable` means verify capture opt-in, signed manifest, owner pin, minimum epoch and exact policy digest; `expired` or `policy_expired` means enroll a refreshed policy. `raw_capacity` is historical from releases with the 64 MiB total limit; upgrade the CLI. `oversized` means the content is over the per-object limit and `raw_store_failed` points at local storage. Metadata continues in each case. |
 | Raw resolution fails | Check the enrolled reader identity, tenant read credential and object availability. Software unlocking requires an attached private terminal; reject wrong-key or binding errors. |
@@ -59,6 +62,50 @@ appears in the collector.
 
 For retry and queue behavior, see [Reliability](../concepts/reliability.md).
 For settings and file locations, see [Configuration](../getting-started/configuration.md).
+
+## Export stalled
+
+Hooks keep queuing spans locally when nothing exports them: the collector or the
+exporter may have stopped, with no error in the agent. `gently status` classifies
+the local queue as one of three states, shown first as `export_state` (and as
+`export.state` in `--json`):
+
+| State | Meaning |
+| --- | --- |
+| `idle` | Nothing is queued. |
+| `flowing` | Spans are queued, but the oldest is under an hour old or an export succeeded within the last hour. |
+| `stalled` | Spans are queued, the oldest has waited more than an hour, and the last successful export (if any) is also more than an hour old. |
+| `rejecting` | Export is not stalled, but the collector refused envelopes, which sit in quarantine undelivered. Inspect them with `gently quarantine list`; retry with `gently quarantine retry --id N` once the cause is fixed. |
+
+A stalled queue reports how many spans are waiting, since when, and when export
+last succeeded, for example `STALLED: 12345 spans queued since 21d ago; last
+successful export 21d ago`. No captured data is lost: the queue is retained until
+it is delivered. To recover, start the local collector launcher
+(`./scripts/collector-local`) or an unlocked exporter (`gently service unlock`, or
+a token-bearing `gently export --watch`), then run `gently status` until
+`export_state` reads `flowing` or `idle`.
+
+Check for a stall without reading the table, from a login item, cron entry or
+other scheduler you already run (Gently adds no daemon):
+
+```sh
+gently status --check
+```
+
+It prints nothing and exits 0 when export is idle or flowing. When stalled it
+prints the summary to stderr and exits 3; when rejecting, it exits 4. Other
+failures, such as invalid configuration, exit 1.
+
+Hooks also warn you directly. When a session starts and the queue has been
+stalled for longer than `stale_export_warning_hours` (default 6), the
+`SessionStart` hook prints one `systemMessage` line that Claude Code and Codex
+show to you, not to the model. It also warns when the collector rejected an
+envelope within that many hours. No other hook event prints anything; headless
+`claude -p` text and JSON output and `codex exec --json` do not include it. Set
+`stale_export_warning_hours = 0` in `config.toml` (or
+`GENTLY_STALE_EXPORT_WARNING_HOURS=0`) to disable the warning; the
+`gently status` row and `--check` remain. See
+[Configuration](../getting-started/configuration.md#file-settings).
 
 ## Desktop capture and MCP
 
@@ -86,6 +133,124 @@ and allows 2 ms of clock slack for nesting. Duplicate span IDs, parent cycles,
 malformed timestamps and empty input return an error rather than a chart.
 See [Trace model](../concepts/trace-model.md) and
 [Querying and MCP](querying-and-mcp.md).
+
+## Measure capture completeness
+
+To re-measure capture gaps from a collector database, run the read-only audit
+script on a copy or a local collector file:
+
+```sh
+python3 scripts/capture-completeness.py DB --since 2026-11-01 --exclude-cwd scratch --json
+```
+
+The database is opened read-only and never written; if SQLite refuses a
+read-only open because of WAL or locking, the script reads it as immutable and
+warns on stderr. `--since` and `--until` are inclusive UTC days on span start
+time. `--exclude-cwd SUBSTR` (repeatable, case-insensitive) drops spans whose
+working directory or transcript path contains the substring before anything is
+counted. Without `--json` it prints compact tables per harness:
+
+| Number | Meaning |
+| --- | --- |
+| Tool executions | Tool spans, excluding `PermissionRequest` and `PermissionDenied` markers. |
+| Open | Tool spans still `gently.tool_state = "open"`, or with no state and zero width and unset status. They never got a result hook and were never [settled](../concepts/trace-model.md#settled-tools). |
+| Errors, `gently.error_type` | Tool spans with error status, and every tool span counted by `permission_denied`, `not_executed`, `no_result`, other or none. |
+| `gently.settled_by` | Tool spans closed without a result hook, by the event that closed them. |
+| Agent spans, phantom | `agent:` spans, and those that are a zero-width `SubagentStop` with and without an `agent_type`. |
+| Codex gaps | Codex tool spans with an `agent_type` but no `agent_id`, and with no turn ID at all. |
+| Per week | Open and error share of tool executions for each Monday-start UTC week, to show regressions over time. |
+
+Spans captured before the settling change keep their open state, so use
+`--since` to compare only newer capture. The script exits 2 with a message when
+the file is unreadable or has no `spans` table.
+
+## Verify token usage capture
+
+After installing (and, for Claude, turning on `capture_usage`), check that every
+API response the harnesses wrote to disk reached the collector, token for token:
+
+```sh
+python3 scripts/usage-completeness.py --query --since 2026-12-01T09:00:00Z --exclude-cwd client-project
+# or against a collector database file instead of the query path:
+python3 scripts/usage-completeness.py DB --since 2026-12-01T09:00:00Z
+```
+
+Use the time you reran `gently init` (and restarted the clients) as `--since`.
+The ground truth is each Codex rollout's `token_usage_record` lines (one per
+API response, keyed by `response_id`; plain or zstd `.jsonl.zst`) and each
+Claude Code transcript's assistant lines, deduplicated by `message.id` with the
+last line's usage, credited to the `sessionId` on that line. Gently's side is
+its `model_request` spans, read with `gently spans` (`--query`, using the same
+token or local query watcher as the CLI) or from the collector SQLite file
+opened read-only. Everything is opened read-only; only ids and counts are
+printed, never prompt, reply or tool content.
+
+The window ends `--settle-minutes` (default 30) before now unless `--until` is
+given, because Claude usage is read when a turn ends and arrives at the next
+export. Only files modified since `--since` are opened. `--exclude-cwd`
+(repeatable, case-insensitive) drops sessions whose working directory or
+transcript path contains the substring on both sides, and a matching Claude
+project directory is never opened. Nothing is excluded unless you pass a
+value. `--codex-home` and `--claude-dir` default to `CODEX_HOME` /
+`CLAUDE_CONFIG_DIR` or `~/.codex` / `~/.claude`.
+
+Per harness it prints responses matched, missing (on disk, not recorded) and
+extra (recorded, never on disk), token totals and deltas by type, responses
+whose counts differ, the share of matched responses with a turn ID, and how
+many subagent responses carry their agent ID, with the sessions that differ.
+
+| Verdict | Threshold (capture-completeness plan, S6 and S7) |
+| --- | --- |
+| Missing, extra, differing counts | 0 for both harnesses. Codex compaction requests are listed as extra but do not fail. |
+| Turn ID on matched responses | Codex 100%; Claude ≥ 99% (a session resumed across the upgrade has responses older than any turn Gently saw). |
+| Subagent attribution | Claude 100%, and no main-thread response with an agent ID; Codex reported only (it sends `agent_id` for thread-spawned subagents only). |
+
+Exit status is 0 for PASS, 1 for FAIL, 2 when an input cannot be read and 3
+when there is no usage to compare in the window. A FAIL with no Claude usage
+recorded at all usually means `capture_usage` is off or the exporter is not
+running.
+
+### Verify a backfill
+
+[`gently usage backfill`](../reference/cli.md#gently-usage-backfill) records
+usage already on disk. Run the dry run first, then the real run, wait until
+`gently status` shows the backlog drained, then verify with `--backfill`:
+
+```sh
+gently usage backfill --dry-run --exclude-cwd client-project
+gently usage backfill --exclude-cwd client-project
+python3 scripts/usage-completeness.py --query --since 2026-09-01 --backfill --exclude-cwd client-project
+```
+
+Pass the same `--exclude-cwd` values to both commands. `--backfill` tells the
+check that the window may hold backfilled usage. A Claude response of a session
+Gently never traced has no turn id, so the Claude turn-id share is reported but
+not required; every other threshold is as above, and each harness also reports
+how many matched responses a backfill recorded. Exit 0 is PASS.
+
+Read the dry run per harness. `files` counts those read, not modified since
+`--since`, skipped unopened and unreadable. `responses` is
+counted once per API response, as the collector counts, beside the span count
+(a copied response is two spans and one response). `already recorded` is what
+live capture or an earlier run holds, and `would record` is the rest. `left
+out` is what `--exclude-cwd` and `--since`/`--until` removed, and `duplicate
+copies` the extra copies of one response that were not queued. The token totals
+use the same split as `gently usage`.
+
+| Exit | What to do |
+| --- | --- |
+| 0 | Done. Wait for the export backlog to drain, then verify. |
+| 2 | Some files were unreadable (the count is in the summary); the rest are recorded. Fix the permissions or the file and run again. Nothing is recorded twice. |
+| 3 | Nothing to do: every response found is already recorded, as after a re-run. |
+
+Against an independent audit of the same files, two differences are expected.
+A response still streaming when the snapshot was taken is windowed by its last
+line, so it falls outside a window that ends at the snapshot. A resumed or
+continued Claude session rewrites `sessionId` on the lines it copies, so the
+response is credited to one session of the pair in Gently (the collector counts
+the lowest span id) and may be to the other in the audit; the totals are the
+same. Codex rows an audit synthesises from `token_count` events are not
+responses and are not recorded.
 
 ## Diagnose an adapter with raw payloads
 

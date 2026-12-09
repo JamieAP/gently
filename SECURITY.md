@@ -21,7 +21,10 @@ A public issue with full details is appropriate only for non-sensitive bugs.
 Security fixes land on `main` and ship in the next release. Only the latest
 release receives security fixes. See
 [Security and privacy](docs/concepts/security-and-privacy.md) for the local
-storage, encrypted capture and same-user trust boundaries.
+storage, encrypted capture and same-user trust boundaries. Gently reads Claude
+Code transcripts only when `capture_usage = true` (written by `gently init
+--claude`), and then keeps only token counts, the model and message/request
+ids.
 
 Release gates require reviewed changes, Mac/Linux validation, dependency audit,
 secret scanning and push protection readback. Client-side disclosure guards

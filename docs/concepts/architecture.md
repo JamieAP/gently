@@ -55,7 +55,9 @@ raw caching does not make SQLite a second trace-history query server.
 6. A token-bearing hook may start a detached exporter; a tokenless hook leaves
    work queued for a watcher or later drain.
 
-The hook emits no normal stdout and contains processing errors and panics.
+The hook emits no normal stdout (the only exception is a one-line
+`systemMessage` warning on `SessionStart` when export has stalled) and contains
+processing errors and panics.
 A successful exit is not proof of capture or delivery. See
 [reliability](reliability.md) and local exporter health.
 

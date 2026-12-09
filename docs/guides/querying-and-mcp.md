@@ -127,6 +127,7 @@ watchers to enable this; the bundled local launchers pass the flag.
 | `get_turn` | `trace_id`, `turn_id`, `cursor?`, `limit?` (1-100), `raw?`, `jq?` | One turn as a page `{rows, next_cursor, complete}` |
 | `search_spans` | `trace_id?`, `turn_id?`, `raw?`, `session_id?`, `harness?`, `tool_name?`, `name?`, `status?`, `kind?`, `since?`, `until?`, `limit?`, `order?`, `jq?` | Matching span rows |
 | `trace_stats` | `trace_id?`, `turn_id?`, `jq?` | Per-tool counts, errors, and mean duration |
+| `token_usage` | `group_by?`, `last_days?`, `since?`, `until?`, `harness?`, `session_id?`, `trace_id?`, `turn_id?`, `model?`, `agent?`, `cwd?`, `order?`, `limit?` (1-1000, default 20), `jq?` | Token usage rollup `{group_by, groups, totals, truncated, recorded, pricing?, note?}` |
 | `response_fields` | `tool?`, `jq?` | Common response fields and filter examples |
 | `span_attr_keys` | Same filters as `search_spans`, plus `jq?` | `span_attrs`, `resource_attrs`, and `spans_scanned` |
 
@@ -181,6 +182,32 @@ Then inspect failed tool spans in the selected trace:
   }
 }
 ```
+
+Ask where the tokens went this week, by session, keeping only what matters:
+
+```json
+{
+  "name": "token_usage",
+  "arguments": {
+    "group_by": "session",
+    "last_days": 7,
+    "order": "cache_read",
+    "limit": 5,
+    "jq": "{totals: .totals | {calls, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, calls_over_200k}, top: .groups | map({session_id, calls, cache_read_tokens, prompt_tokens_max})}"
+  }
+}
+```
+
+`token_usage` takes the same dimensions, filters and orders as
+[`gently usage`](../reference/cli.md#gently-usage) and uses the owner's
+`usage-prices.json`, if present, for `estimated_usd`; agents cannot pass prices.
+A group or total that includes a model the price table does not cover has
+`estimated_usd: null`, never a partial figure; `unpriced_calls` and
+`unpriced_tokens` say how much it left out, and `order: "cost"` sorts those
+groups last.
+A `note` explains a report whose zeros are not data. `list_traces`, `sessions`
+and `list_turns` rows carry a small `usage` summary, `null` when none was
+recorded.
 
 A tool result is at most 8 MiB of text, after `jq`. A larger result returns an
 error; select fields with `jq`, or use `search_spans` with `trace_id` and `limit`.

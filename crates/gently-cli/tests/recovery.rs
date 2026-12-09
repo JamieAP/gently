@@ -363,7 +363,7 @@ fn codex_uninstall_skips_linked_legacy_without_reading_or_changing_its_target() 
             .assert()
             .success()
             .stderr(predicates::str::contains(
-                "removed 12 hook handler(s) and 1 MCP registration(s).",
+                "removed 13 hook handler(s) and 1 MCP registration(s).",
             ))
             .stderr(predicates::str::contains(
                 "retained 1 unread legacy hook file(s)",
@@ -395,7 +395,7 @@ fn codex_uninstall_skips_linked_legacy_without_reading_or_changing_its_target() 
 
 #[test]
 fn uninstall_reports_exact_counts_and_no_false_warnings_after_a_clean_install() {
-    for (harness, hooks) in [("--claude", 31), ("--codex", 12)] {
+    for (harness, hooks) in [("--claude", 32), ("--codex", 13)] {
         let home = tempfile::tempdir().unwrap();
         command(home.path())
             .args(["init", harness])

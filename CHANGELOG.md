@@ -6,6 +6,131 @@ changes appear under Unreleased.
 
 ## [Unreleased]
 
+### Changed
+
+- **Gently can now read Claude Code transcripts, with your consent.** Earlier
+  releases recorded transcript paths and never read transcripts, and that
+  stays the default: with no `capture_usage` key, nothing is read, so
+  upgrading the binary alone changes nothing. `gently init --claude` (new
+  installs, and re-running it on an existing one) writes `capture_usage =
+  true` and says so; an explicit `capture_usage = false` is kept. With it on,
+  at turn, subagent and session ends the hook reads new transcript lines in
+  memory and keeps only token counts, the model, the stop reason and
+  message/request ids (details under Added). `GENTLY_CAPTURE_USAGE=1` or `0`
+  overrides the file for one process. While it is off, `gently status`,
+  `gently usage` and the MCP `token_usage` tool say how to turn it on. Codex
+  usage needs no key: Codex delivers it to the `PostModelRequest` hook that
+  `gently init --codex` registers and you trust in Codex, and no file is read.
+
+- A Codex `PostModelRequest` usage span is now identified by its `response_id`
+  within the root session, not by request id and attempt within the executing
+  scope; an attempt with no response keeps request id and attempt. No released
+  version emitted Codex usage spans, and the new identity is what lets a
+  backfilled response be the same span as the live one.
+- The collector ranks usage reports for one response: live, then a backfilled
+  original, then a copy. A higher rank always replaces a lower one and a lower
+  one never replaces a higher one; equal ranks below live keep the first report,
+  so re-running a backfill changes nothing. Every backfilled report also carries
+  `gently.usage.copied`, so a collector from before this release records it only
+  when nothing is stored. Upgrade the collector together with the CLI.
+
+### Added
+
+- Add `gently usage backfill`, which records the token usage the harnesses
+  already wrote to disk: Claude Code transcripts (including subagent and
+  workflow-agent transcripts) and Codex rollouts, plain or zstd. It produces the
+  same `model_request` spans live capture does, so a response captured both ways
+  counts once with the live attribution, in either order. Running it is the
+  consent to read those files; it does not read or change `capture_usage`, and
+  it is read-only on the harness directories. Flags: `--harness`,
+  `--exclude-cwd` (repeatable; matching directories and files are skipped
+  before they are opened), `--since`, `--until`, `--dry-run`, `--json`,
+  `--claude-dir`, `--codex-home`. Exits 0 when done, 2 when some files were
+  unreadable (run again) and 3 when there was nothing to record. An interrupted
+  run resumes and a re-run queues nothing, through a new additive local table
+  `usage_backfill`. Codex compaction responses get `gently.request_kind =
+  compaction`. See the [CLI reference](docs/reference/cli.md#gently-usage-backfill).
+- Record token usage for every Claude Code API response. At `Stop`,
+  `StopFailure`, `SubagentStop` and `SessionEnd` the hook reads the new lines of
+  the transcript Claude names (main and subagent) from a stored offset, at
+  most 16 MiB and 256 responses per transcript per event, and emits one
+  `model_request` span per response at the message's own time with
+  `gently.usage.*` counts, the model, request id and stop reason. A response is
+  credited to the session its line names and has one span id however many
+  transcripts copy it (forks). Usage spans are queued in rows of their own, so
+  a long turn cannot cost the event its delivery. Claude deletes transcripts
+  after 30 days by default, so this keeps a durable cost record. Nothing but
+  those counts and ids is kept. A new local `transcript_cursors` table is
+  additive; older releases ignore it.
+- Record token usage for every Codex model response (Codex 0.172.0 or later).
+  `gently init --codex` registers `PostModelRequest` as an asynchronous
+  observer, so it never delays sampling; each response attempt becomes one
+  `model_request` span in its turn with `gently.usage.input_tokens`,
+  `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`,
+  `reasoning_output_tokens` and `total_tokens`, the model, response id, request
+  kind and status. Only counts and identifiers are kept; error text is measured.
+  Rerun `gently init --codex` and trust the new handler in `/hooks`.
+- Register Claude Code's `PreSkillShellCommand` hook (2.1.332) as a turn
+  marker with tool metadata, and keep the newer `mcp_server` field, the counts
+  of `background_tasks` and `session_crons` on `Stop`/`SubagentStop`, and the
+  byte length of `session_title`. Rerun `gently init --claude` to register it.
+  The compatibility reference records a 30 November 2026 check of Claude Code
+  2.1.332 and Codex 0.172.0.
+- Answer "where did the tokens go" without SQL. The collector keeps one
+  narrow row per API response (`usage_calls`, maintained by triggers on
+  `spans`) and `op=usage` rolls it up by harness, model, session, turn, agent
+  type, agent, working directory, day or week, with uncached input, cache read,
+  cache write (5m/1h), output and reasoning apart, prompt-size buckets and
+  totals. Codex's inclusive input is normalised to uncached input. A response
+  recorded in two sessions counts once. `gently usage` and the MCP
+  `token_usage` tool present it; `traces`, `turns` and their MCP tools gain a
+  per-trace and per-turn `usage` summary. Prices stay out of the collector: an
+  optional local `usage-prices.json` (or `--prices`) adds a `configured`
+  `estimated_usd`, which is null for a group or total that includes an
+  unpriced model (with `unpriced_calls` and `unpriced_tokens`) rather than a
+  partial figure. Migration `0004_usage_calls.sql` backfills through the name
+  index, reading usage spans only; restart the collector and the query watcher
+  from this release to use it.
+- Add `scripts/capture-completeness.py`, a read-only audit of a collector
+  database that reports open tool spans, tool error shares, settled and phantom
+  agent spans, Codex agent and turn attribution gaps and a per-week trend for
+  each harness. See [Troubleshooting](docs/guides/troubleshooting.md#measure-capture-completeness).
+- Add `scripts/usage-completeness.py`, a read-only post-install check that
+  compares recorded `model_request` spans with the harnesses' own records
+  since a given time: Codex rollouts' `token_usage_record` lines and Claude
+  Code transcripts' per-`message.id` usage. It reports responses matched,
+  missing and extra, token deltas by type, turn and subagent attribution per
+  session and in total, and exits non-zero on FAIL. See
+  [Troubleshooting](docs/guides/troubleshooting.md#verify-token-usage-capture).
+
+### Fixed
+
+- A copied response in a subagent transcript no longer carries the reading
+  subagent's `agent_type`; only the agent that made the response is credited.
+- `scripts/usage-completeness.py` now excludes by line for Claude (a line whose
+  cwd matches `--exclude-cwd` is dropped, not its whole file), attributes agents
+  correctly when several transcripts hold one response, and its listed-not-failed
+  exception for extra Codex compaction requests now covers a backfill's
+  `compaction` kind as well as the hook's `foreground_` and `background_`
+  kinds. It gains `--backfill` for a window that holds backfilled usage.
+- Close tool invocations that never get a result hook instead of leaving them
+  open with unset status. A Claude call refused by a permission prompt, deny
+  rule, blocking hook or the auto-mode classifier now closes with error status
+  and `gently.error_type` `not_executed` (from its `PostToolBatch`) or
+  `permission_denied` (from `PermissionDenied`). A call still open when its
+  turn, subagent or session ends closes as `no_result`; Codex runs
+  `PostToolUse` only for a successful handler, so this is how its failed,
+  blocked and aborted calls become errors. A Codex `Interrupt` closes them
+  unset with `gently.interrupted`. Inferred `no_result` closes yield to a
+  result that arrives later. Every settled span names its event in
+  `gently.settled_by` and keeps its span ID. Already stored spans are unchanged.
+- Stop recording a zero-width `agent:<id>` span for a Claude `SubagentStop`
+  that had no `SubagentStart` and no activity in that agent's scope. Claude
+  sends these for internal loops; they inflated subagent counts about 2.3x. The
+  event is still kept as its `hook:SubagentStop` receipt. Stored phantom spans
+  are unchanged and can be recognised as zero-width `agent:` spans whose
+  `gently.event` is `SubagentStop`.
+
 ### Removed
 
 - Remove `gently export --discard-oldest`; Gently never discards captured
@@ -27,7 +152,8 @@ changes appear under Unreleased.
   `result` and `error`), `gently init --antigravity` / `gently uninstall
   --antigravity` managing `~/.gemini/config/hooks.json` and
   `~/.gemini/config/mcp_config.json`, `--harness antigravity` on `hook`,
-  `capture`, `traces`, `spans` and MCP tools, collector metadata guards for
+  `capture`, `traces`, `spans` and MCP tools, synthetic `gently.turn_id`
+  stamping for counter-keyed turns, collector metadata guards for
   `lastUserInput`/`result`, and `.gemini`/Antigravity payload coverage in the
   public-repo sanity gate.
 - Add `gently raw identity --plain` and `GENTLY_READER_IDENTITY` launcher
@@ -35,6 +161,16 @@ changes appear under Unreleased.
   `gently export --serve-queries --identity-fd` without writing key material to
   disk or exposing it in child environments. Broker `raw_resolve` requests now
   audit the calling peer's PID and outcome to `export.log`.
+- Make a stalled export loud. `gently status` leads with an `export_state` row
+  (`idle`, `flowing` or `STALLED: ...`) and `--json` gains `export.state` and
+  `export.oldest_pending_unix_nano`. `gently status --check` prints nothing and
+  exits 0 when export is idle or flowing, and exits 3 with the summary on stderr
+  when it is stalled, for a scheduler you already run.
+- Warn on `SessionStart` when export has been stalled longer than
+  `stale_export_warning_hours` (default 6, `0` disables): the hook prints one
+  `systemMessage` JSON line shown to the user, the only case where the hook
+  writes to stdout.
+- Tell the user what to run when no local query watcher answers a query.
 - Make the turn (one user prompt and everything it caused) a first-class query
   unit so multi-day sessions can be read turn by turn. Capture stamps
   `gently.turn_id` on every span in a turn and `gently.turn_ordinal` on turn

@@ -6,14 +6,21 @@
 //! diagnostics go to `<state_dir>/hook.log`. This is the one deliberate
 //! exception to the repo's let-it-crash rule: internally we still fail fast and
 //! log, but never surface a fault that could disrupt the harness.
+//!
+//! The single documented exception to the silent stdout: on `SessionStart`,
+//! when export has been stalled longer than `stale_export_warning_hours`, the
+//! hook prints exactly one line, a JSON object `{"systemMessage": "..."}`.
+//! Claude Code and Codex both show that text to the user, not the model. Any
+//! failure while working it out is logged and prints nothing.
 
 use crate::config::Config;
+use crate::export_state::{self, ExportState};
 use crate::local_raw::{self, PolicyState};
 use crate::HarnessKind;
 use gently_core::{OtlpRequest, Resource, Span, SpanId, SpanKind, Status, TraceId};
-use gently_harness::{apply, Antigravity, ClaudeCode, Codex, Harness, Parsed, SpanOp};
-use gently_store::{CaptureOutcome, Store, StoreError};
-use std::io::Read;
+use gently_harness::{apply, Antigravity, ClaudeCode, Codex, Harness, Parsed, RequestParent, SpanOp};
+use gently_store::{CaptureOutcome, Store, StoreError, TranscriptCursor};
+use std::io::{Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Run the hook. Never returns an error to the caller; never touches stdout.
@@ -128,11 +135,31 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
         store.capture_record(outcome, now_nanos())?;
         anyhow::bail!("capture requires enabled, trusted encrypted raw policy");
     }
+    // Usage read from transcripts is queued in rows of its own; the cursors
+    // advance only if all of them commit.
+    let usage = match cfg.capture_usage && harness == HarnessKind::Claude {
+        true => read_usage(&store, &value, &parsed),
+        false => UsageRead::default(),
+    };
     // `tmux_pane` is filled from `$TMUX_PANE` inside `Resource::new`; the
     // transcript path rides in from the payload so a pane→session query also
     // yields the exact session file.
     let resource = Resource::new(&parsed.session_id, adapter.name(), &parsed.cwd)
         .with_transcript_path(parsed.transcript_path.as_deref().unwrap_or_default());
+
+    // Usage commits on its own, before the event: a subagent's usage still
+    // sees its open record before SubagentStop closes it, and a failure here
+    // only leaves the cursor where it was, to be read again by a later event.
+    // The event's own transaction never contains usage.
+    if !usage.cursors.is_empty()
+        && store
+            .transaction::<_, anyhow::Error>(|store| {
+                enqueue_usage(store, &cfg, &parsed, &resource, &usage)
+            })
+            .is_err()
+    {
+        tracing::warn!("usage records could not be queued; they will be read again");
+    }
 
     let capturing = prepared_raw.is_some();
     let raw_ref = prepared_raw.as_ref().map(|raw| raw.reference().to_owned());
@@ -190,8 +217,263 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
 
     // Terminal events flush unconditionally so the last spans always ship;
     // other events throttle (skip the spawn if an exporter is already running).
-    maybe_spawn_export(&cfg, is_terminal_event(harness, &parsed.event_name));
+    let event = parsed.event_name.as_str();
+    maybe_spawn_export(&cfg, is_terminal_event(harness, event));
+    // Antigravity parses hook stdout as protojson and rejects Claude/Codex
+    // `systemMessage` envelopes, so keep Antigravity hook stdout strictly empty.
+    if !strict_capture && harness != HarnessKind::Antigravity {
+        if let Some(line) = session_start_warning(&cfg, &store, event) {
+            // A closed stdout must not turn the warning into a hook failure.
+            let _ = writeln!(std::io::stdout(), "{line}");
+        }
+    }
     Ok(receipt)
+}
+
+/// Transcripts an event makes worth reading. Turn and session ends read the
+/// main transcript (flushed before `Stop`) and catch up every subagent
+/// transcript the session already reads, since a subagent's last lines can
+/// land after its own stop. A subagent stop reads its own.
+fn usage_sources(
+    store: &Store,
+    value: &serde_json::Value,
+    parsed: &Parsed,
+) -> anyhow::Result<Vec<(TranscriptCursor, RequestParent)>> {
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| path.starts_with('/') && path.ends_with(".jsonl"))
+            .map(str::to_owned)
+    };
+    let cursor = |path: String, agent_id: Option<String>| -> anyhow::Result<TranscriptCursor> {
+        Ok(store.transcript_cursor(&path)?.unwrap_or(TranscriptCursor {
+            path,
+            agent_id,
+            agent_type: None,
+            file_id: None,
+            offset: 0,
+        }))
+    };
+    let event = value["hook_event_name"].as_str().unwrap_or_default();
+    let mut sources = Vec::new();
+    match event {
+        "Stop" | "StopFailure" | "SessionEnd" if parsed.agent_id.is_none() => {
+            if let Some(path) = field("transcript_path") {
+                sources.push((cursor(path, None)?, RequestParent::Context));
+            }
+            for known in store.agent_transcripts(&parsed.session_id)? {
+                let agent = known.agent_id.clone().unwrap_or_default();
+                sources.push((known, RequestParent::Agent(agent)));
+            }
+        }
+        "SubagentStop" => {
+            let agent = value
+                .get("agent_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty());
+            if let (Some(path), Some(agent)) = (field("agent_transcript_path"), agent) {
+                let mut known = cursor(path, Some(agent.to_owned()))?;
+                if let Some(kind) = value
+                    .get("agent_type")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|kind| !kind.is_empty())
+                {
+                    known.agent_type = Some(kind.to_owned());
+                }
+                sources.push((known, RequestParent::Agent(agent.to_owned())));
+            }
+        }
+        _ => {}
+    }
+    Ok(sources)
+}
+
+/// Usage read for one event: the cursors to store once its rows commit, and
+/// one group of responses per session that reported them.
+#[derive(Default)]
+struct UsageRead {
+    cursors: Vec<TranscriptCursor>,
+    groups: Vec<Parsed>,
+}
+
+/// Read usage from every source, skipping (and logging) any transcript that
+/// cannot be read: a missing usage record must never cost the event itself.
+fn read_usage(store: &Store, value: &serde_json::Value, parsed: &Parsed) -> UsageRead {
+    let sources = match usage_sources(store, value, parsed) {
+        Ok(sources) => sources,
+        Err(_) => {
+            tracing::warn!("transcript cursors unavailable; usage not read for this event");
+            return UsageRead::default();
+        }
+    };
+    let mut read = UsageRead::default();
+    for (cursor, parent) in sources {
+        let batch = match crate::transcript_usage::read(
+            std::path::Path::new(&cursor.path),
+            cursor.offset,
+            cursor.file_id.as_deref(),
+            crate::transcript_usage::LIMITS,
+            &parent,
+        ) {
+            Ok(batch) => batch,
+            Err(_) => {
+                tracing::warn!("a transcript could not be read for usage records");
+                continue;
+            }
+        };
+        group_responses(
+            store,
+            &mut read.groups,
+            parsed,
+            cursor.agent_type.as_deref(),
+            batch.responses,
+        );
+        read.cursors.push(TranscriptCursor {
+            offset: batch.next_offset,
+            file_id: Some(batch.file_id),
+            ..cursor
+        });
+    }
+    read
+}
+
+/// Credit each response to the session its line names, grouped by session.
+fn group_responses(
+    store: &Store,
+    groups: &mut Vec<Parsed>,
+    parsed: &Parsed,
+    agent_type: Option<&str>,
+    responses: Vec<crate::transcript_usage::Response>,
+) {
+    for response in responses {
+        let Credited { owner, op, .. } = credit(store, &parsed.session_id, agent_type, response);
+        match groups.iter_mut().find(|group| group.session_id == owner) {
+            Some(group) => group.ops.push(op),
+            None => groups.push(Parsed {
+                event_name: parsed.event_name.clone(),
+                session_id: owner,
+                cwd: parsed.cwd.clone(),
+                transcript_path: None,
+                turn_id: None,
+                agent_id: None,
+                ops: vec![op],
+            }),
+        }
+    }
+}
+
+/// A transcript response credited to the session that produced it.
+pub(crate) struct Credited {
+    pub owner: String,
+    pub op: SpanOp,
+    /// Copied into this transcript from another session's.
+    pub copied: bool,
+}
+
+/// Credit a response read from `reader`'s transcript to the session its
+/// line names. This session's are assigned to the turn that was running at
+/// the line's own time (a line that predates every known turn gets none) and
+/// keep the reading subagent and its type; another session's (copied into a
+/// fork) attach to that session's root, outside any turn and agent, marked
+/// as a copy.
+pub(crate) fn credit(
+    store: &Store,
+    reader: &str,
+    agent_type: Option<&str>,
+    mut response: crate::transcript_usage::Response,
+) -> Credited {
+    let owner = response
+        .session_id
+        .clone()
+        .unwrap_or_else(|| reader.to_owned());
+    let at = match &response.op {
+        SpanOp::ModelRequest { at_unix_nano, .. } => *at_unix_nano,
+        _ => None,
+    };
+    let copied = owner != reader;
+    match (copied, at) {
+        (false, Some(at)) => match store.turn_at(reader, at) {
+            Ok(Some(turn)) => crate::transcript_usage::stamp_turn(&mut response, &turn),
+            Ok(None) => {}
+            Err(_) => tracing::warn!("turn boundaries unavailable; usage left without a turn"),
+        },
+        (false, None) => {}
+        // The collector records a copy only when nothing is stored for
+        // that response, so it never displaces the original's turn,
+        // parent, agent or resource.
+        (true, _) => {
+            if let SpanOp::ModelRequest { parent, attrs, .. } = &mut response.op {
+                *parent = RequestParent::Context;
+                attrs.push(("gently.usage.copied".into(), "true".into()));
+            }
+        }
+    }
+    if let (
+        SpanOp::ModelRequest {
+            parent: RequestParent::Agent(_),
+            attrs,
+            ..
+        },
+        Some(kind),
+    ) = (&mut response.op, agent_type)
+    {
+        attrs.push(("gently.agent_type".into(), kind.into()));
+    }
+    Credited {
+        owner,
+        op: response.op,
+        copied,
+    }
+}
+
+/// The one-line `systemMessage` JSON for a stalled export, or `None` when the
+/// queue is not stalled.
+fn stalled_warning(state: &ExportState, now: u64, window_secs: u64) -> Option<String> {
+    let loud = match state {
+        ExportState::Stalled { .. } => true,
+        // Only a rejection within the window: old quarantine is for status.
+        ExportState::Rejecting {
+            newest_unix_nano, ..
+        } => !export_state::is_stale(now, *newest_unix_nano, window_secs),
+        ExportState::Idle | ExportState::Flowing => false,
+    };
+    loud.then(|| {
+        serde_json::json!({
+            "systemMessage": format!(
+                "{} \u{2014} run `gently status`",
+                export_state::summary(state, now)
+            )
+        })
+        .to_string()
+    })
+}
+
+/// SessionStart only, and only when the user has not disabled the warning.
+fn session_start_warning(cfg: &Config, store: &Store, event: &str) -> Option<String> {
+    let stale_after_secs = match (event, cfg.stale_export_warning_hours) {
+        ("SessionStart", hours) if hours > 0 => hours.saturating_mul(3600),
+        _ => return None,
+    };
+    let now = now_nanos();
+    match export_state::current(store, now, stale_after_secs) {
+        Ok(state) => stalled_warning(&state, now, stale_after_secs),
+        Err(_) => {
+            tracing::warn!("could not classify export state for the SessionStart warning");
+            None
+        }
+    }
+}
+
+fn advance_cursors(
+    store: &Store,
+    session_id: &str,
+    cursors: &[TranscriptCursor],
+) -> anyhow::Result<()> {
+    for cursor in cursors {
+        store.set_transcript_cursor(session_id, cursor, now_nanos())?;
+    }
+    Ok(())
 }
 
 /// Classify a failed encrypted transaction. First match wins. The label commits
@@ -250,25 +532,9 @@ fn enqueue_event(
             store.raw_object_put_chunked(chunks, manifest)?;
         }
     }
-    // One durable envelope per hook commits with ciphertext and lifecycle state.
-    if !spans.is_empty() {
-        let mut req = OtlpRequest::single(resource, spans);
-        for (key, value) in [
-            ("gently.tenant_id", &cfg.tenant_id),
-            ("gently.device_id", &cfg.device_id),
-        ] {
-            req.resource_spans[0]
-                .resource
-                .attributes
-                .push(gently_core::otlp::KeyValue {
-                    key: key.into(),
-                    value: gently_core::otlp::AnyValue {
-                        string_value: Some(value.clone()),
-                        int_value: None,
-                    },
-                });
-        }
-        store.outbox_enqueue(&serde_json::to_string(&req)?)?;
+    // An event's rows commit together with its ciphertext and lifecycle state.
+    for row in rows(vec![spans], |spans| envelope(cfg, resource, spans))? {
+        store.outbox_enqueue(&row)?;
     }
     Ok(resolved_turn_id)
 }
@@ -284,16 +550,106 @@ fn resolved_turn_id(parsed: &Parsed, spans: &[Span]) -> Option<String> {
     })
 }
 
-/// True when every op is an instant marker: its span is already the whole
-/// observation, so a `hook:` receipt would duplicate it. Lifecycle ops (tool,
-/// turn, session, agent) update aggregates whose attrs a later event replaces,
-/// so those keep their receipt.
+/// Queue usage read for an event, with its cursors, in rows of its own.
+/// Another session's responses carry that session's resource.
+fn enqueue_usage(
+    store: &Store,
+    cfg: &Config,
+    parsed: &Parsed,
+    resource: &Resource,
+    usage: &UsageRead,
+) -> anyhow::Result<()> {
+    let now = now_nanos();
+    for group in &usage.groups {
+        let spans = apply(store, group, now)?;
+        let resource = match group.session_id == parsed.session_id {
+            true => resource.clone(),
+            false => Resource::new(&group.session_id, "claude-code", &group.cwd),
+        };
+        for row in rows(vec![spans], |spans| envelope(cfg, &resource, spans))? {
+            store.outbox_enqueue(&row)?;
+        }
+    }
+    advance_cursors(store, &parsed.session_id, &usage.cursors)
+}
+
+/// Collector limits per request (worker `MAX_INGEST_SPANS` and
+/// `MAX_REQUEST_BYTES`, 1 MiB) with room for the exporter to coalesce. The
+/// exporter can split a batch down to one row but never a row itself, so every
+/// row must be acceptable alone.
+const ROW_MAX_SPANS: usize = 32;
+const ROW_MAX_BYTES: usize = 768 * 1024;
+
+/// Serialized outbox rows for groups of spans. A group never shares a row with
+/// another, so one group's volume cannot cost another group its delivery; each
+/// row stays within the collector's span and byte limits. A single span larger
+/// than the byte limit still gets a row of its own.
+pub(crate) fn rows(
+    groups: Vec<Vec<Span>>,
+    envelope: impl Fn(Vec<Span>) -> OtlpRequest,
+) -> anyhow::Result<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut pending: Vec<Vec<Span>> = groups
+        .into_iter()
+        .flat_map(|group| {
+            group
+                .chunks(ROW_MAX_SPANS)
+                .map(<[Span]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .rev()
+        .collect();
+    while let Some(chunk) = pending.pop() {
+        let row = serde_json::to_string(&envelope(chunk.clone()))?;
+        match (row.len() > ROW_MAX_BYTES, chunk.len()) {
+            (true, len) if len > 1 => {
+                let (head, tail) = chunk.split_at(len / 2);
+                pending.push(tail.to_vec());
+                pending.push(head.to_vec());
+            }
+            _ => rows.push(row),
+        }
+    }
+    Ok(rows)
+}
+
+pub(crate) fn envelope(cfg: &Config, resource: &Resource, spans: Vec<Span>) -> OtlpRequest {
+    let mut req = OtlpRequest::single(resource, spans);
+    for (key, value) in [
+        ("gently.tenant_id", &cfg.tenant_id),
+        ("gently.device_id", &cfg.device_id),
+    ] {
+        req.resource_spans[0]
+            .resource
+            .attributes
+            .push(gently_core::otlp::KeyValue {
+                key: key.into(),
+                value: gently_core::otlp::AnyValue {
+                    string_value: Some(value.clone()),
+                    int_value: None,
+                },
+            });
+    }
+    req
+}
+
+/// True when the event is an instant marker: its span is already the whole
+/// observation, so a `hook:` receipt would duplicate it. A marker may also
+/// settle invocations it answered; those close their own spans. Lifecycle ops
+/// (tool, turn, session, agent) update aggregates whose attrs a later event
+/// replaces, so those keep their receipt.
 fn is_point_event(parsed: &Parsed) -> bool {
-    !parsed.ops.is_empty()
+    let marker = |op: &SpanOp| {
+        matches!(
+            op,
+            SpanOp::Mark { .. } | SpanOp::MarkContext { .. } | SpanOp::ModelRequest { .. }
+        )
+    };
+    parsed.ops.iter().any(marker)
         && parsed
             .ops
             .iter()
-            .all(|op| matches!(op, SpanOp::Mark { .. } | SpanOp::MarkContext { .. }))
+            .all(|op| marker(op) || matches!(op, SpanOp::SettleTools { .. }))
 }
 
 /// Receipt-only attrs, moved onto the point spans themselves.
@@ -305,7 +661,10 @@ fn fold_payload_attrs(
     let bytes = serde_json::to_vec(value)?.len().to_string();
     let mut folded = parsed.clone();
     for op in &mut folded.ops {
-        let (SpanOp::Mark { attrs, .. } | SpanOp::MarkContext { attrs, .. }) = op else {
+        let (SpanOp::Mark { attrs, .. }
+        | SpanOp::MarkContext { attrs, .. }
+        | SpanOp::ModelRequest { attrs, .. }) = op
+        else {
             continue;
         };
         attrs.push(("gently.hook_payload.bytes".into(), bytes.clone()));
@@ -342,7 +701,12 @@ fn hook_receipt(
     // Retain queryable event metadata even when a later lifecycle update
     // replaces the aggregate's attrs (for example, resume cache estimates).
     // Correlation keys stay namespaced so receipts never enter tool rollups.
-    for op in &parsed.ops {
+    // Records read or settled alongside the event are not its metadata.
+    let observed = parsed
+        .ops
+        .iter()
+        .filter(|op| !matches!(op, SpanOp::ModelRequest { .. } | SpanOp::SettleTools { .. }));
+    for op in observed {
         if let SpanOp::OpenTool {
             tool_use_id: Some(id),
             ..
@@ -352,7 +716,11 @@ fn hook_receipt(
             ..
         } = op
         {
-            if !id.is_empty() && !attrs.iter().any(|(existing, _)| existing == "gently.hook.tool_use_id") {
+            if !id.is_empty()
+                && !attrs
+                    .iter()
+                    .any(|(existing, _)| existing == "gently.hook.tool_use_id")
+            {
                 attrs.push(("gently.hook.tool_use_id".into(), id.clone()));
             }
         }
@@ -400,6 +768,7 @@ fn is_terminal_event(harness: HarnessKind, event: &str) -> bool {
         HarnessKind::Claude => matches!(event, "Stop" | "StopFailure" | "SessionEnd"),
         HarnessKind::Codex => matches!(event, "Stop" | "Interrupt" | "SessionEnd"),
         HarnessKind::Antigravity => matches!(event, "Stop"),
+        // PostModelRequest is frequent and async; it waits for the next flush.
     }
 }
 
@@ -419,7 +788,7 @@ fn now_nanos() -> u64 {
 /// exporter drains in a loop until the outbox is empty and will pick up the row
 /// we just enqueued. `force` (terminal events) always spawns so the final flush
 /// is guaranteed even if the previous exporter had already moved past our row.
-fn maybe_spawn_export(cfg: &Config, force: bool) {
+pub(crate) fn maybe_spawn_export(cfg: &Config, force: bool) {
     // Desktop hooks often have no token. They queue for the persistent watcher
     // without repeated failed exporter processes or biometric prompts.
     if cfg.token.is_empty() || cfg.collector_url.is_empty() {
@@ -481,6 +850,89 @@ fn spawn_detached_export() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subagent_keeps_its_own_responses_and_not_copies_of_another_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        store.record_turn_start("s", "turn-1", 10).unwrap();
+        let line = |session: &str| {
+            serde_json::json!({"type": "assistant", "sessionId": session,
+                "timestamp": "1970-01-01T00:00:01Z",
+                "message": {"id": "msg_1", "model": "model-a", "usage": {"input_tokens": 1}}})
+        };
+        let attrs = |credited: &Credited| credited.op.observation_attrs().clone();
+        let agent = RequestParent::Agent("a1".into());
+        let read = |session: &str| {
+            let (_, response) = crate::transcript_usage::usage_op(&line(session), &agent).unwrap();
+            credit(&store, "s", Some("Explore"), response)
+        };
+        let own = read("s");
+        assert!(!own.copied);
+        assert!(
+            matches!(&own.op, SpanOp::ModelRequest { parent: RequestParent::Agent(a), .. } if a == "a1")
+        );
+        assert!(attrs(&own).contains(&("gently.agent_type".into(), "Explore".into())));
+        assert!(attrs(&own).contains(&("gently.turn_id".into(), "turn-1".into())));
+        let copy = read("other");
+        assert!(copy.copied);
+        assert_eq!(copy.owner, "other");
+        assert!(matches!(
+            &copy.op,
+            SpanOp::ModelRequest {
+                parent: RequestParent::Context,
+                ..
+            }
+        ));
+        let copied = attrs(&copy);
+        assert!(copied.contains(&("gently.usage.copied".into(), "true".into())));
+        assert!(!copied
+            .iter()
+            .any(|(k, _)| k == "gently.agent_type" || k == "gently.turn_id"));
+    }
+
+    fn span(n: usize, attr_bytes: usize) -> Span {
+        Span {
+            trace_id: TraceId::from_session("s"),
+            span_id: SpanId::derive("s", &format!("k{n}")),
+            parent_span_id: None,
+            name: format!("s{n}"),
+            kind: SpanKind::Internal,
+            start_unix_nano: 1,
+            end_unix_nano: 1,
+            status: Status::Unset,
+            attributes: vec![("gently.synthetic".into(), "x".repeat(attr_bytes))],
+        }
+    }
+
+    #[test]
+    fn rows_keep_groups_apart_and_respect_span_and_byte_limits() {
+        let resource = Resource::new("s", "codex", "/w");
+        let wrap = |spans: Vec<Span>| OtlpRequest::single(&resource, spans);
+        let small: Vec<Span> = (0..70).map(|n| span(n, 10)).collect();
+        let large: Vec<Span> = (100..104).map(|n| span(n, 300 * 1024)).collect();
+        let lone: Vec<Span> = vec![span(200, 10)];
+        let rows = rows(vec![small, large, lone], wrap).unwrap();
+        let counts: Vec<usize> = rows
+            .iter()
+            .map(|row| {
+                serde_json::from_str::<OtlpRequest>(row)
+                    .unwrap()
+                    .span_count()
+            })
+            .collect();
+        assert_eq!(counts, [32, 32, 6, 2, 2, 1]);
+        assert!(rows.iter().all(|row| row.len() <= ROW_MAX_BYTES));
+        // One oversized span is still queued, alone.
+        let huge = rows_for(vec![vec![span(300, ROW_MAX_BYTES)]]);
+        assert_eq!(huge.len(), 1);
+        assert!(rows_for(vec![vec![]]).is_empty());
+    }
+
+    fn rows_for(groups: Vec<Vec<Span>>) -> Vec<String> {
+        let resource = Resource::new("s", "codex", "/w");
+        rows(groups, |spans| OtlpRequest::single(&resource, spans)).unwrap()
+    }
 
     #[test]
     fn fallback_outcome_priority_is_store_then_size_then_policy_then_sealing() {

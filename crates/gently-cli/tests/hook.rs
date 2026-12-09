@@ -1057,3 +1057,992 @@ fn antigravity_hooks_capture_lifecycle_receipts_and_encrypted_raw_with_empty_std
         }
     }
 }
+
+/// Every span queued in the outbox, flattened from its OTLP envelopes.
+fn queued_spans(state: &Path) -> Vec<serde_json::Value> {
+    let store = Store::open(&runtime(state).join("state.db")).unwrap();
+    store
+        .outbox_take_batch(1_000)
+        .unwrap()
+        .into_iter()
+        .flat_map(|(_, body)| {
+            let envelope: serde_json::Value = serde_json::from_str(&body).unwrap();
+            envelope["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect()
+}
+
+fn span_attr<'a>(span: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    span["attributes"]
+        .as_array()?
+        .iter()
+        .find(|a| a["key"] == key)?["value"]["stringValue"]
+        .as_str()
+}
+
+#[test]
+fn a_permission_refused_call_closes_with_error_through_its_batch_and_seals_nothing_new() {
+    // Claude Code 2.1.332 sequence for a call whose permission prompt is
+    // refused: PreToolUse, PermissionRequest (no tool_use_id), PostToolBatch
+    // listing the call, Stop. No PostToolUse or PostToolUseFailure follows.
+    let dir = tempfile::tempdir().unwrap();
+    enrollment(dir.path());
+    let common =
+        r#""session_id":"refused","prompt_id":"p1","cwd":"/w","permission_mode":"default""#;
+    for payload in [
+        format!(
+            r#"{{"hook_event_name":"PreToolUse",{common},"tool_name":"Bash","tool_use_id":"tu_refused","tool_input":{{"command":"synthetic"}}}}"#
+        ),
+        format!(
+            r#"{{"hook_event_name":"PermissionRequest",{common},"tool_name":"Bash","tool_input":{{"command":"synthetic"}}}}"#
+        ),
+        format!(
+            r#"{{"hook_event_name":"PostToolBatch",{common},"tool_calls":[{{"tool_name":"Bash","tool_use_id":"tu_refused","tool_input":{{}},"tool_response":"synthetic refusal text"}}]}}"#
+        ),
+        format!(
+            r#"{{"hook_event_name":"Stop",{common},"stop_hook_active":false,"background_tasks":[],"session_crons":[]}}"#
+        ),
+    ] {
+        run_hook_capture(dir.path(), &payload, true);
+    }
+    let spans = queued_spans(dir.path());
+    let tool: Vec<_> = spans
+        .iter()
+        .filter(|s| s["name"] == "Bash" && s["kind"] == 3)
+        .collect();
+    assert_eq!(tool.len(), 2, "provisional open, then the batch close");
+    assert_eq!(tool[0]["spanId"], tool[1]["spanId"]);
+    let closed = tool[1];
+    assert_eq!(closed["status"]["code"], 2, "{closed}");
+    assert_eq!(span_attr(closed, "gently.error_type"), Some("not_executed"));
+    assert_eq!(span_attr(closed, "gently.tool_state"), Some("closed"));
+    assert_eq!(span_attr(closed, "gently.turn_id"), Some("p1"));
+    let batch = spans.iter().find(|s| s["name"] == "PostToolBatch").unwrap();
+    assert!(span_attr(batch, "gently.hook_payload.bytes").is_some());
+    assert!(
+        spans.iter().all(|s| s["name"] != "hook:PostToolBatch"),
+        "a batch stays a point event with no separate receipt"
+    );
+    assert!(!spans
+        .iter()
+        .any(|s| s.to_string().contains("synthetic refusal text")));
+}
+
+fn run_hook_harness(state_dir: &Path, harness: &str, payload: &str) {
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["hook", "--harness", harness])
+        .env("GENTLY_STATE_DIR", state_dir)
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .env_remove("GENTLY_TOKEN")
+        .env("GENTLY_CAPTURE_RAW_VALUES", "0")
+        .write_stdin(payload)
+        .assert()
+        .success()
+        .stdout(predicates::str::is_empty());
+}
+
+#[test]
+fn a_codex_call_without_a_result_hook_is_an_error_when_its_turn_stops() {
+    // Codex 0.172.0 runs PostToolUse only after a handler succeeds, so a
+    // failed apply_patch reports nothing between PreToolUse and Stop.
+    let dir = tempfile::tempdir().unwrap();
+    let common = r#""session_id":"codex-s","turn_id":"t1","cwd":"/w","transcript_path":null,"model":"m","permission_mode":"default""#;
+    for payload in [
+        format!(
+            r#"{{"hook_event_name":"PreToolUse",{common},"tool_name":"apply_patch","tool_input":{{"command":"synthetic"}},"tool_use_id":"call_fail"}}"#
+        ),
+        format!(
+            r#"{{"hook_event_name":"PreToolUse",{common},"tool_name":"Bash","tool_input":{{"command":"synthetic"}},"tool_use_id":"call_ok"}}"#
+        ),
+        format!(
+            r#"{{"hook_event_name":"PostToolUse",{common},"tool_name":"Bash","tool_input":{{"command":"synthetic"}},"tool_response":"synthetic output","tool_use_id":"call_ok"}}"#
+        ),
+        format!(
+            r#"{{"hook_event_name":"Stop",{common},"stop_hook_active":false,"last_assistant_message":null}}"#
+        ),
+    ] {
+        run_hook_harness(dir.path(), "codex", &payload);
+    }
+    let spans = queued_spans(dir.path());
+    let last = |name: &str| {
+        spans
+            .iter()
+            .rfind(|s| s["name"] == name && s["kind"] == 3)
+            .unwrap()
+            .clone()
+    };
+    let failed = last("apply_patch");
+    assert_eq!(failed["status"]["code"], 2, "{failed}");
+    assert_eq!(span_attr(&failed, "gently.error_type"), Some("no_result"));
+    assert_eq!(span_attr(&failed, "gently.turn_id"), Some("t1"));
+    let ok = last("Bash");
+    assert!(ok["status"]["code"].as_u64().unwrap_or(0) != 2, "{ok}");
+}
+
+#[test]
+fn a_subagent_stop_that_never_started_adds_no_agent_span() {
+    // Claude fires SubagentStop for internal loops that had no SubagentStart
+    // and ran no tools; such an event is kept only as its receipt.
+    let dir = tempfile::tempdir().unwrap();
+    run_hook_harness(
+        dir.path(),
+        "claude",
+        r#"{"hook_event_name":"SubagentStop","session_id":"phantom","prompt_id":"p1","cwd":"/w","agent_id":"a0000000000000001","agent_type":"","stop_hook_active":false,"last_assistant_message":"synthetic","background_tasks":[],"session_crons":[]}"#,
+    );
+    let spans = queued_spans(dir.path());
+    assert!(
+        spans
+            .iter()
+            .all(|s| !s["name"].as_str().unwrap().starts_with("agent:")),
+        "{spans:?}"
+    );
+    assert!(spans.iter().any(|s| s["name"] == "hook:SubagentStop"));
+}
+
+#[test]
+fn a_codex_model_response_becomes_one_usage_span_in_its_turn() {
+    // Codex 0.172.0 PostModelRequest input; values invented. Reported twice
+    // (a retried hook) it must still be one span.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = r#"{"kind":"sampling","request_id":"req-9","attempt_number":1,"session_id":"codex-u","thread_id":"codex-u","turn_id":"t1","cwd":"/w","transcript_path":null,"model":"gpt-test","hook_event_name":"PostModelRequest","status":"completed","error":null,"response_id":"resp-9","token_usage":{"input_tokens":500,"cached_input_tokens":400,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":520}}"#;
+    run_hook_harness(dir.path(), "codex", payload);
+    run_hook_harness(dir.path(), "codex", payload);
+    let spans = queued_spans(dir.path());
+    let requests: Vec<_> = spans
+        .iter()
+        .filter(|s| s["name"] == "model_request")
+        .collect();
+    assert_eq!(requests.len(), 2, "two reports");
+    assert_eq!(requests[0]["spanId"], requests[1]["spanId"], "one span id");
+    let request = requests[0];
+    assert_eq!(request["status"]["code"], 1);
+    assert_eq!(span_attr(request, "gently.usage.output_tokens"), Some("20"));
+    assert_eq!(
+        span_attr(request, "gently.usage.cached_input_tokens"),
+        Some("400")
+    );
+    assert_eq!(span_attr(request, "gently.model"), Some("gpt-test"));
+    assert_eq!(span_attr(request, "gently.turn_id"), Some("t1"));
+    assert!(span_attr(request, "gently.hook_payload.bytes").is_some());
+    assert!(spans.iter().all(|s| s["name"] != "hook:PostModelRequest"));
+    let turn = spans
+        .iter()
+        .find(|s| s["name"] == "turn:1")
+        .expect("inferred turn");
+    assert_eq!(request["parentSpanId"], turn["spanId"]);
+    assert!(
+        span_attr(request, "gently.tool_name").is_none(),
+        "not a tool execution"
+    );
+}
+
+fn transcript_line(id: &str, output: u64) -> String {
+    // Claude Code 2.1.332 assistant line shape; values invented.
+    serde_json::json!({
+        "type": "assistant", "isSidechain": false, "timestamp": "2026-11-30T12:00:00.000Z",
+        "requestId": "req_x", "sessionId": "usage-s", "uuid": format!("u-{id}-{output}"),
+        "message": {"model": "claude-test-1", "id": id, "role": "assistant",
+            "content": [{"type": "text", "text": "synthetic private reply"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": output,
+                "cache_read_input_tokens": 100, "cache_creation_input_tokens": 50,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 50}}}
+    })
+    .to_string()
+}
+
+fn run_claude_usage(state: &Path, payload: &str, capture_usage: bool) {
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["hook", "--harness", "claude"])
+        .env("GENTLY_STATE_DIR", state)
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .env_remove("GENTLY_TOKEN")
+        .env("GENTLY_CAPTURE_RAW_VALUES", "0")
+        .env(
+            "GENTLY_CAPTURE_USAGE",
+            if capture_usage { "1" } else { "0" },
+        )
+        .write_stdin(payload)
+        .assert()
+        .success()
+        .stdout(predicates::str::is_empty());
+}
+
+fn usage_spans(state: &Path) -> Vec<serde_json::Value> {
+    queued_spans(state)
+        .into_iter()
+        .filter(|s| s["name"] == "model_request")
+        .collect()
+}
+
+#[test]
+fn claude_usage_is_read_once_per_message_from_the_transcripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let main = dir.path().join("main.jsonl");
+    let child = dir.path().join("agent-a1.jsonl");
+    std::fs::write(
+        &main,
+        format!(
+            "{}\n{}\n{}\n",
+            transcript_line("msg_1", 10),
+            transcript_line("msg_1", 40),
+            transcript_line("msg_2", 7)
+        ),
+    )
+    .unwrap();
+    let stop = |path: &Path| {
+        format!(
+            r#"{{"hook_event_name":"Stop","session_id":"usage-s","prompt_id":"p1","cwd":"/w","transcript_path":"{}","stop_hook_active":false}}"#,
+            path.display()
+        )
+    };
+    run_claude_usage(&state, &stop(&main), true);
+    let first = usage_spans(&state);
+    assert_eq!(first.len(), 2, "one span per message id");
+    let msg1 = first
+        .iter()
+        .find(|s| span_attr(s, "gently.message.id") == Some("msg_1"))
+        .unwrap();
+    assert_eq!(span_attr(msg1, "gently.usage.output_tokens"), Some("40"));
+    assert_eq!(span_attr(msg1, "gently.model"), Some("claude-test-1"));
+    assert_eq!(msg1["startTimeUnixNano"], "1796040000000000000");
+    let receipt = queued_spans(&state)
+        .into_iter()
+        .find(|s| s["name"] == "hook:Stop")
+        .unwrap();
+    assert!(span_attr(&receipt, "gently.usage.output_tokens").is_none());
+    assert!(!queued_spans(&state)
+        .iter()
+        .any(|s| s.to_string().contains("synthetic private reply")));
+
+    // Nothing new: nothing re-emitted.
+    let store_path = runtime(&state).join("state.db");
+    let drain = || {
+        let store = Store::open(&store_path).unwrap();
+        let ids: Vec<_> = store
+            .outbox_take_batch(1_000)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        store.outbox_delete(&ids).unwrap();
+    };
+    drain();
+    run_claude_usage(&state, &stop(&main), true);
+    assert!(usage_spans(&state).is_empty());
+
+    // A subagent's transcript is read at its stop, in the child's scope, and
+    // caught up at the next main Stop.
+    drain();
+    std::fs::write(&child, format!("{}\n", transcript_line("msg_c1", 5))).unwrap();
+    run_claude_usage(
+        &state,
+        r#"{"hook_event_name":"SubagentStart","session_id":"usage-s","prompt_id":"p1","agent_id":"a1","agent_type":"Explore"}"#,
+        true,
+    );
+    run_claude_usage(
+        &state,
+        &format!(
+            r#"{{"hook_event_name":"SubagentStop","session_id":"usage-s","prompt_id":"p1","agent_id":"a1","agent_type":"Explore","agent_transcript_path":"{}","stop_hook_active":false}}"#,
+            child.display()
+        ),
+        true,
+    );
+    let child_spans = usage_spans(&state);
+    assert_eq!(child_spans.len(), 1);
+    let agent = queued_spans(&state)
+        .into_iter()
+        .rfind(|s| s["name"] == "agent:a1")
+        .unwrap();
+    assert_eq!(child_spans[0]["parentSpanId"], agent["spanId"]);
+    assert_eq!(span_attr(&child_spans[0], "gently.agent_id"), Some("a1"));
+    assert_eq!(
+        span_attr(&child_spans[0], "gently.agent_type"),
+        Some("Explore")
+    );
+    drain();
+    let mut grown = std::fs::read_to_string(&child).unwrap();
+    grown.push_str(&format!("{}\n", transcript_line("msg_c2", 6)));
+    std::fs::write(&child, grown).unwrap();
+    run_claude_usage(&state, &stop(&main), true);
+    let caught_up = usage_spans(&state);
+    assert_eq!(caught_up.len(), 1);
+    assert_eq!(
+        span_attr(&caught_up[0], "gently.message.id"),
+        Some("msg_c2")
+    );
+    // Caught up after the agent closed: its id, not its type.
+    assert_eq!(span_attr(&caught_up[0], "gently.agent_id"), Some("a1"));
+}
+
+#[test]
+fn usage_capture_can_be_switched_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.jsonl");
+    std::fs::write(&main, format!("{}\n", transcript_line("msg_1", 1))).unwrap();
+    run_claude_usage(
+        &dir.path().join("state"),
+        &format!(
+            r#"{{"hook_event_name":"Stop","session_id":"off","transcript_path":"{}"}}"#,
+            main.display()
+        ),
+        false,
+    );
+    assert!(usage_spans(&dir.path().join("state")).is_empty());
+}
+
+/// A worker limit read from its own source, so this test follows the worker.
+fn worker_limit(file: &str, name: &str) -> usize {
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../worker/src")
+            .join(file),
+    )
+    .unwrap();
+    let line = source
+        .lines()
+        .find(|line| line.contains(&format!("{name} = ")))
+        .unwrap();
+    let expr = line.split('=').nth(1).unwrap().trim().trim_end_matches(';');
+    expr.split('*')
+        .map(|n| n.trim().parse::<usize>().unwrap())
+        .product()
+}
+
+/// Every queued row must be accepted by the worker on its own: the exporter
+/// can split a batch down to one row, never below.
+fn assert_rows_fit_the_worker(state: &Path) -> usize {
+    let max_spans = worker_limit("otlp.ts", "MAX_INGEST_SPANS");
+    let max_bytes = worker_limit("http.ts", "MAX_REQUEST_BYTES");
+    let store = Store::open(&runtime(state).join("state.db")).unwrap();
+    let rows = store.outbox_take_batch(100_000).unwrap();
+    for (_, body) in &rows {
+        let envelope: serde_json::Value = serde_json::from_str(body).unwrap();
+        let spans = envelope["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert!(
+            spans <= max_spans,
+            "row of {spans} spans exceeds {max_spans}"
+        );
+        assert!(body.len() < max_bytes, "row of {} bytes", body.len());
+    }
+    rows.len()
+}
+
+#[test]
+fn a_session_end_settling_many_calls_queues_rows_the_worker_accepts() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = r#""session_id":"many","cwd":"/w","transcript_path":null,"model":"m","permission_mode":"default""#;
+    for call in 0..40 {
+        run_hook_harness(
+            dir.path(),
+            "codex",
+            &format!(
+                r#"{{"hook_event_name":"PreToolUse",{common},"turn_id":"t{}","tool_name":"apply_patch","tool_input":{{}},"tool_use_id":"call_{call}"}}"#,
+                call / 3
+            ),
+        );
+    }
+    run_hook_harness(
+        dir.path(),
+        "codex",
+        &format!(r#"{{"hook_event_name":"SessionEnd",{common},"reason":"other"}}"#),
+    );
+    let settled = queued_spans(dir.path())
+        .into_iter()
+        .filter(|s| s["kind"] == 3 && span_attr(s, "gently.settled_by") == Some("SessionEnd"))
+        .count();
+    assert_eq!(settled, 40, "settled spans");
+    let receipt = queued_spans(dir.path())
+        .into_iter()
+        .find(|s| s["name"] == "hook:SessionEnd")
+        .unwrap();
+    assert!(
+        span_attr(&receipt, "gently.settled_by").is_none(),
+        "{receipt}"
+    );
+    assert!(queued_spans(dir.path())
+        .iter()
+        .any(|s| s["name"] == "session" && s["status"]["code"] == 1));
+    assert_rows_fit_the_worker(dir.path());
+}
+
+fn session_line(session: &str, id: &str, output: u64) -> String {
+    transcript_line(id, output).replace(
+        r#""sessionId":"usage-s""#,
+        &format!(r#""sessionId":"{session}""#),
+    )
+}
+
+fn claude_stop(session: &str, path: &Path) -> String {
+    format!(
+        r#"{{"hook_event_name":"Stop","session_id":"{session}","prompt_id":"p-{session}","cwd":"/w","transcript_path":"{}","stop_hook_active":false}}"#,
+        path.display()
+    )
+}
+
+fn all_usage(state: &Path) -> Vec<serde_json::Value> {
+    let store = Store::open(&runtime(state).join("state.db")).unwrap();
+    store
+        .outbox_take_batch(100_000)
+        .unwrap()
+        .into_iter()
+        .flat_map(|(_, body)| {
+            let envelope: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let session = envelope["resourceSpans"][0]["resource"]["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["key"] == "gently.session_id")
+                .map(|a| a["value"]["stringValue"].clone())
+                .unwrap();
+            envelope["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["name"] == "model_request")
+                .map(|s| {
+                    let mut s = s.clone();
+                    s["resourceSession"] = session.clone();
+                    s
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn a_long_turn_keeps_its_own_row_and_queues_usage_in_accepted_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let main = dir.path().join("long.jsonl");
+    let lines: String = (0..45)
+        .map(|n| format!("{}\n", session_line("long", &format!("msg_{n}"), n)))
+        .collect();
+    std::fs::write(&main, lines).unwrap();
+    run_claude_usage(&state, &claude_stop("long", &main), true);
+    let rows = assert_rows_fit_the_worker(&state);
+    assert!(rows >= 3, "event row plus usage rows: {rows}");
+    run_claude_usage(&state, &claude_stop("long", &main), true);
+}
+
+#[test]
+fn a_forked_transcript_does_not_count_its_copied_responses_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let a = dir.path().join("a.jsonl");
+    let b = dir.path().join("b.jsonl");
+    let copied = format!(
+        "{}\n{}\n",
+        session_line("sess-a", "msg_1", 100),
+        session_line("sess-a", "msg_2", 50)
+    );
+    std::fs::write(&a, &copied).unwrap();
+    std::fs::write(
+        &b,
+        format!("{copied}{}\n", session_line("sess-b", "msg_3", 7)),
+    )
+    .unwrap();
+    run_claude_usage(&state, &claude_stop("sess-a", &a), true);
+    run_claude_usage(&state, &claude_stop("sess-b", &b), true);
+    let usage = all_usage(&state);
+    let mut ids: Vec<_> = usage
+        .iter()
+        .map(|s| s["spanId"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "one span per response: {usage:?}");
+    for span in &usage {
+        let owner = if span_attr(span, "gently.message.id") == Some("msg_3") {
+            "sess-b"
+        } else {
+            "sess-a"
+        };
+        assert_eq!(
+            span["resourceSession"], owner,
+            "credited to the line's own session"
+        );
+        if span_attr(span, "gently.usage.copied").is_some() {
+            assert_eq!(
+                span["resourceSession"], "sess-a",
+                "only lines B copied from A"
+            );
+        }
+    }
+    let copies = usage
+        .iter()
+        .filter(|s| span_attr(s, "gently.usage.copied") == Some("true"))
+        .count();
+    assert_eq!(copies, 2, "B re-reads A's two responses as copies");
+}
+
+#[test]
+fn a_fork_of_an_uncaptured_session_still_records_its_copied_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let b = dir.path().join("b.jsonl");
+    std::fs::write(
+        &b,
+        format!(
+            "{}\n{}\n",
+            session_line("never-seen", "msg_old", 9),
+            session_line("sess-b", "msg_new", 1)
+        ),
+    )
+    .unwrap();
+    run_claude_usage(&state, &claude_stop("sess-b", &b), true);
+    let usage = all_usage(&state);
+    assert_eq!(usage.len(), 2);
+    let old = usage
+        .iter()
+        .find(|s| span_attr(s, "gently.message.id") == Some("msg_old"))
+        .unwrap();
+    assert_eq!(old["resourceSession"], "never-seen");
+    assert!(
+        span_attr(old, "gently.turn_id").is_none(),
+        "not this session's turn"
+    );
+    assert_eq!(span_attr(old, "gently.usage.copied"), Some("true"));
+}
+
+#[test]
+fn a_replaced_transcript_is_read_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let path = dir.path().join("t.jsonl");
+    std::fs::write(&path, format!("{}\n", session_line("rep", "msg_1", 1))).unwrap();
+    run_claude_usage(&state, &claude_stop("rep", &path), true);
+    all_usage(&state);
+    let store = Store::open(&runtime(&state).join("state.db")).unwrap();
+    let ids: Vec<_> = store
+        .outbox_take_batch(1000)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    store.outbox_delete(&ids).unwrap();
+    // A different file of at least the old length at the same path.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            session_line("rep", "msg_2", 2),
+            session_line("rep", "msg_3", 3)
+        ),
+    )
+    .unwrap();
+    run_claude_usage(&state, &claude_stop("rep", &path), true);
+    let usage = all_usage(&state);
+    let mut got: Vec<_> = usage
+        .iter()
+        .filter_map(|s| span_attr(s, "gently.message.id").map(str::to_string))
+        .collect();
+    got.sort();
+    assert_eq!(got, ["msg_2", "msg_3"]);
+}
+
+#[test]
+fn upgrade_catch_up_of_a_long_transcript_is_bounded_per_event_and_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let path = dir.path().join("old.jsonl");
+    let lines: String = (0..1_200)
+        .map(|n| format!("{}\n", session_line("old", &format!("msg_{n}"), 1)))
+        .collect();
+    std::fs::write(&path, lines).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..10 {
+        run_claude_usage(&state, &claude_stop("old", &path), true);
+        let rows_before = {
+            let store = Store::open(&runtime(&state).join("state.db")).unwrap();
+            store.outbox_len().unwrap()
+        };
+        assert!(
+            rows_before <= 20,
+            "one event queues a bounded number of rows: {rows_before}"
+        );
+        for span in all_usage(&state) {
+            seen.insert(span_attr(&span, "gently.message.id").unwrap().to_string());
+        }
+        let store = Store::open(&runtime(&state).join("state.db")).unwrap();
+        let ids: Vec<_> = store
+            .outbox_take_batch(100_000)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        store.outbox_delete(&ids).unwrap();
+    }
+    assert_eq!(seen.len(), 1_200);
+}
+
+fn run_claude_capture(state: &Path, payload: &str, raw: bool) {
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["hook", "--harness", "claude"])
+        .env("GENTLY_STATE_DIR", state)
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .env_remove("GENTLY_TOKEN")
+        .env("GENTLY_CAPTURE_RAW_VALUES", if raw { "1" } else { "0" })
+        .env("GENTLY_RAW_MANIFEST", state.join("manifest.json"))
+        .env("GENTLY_RAW_TRUST", state.join("trust.json"))
+        .env_remove("GENTLY_RAW_IDENTITY")
+        .env("GENTLY_CAPTURE_USAGE", "1")
+        .write_stdin(payload)
+        .assert()
+        .success()
+        .stdout(predicates::str::is_empty());
+}
+
+#[test]
+fn a_usage_failure_never_costs_the_event_that_triggered_it() {
+    for raw in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        if raw {
+            enrollment(state);
+        }
+        let main = dir.path().join("t.jsonl");
+        std::fs::write(&main, format!("{}\n", session_line("fails", "msg_1", 1))).unwrap();
+        // A first event creates the store; then usage bookkeeping breaks.
+        run_claude_capture(
+            state,
+            r#"{"hook_event_name":"SessionStart","session_id":"fails","cwd":"/w"}"#,
+            raw,
+        );
+        rusqlite::Connection::open(runtime(state).join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER broken_usage BEFORE INSERT ON transcript_cursors
+                 BEGIN SELECT RAISE(ABORT, 'synthetic store failure'); END;",
+            )
+            .unwrap();
+        run_claude_capture(state, &claude_stop("fails", &main), raw);
+        let spans = queued_spans(state);
+        assert!(
+            spans.iter().any(|s| s["name"] == "hook:Stop"),
+            "raw={raw}: the Stop event was lost: {spans:?}"
+        );
+        assert!(
+            spans.iter().all(|s| s["name"] != "model_request"),
+            "raw={raw}"
+        );
+        let store = Store::open(&runtime(state).join("state.db")).unwrap();
+        assert!(store
+            .transcript_cursor(&main.display().to_string())
+            .unwrap()
+            .is_none());
+    }
+}
+
+/// Unix nanoseconds now, from the same clock the hook uses.
+fn wall_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` for Unix nanoseconds (Hinnant's civil date).
+fn rfc3339(nanos: u64) -> String {
+    let secs = (nanos / 1_000_000_000) as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        nanos / 1_000_000 % 1_000
+    )
+}
+
+fn timed_line(session: &str, id: &str, at: u64) -> String {
+    session_line(session, id, 1).replace(
+        r#""timestamp":"2026-11-30T12:00:00.000Z""#,
+        &format!(r#""timestamp":"{}""#, rfc3339(at)),
+    )
+}
+
+fn prompt(state: &Path, session: &str, prompt_id: &str) -> u64 {
+    run_claude_usage(
+        state,
+        &format!(
+            r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{session}","prompt_id":"{prompt_id}","cwd":"/w","prompt":"synthetic"}}"#
+        ),
+        true,
+    );
+    let after = wall_nanos();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    after
+}
+
+fn stop(state: &Path, session: &str, prompt_id: &str, path: &Path) {
+    run_claude_usage(
+        state,
+        &format!(
+            r#"{{"hook_event_name":"Stop","session_id":"{session}","prompt_id":"{prompt_id}","cwd":"/w","transcript_path":"{}","stop_hook_active":false}}"#,
+            path.display()
+        ),
+        true,
+    );
+}
+
+fn turn_of(usage: &[serde_json::Value], message: &str) -> Option<String> {
+    usage
+        .iter()
+        .rfind(|s| span_attr(s, "gently.message.id") == Some(message))
+        .and_then(|s| span_attr(s, "gently.turn_id").map(str::to_string))
+}
+
+#[test]
+fn the_first_turn_of_a_session_gets_its_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let path = dir.path().join("t.jsonl");
+    let t1 = prompt(&state, "first", "pa1");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            timed_line("first", "m1", t1 + 1),
+            timed_line("first", "m2", t1 + 2)
+        ),
+    )
+    .unwrap();
+    stop(&state, "first", "pa1", &path);
+    let usage = all_usage(&state);
+    assert_eq!(turn_of(&usage, "m1").as_deref(), Some("pa1"));
+    assert_eq!(turn_of(&usage, "m2").as_deref(), Some("pa1"));
+}
+
+#[test]
+fn a_turn_longer_than_one_read_keeps_all_its_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let path = dir.path().join("t.jsonl");
+    let t1 = prompt(&state, "long", "c1");
+    std::fs::write(&path, format!("{}\n", timed_line("long", "first", t1 + 1))).unwrap();
+    stop(&state, "long", "c1", &path);
+    let t2 = prompt(&state, "long", "c2");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    for n in 0..300 {
+        text.push_str(&format!(
+            "{}\n",
+            timed_line("long", &format!("c2-{n}"), t2 + 1 + n)
+        ));
+    }
+    std::fs::write(&path, &text).unwrap();
+    stop(&state, "long", "c2", &path);
+    let t3 = prompt(&state, "long", "c3");
+    text.push_str(&format!("{}\n", timed_line("long", "c3-0", t3 + 1)));
+    std::fs::write(&path, &text).unwrap();
+    stop(&state, "long", "c3", &path);
+    let usage = all_usage(&state);
+    for n in 0..300 {
+        assert_eq!(
+            turn_of(&usage, &format!("c2-{n}")).as_deref(),
+            Some("c2"),
+            "c2-{n}"
+        );
+    }
+    assert_eq!(turn_of(&usage, "c3-0").as_deref(), Some("c3"));
+}
+
+#[test]
+fn catch_up_of_history_before_any_known_turn_carries_no_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let path = dir.path().join("t.jsonl");
+    let old = wall_nanos() - 3 * 3_600_000_000_000;
+    let mut text: String = (0..600)
+        .map(|n| format!("{}\n", timed_line("hist", &format!("old-{n}"), old + n)))
+        .collect();
+    std::fs::write(&path, &text).unwrap();
+    let t1 = prompt(&state, "hist", "now-1");
+    text.push_str(&format!("{}\n", timed_line("hist", "new-0", t1 + 1)));
+    std::fs::write(&path, &text).unwrap();
+    for _ in 0..4 {
+        stop(&state, "hist", "now-1", &path);
+    }
+    let usage = all_usage(&state);
+    for n in [0, 255, 256, 599] {
+        assert_eq!(turn_of(&usage, &format!("old-{n}")), None, "old-{n}");
+    }
+    assert_eq!(turn_of(&usage, "new-0").as_deref(), Some("now-1"));
+}
+
+#[test]
+fn a_subagents_lines_take_the_turn_they_ran_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let main = dir.path().join("main.jsonl");
+    let child = dir.path().join("agent-x.jsonl");
+    let t1 = prompt(&state, "sub", "s1");
+    run_claude_usage(
+        &state,
+        r#"{"hook_event_name":"SubagentStart","session_id":"sub","prompt_id":"s1","agent_id":"x","agent_type":"Explore"}"#,
+        true,
+    );
+    std::fs::write(
+        &child,
+        format!("{}\n", timed_line("sub", "child-1", t1 + 1)),
+    )
+    .unwrap();
+    std::fs::write(&main, "").unwrap();
+    let t2 = prompt(&state, "sub", "s2");
+    run_claude_usage(
+        &state,
+        &format!(
+            r#"{{"hook_event_name":"SubagentStop","session_id":"sub","prompt_id":"s2","agent_id":"x","agent_type":"Explore","agent_transcript_path":"{}"}}"#,
+            child.display()
+        ),
+        true,
+    );
+    let mut late = std::fs::read_to_string(&child).unwrap();
+    late.push_str(&format!("{}\n", timed_line("sub", "child-2", t2 + 1)));
+    std::fs::write(&child, late).unwrap();
+    stop(&state, "sub", "s2", &main);
+    let usage = all_usage(&state);
+    assert_eq!(turn_of(&usage, "child-1").as_deref(), Some("s1"));
+    assert_eq!(turn_of(&usage, "child-2").as_deref(), Some("s2"));
+}
+
+#[test]
+fn a_subagents_late_lines_keep_its_agent_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let main = dir.path().join("main.jsonl");
+    let child = dir.path().join("agent-y.jsonl");
+    std::fs::write(&main, "").unwrap();
+    let t1 = prompt(&state, "late", "l1");
+    run_claude_usage(
+        &state,
+        r#"{"hook_event_name":"SubagentStart","session_id":"late","prompt_id":"l1","agent_id":"y","agent_type":"Explore"}"#,
+        true,
+    );
+    std::fs::write(&child, format!("{}\n", timed_line("late", "early", t1 + 1))).unwrap();
+    run_claude_usage(
+        &state,
+        &format!(
+            r#"{{"hook_event_name":"SubagentStop","session_id":"late","prompt_id":"l1","agent_id":"y","agent_type":"Explore","agent_transcript_path":"{}"}}"#,
+            child.display()
+        ),
+        true,
+    );
+    let mut text = std::fs::read_to_string(&child).unwrap();
+    text.push_str(&format!("{}\n", timed_line("late", "after-stop", t1 + 2)));
+    std::fs::write(&child, text).unwrap();
+    stop(&state, "late", "l1", &main);
+    let usage = all_usage(&state);
+    for message in ["early", "after-stop"] {
+        let span = usage
+            .iter()
+            .rfind(|s| span_attr(s, "gently.message.id") == Some(message))
+            .unwrap();
+        assert_eq!(span_attr(span, "gently.agent_id"), Some("y"), "{message}");
+        assert_eq!(
+            span_attr(span, "gently.agent_type"),
+            Some("Explore"),
+            "{message}"
+        );
+    }
+}
+
+fn stop_with_usage_env(state: &Path, path: &Path, env: Option<&str>) {
+    let mut command = Command::cargo_bin("gently").unwrap();
+    command
+        .args(["hook", "--harness", "claude"])
+        .env("GENTLY_STATE_DIR", state)
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .env_remove("GENTLY_TOKEN")
+        .env("GENTLY_CAPTURE_RAW_VALUES", "0")
+        .env_remove("GENTLY_CAPTURE_USAGE");
+    if let Some(value) = env {
+        command.env("GENTLY_CAPTURE_USAGE", value);
+    }
+    command
+        .write_stdin(claude_stop("opt", path))
+        .assert()
+        .success()
+        .stdout(predicates::str::is_empty());
+}
+
+#[test]
+fn transcripts_are_read_only_when_the_owner_opted_in() {
+    let cases: [(Option<&str>, Option<&str>, bool); 5] = [
+        (None, None, false),
+        (Some("capture_usage = true\n"), None, true),
+        (Some("capture_usage = true\n"), Some("0"), false),
+        (Some("capture_usage = false\n"), Some("1"), true),
+        (None, Some("1"), true),
+    ];
+    for (file, env, reads) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        if let Some(file) = file {
+            std::fs::write(state.join("config.toml"), file).unwrap();
+        }
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, format!("{}\n", session_line("opt", "msg_1", 1))).unwrap();
+        stop_with_usage_env(&state, &path, env);
+        assert_eq!(
+            !usage_spans(&state).is_empty(),
+            reads,
+            "file {file:?}, env {env:?}"
+        );
+    }
+}
+
+#[test]
+fn status_says_how_to_turn_usage_capture_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = |env: Option<&str>| {
+        let mut command = Command::cargo_bin("gently").unwrap();
+        command
+            .arg("status")
+            .env("GENTLY_STATE_DIR", dir.path())
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_CAPTURE_USAGE");
+        if let Some(value) = env {
+            command.env("GENTLY_CAPTURE_USAGE", value);
+        }
+        String::from_utf8(command.assert().success().get_output().stdout.clone()).unwrap()
+    };
+    let off = status(None);
+    assert!(
+        off.contains("usage_capture") && off.contains("capture_usage = true"),
+        "{off}"
+    );
+    assert!(status(Some("1")).contains("on (Claude transcripts"));
+}

@@ -5,20 +5,27 @@ const migrations = Object.entries(import.meta.glob<string>("../migrations/*.sql"
   query: "?raw", import: "default", eager: true,
 })).sort(([a], [b]) => a.localeCompare(b));
 
-// Apply SQL one statement at a time. Statements end with ";" at the end of a
-// line; a CREATE TRIGGER statement ends only at its "END;".
-async function applySql(db: D1Database, sql: string, name: string): Promise<void> {
+// Split SQL into statements. Statements end with ";" at the end of a line; a
+// CREATE TRIGGER statement ends only at its "END;". Comment lines are dropped.
+export function sqlStatements(sql: string, name: string): string[] {
+  const statements: string[] = [];
   let statement = "";
   for (const line of sql.split("\n")) {
     if (line.trim().startsWith("--")) continue;
     statement += `${line}\n`;
     const text = statement.trim();
     if (text.endsWith(";") && (!/^CREATE TRIGGER/i.test(text) || /\bEND;$/i.test(text))) {
-      await db.prepare(text).run();
+      statements.push(text);
       statement = "";
     }
   }
   if (statement.trim()) throw new Error(`${name} ends inside a statement`);
+  return statements;
+}
+
+// Apply SQL one statement at a time.
+async function applySql(db: D1Database, sql: string, name: string): Promise<void> {
+  for (const statement of sqlStatements(sql, name)) await db.prepare(statement).run();
 }
 
 export async function applySchema(db: D1Database): Promise<void> {

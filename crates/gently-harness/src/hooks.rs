@@ -5,7 +5,7 @@
 //! set, and the unknown-event marker are identical and live here. The per-harness
 //! event vocabularies differ, so each adapter keeps its own `parse` match.
 
-use crate::Attrs;
+use crate::{Attrs, Pending, Settlement, SpanOp};
 
 /// Attributes present on every hook event: the event name plus optional model,
 /// session source, permission mode and agent type when the payload carries them.
@@ -72,6 +72,15 @@ pub(crate) fn common_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
         &["last_assistant_message", "assistant", "assistant_message"],
     );
     attrs
+}
+
+/// Settle invocations the event answered or ended without a result hook.
+pub(crate) fn settle(pending: Pending, outcome: Settlement, event: &str) -> SpanOp {
+    SpanOp::SettleTools {
+        pending,
+        outcome,
+        attrs: vec![("gently.settled_by".into(), event.into())],
+    }
 }
 
 pub(crate) fn str_field(raw: &serde_json::Value, key: &str) -> Option<String> {

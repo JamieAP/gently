@@ -24,8 +24,8 @@ to its execution scope, so both main and subagent work can have a `turn:1`.
 | --- | --- | --- | --- |
 | Session | `SessionStart` | `SessionEnd` | A provisional report on open and a report with closing status on close. |
 | Turn | `UserPromptSubmit`, Antigravity `PreInvocation` (`invocationNum == 0`), or first reference to an unseen prompt/turn ID | `Stop`, Claude `StopFailure`, or Codex `Interrupt` | A provisional report, then a closing report when observed. |
-| Tool | `PreToolUse` | `PostToolUse`, or Claude `PostToolUseFailure` | A provisional report, then a closing report when observed. |
-| Subagent | `SubagentStart` | `SubagentStop` | A provisional report, then a closing report when observed. |
+| Tool | `PreToolUse` | `PostToolUse`, Claude `PostToolUseFailure`, or a [settlement](#settled-tools) | A provisional report, then a closing report when observed. |
+| Subagent | `SubagentStart` | `SubagentStop` | A provisional report, then a closing report when observed. A `SubagentStop` with no observed start and no activity in that agent's scope adds no agent span. |
 | Turn marker | Compaction, permission and other turn events | Same event | An instant span attached to a turn. |
 | Context marker | Setup, configuration, notifications and other context events | Same event | An instant span attached to the session or execution agent. |
 | Hook receipt | Every received event except instant markers, which carry the byte length themselves | Same event | An immutable `hook:<Event>` span with complete payload byte length. |
@@ -33,8 +33,9 @@ to its execution scope, so both main and subagent work can have a `turn:1`.
 Provisional reports have equal start and end timestamps and unset status. The
 closing report uses the same span ID. If a close is missing, an already emitted
 provisional span may remain visible, but it does not establish a completion
-time. A tool whose close never arrives remains visible with unset status and
-zero reported duration. Its `hook:PreToolUse` receipt also records the observed
+time. A tool whose close never arrives and is never
+[settled](#settled-tools) remains visible with unset status and zero reported
+duration. Its `hook:PreToolUse` receipt also records the observed
 invocation.
 
 Tools carry `gently.tool_state = "open"` or `"closed"`, independently of success
@@ -42,6 +43,32 @@ status. A closed opaque Codex result can still have unset status. Tool counts
 include observed unfinished invocations; duration averages exclude open tools.
 When the runtime supplies `duration_ms`, the closing report carries
 `gently.tool_duration_ms` and retains its more accurate time bounds during merge.
+
+### Settled tools
+
+Some invocations never get a result hook. Claude sends neither `PostToolUse`
+nor `PostToolUseFailure` for a call it refused (a declined permission prompt, a
+deny rule, a blocking hook or an auto-mode classifier denial); Codex runs
+`PostToolUse` only when a tool handler succeeds. Gently closes such a still-open
+invocation, keeping its span ID, start, parent and turn, with
+`gently.tool_state = "closed"` and `gently.settled_by = "<event>"`:
+
+| Event | Selects | Status and `gently.error_type` |
+| --- | --- | --- |
+| Claude `PermissionDenied` | Its `tool_use_id` | error, `permission_denied` |
+| Claude `PostToolBatch` | Listed ids still open after the batch's result hooks | error, `not_executed` |
+| `Stop`, Claude `StopFailure` | Tools still open in that turn of the executing scope | error, `no_result` |
+| Codex `Interrupt` | Tools still open in that turn | unset, `gently.interrupted = "true"` |
+| `SubagentStop` | Tools still open in that subagent's scope | error, `no_result` |
+| `SessionEnd` | Tools still open anywhere in the session | error, `no_result` |
+
+`permission_denied` and `not_executed` are definite and consume the local open
+record. `no_result` and interruption are inferred: the record stays, marked
+settled, so no later event settles it again (its end and status are reported
+once), while a result that arrives later (for example a Codex command still running in a background
+terminal) closes the same span again with its true status, and the collector's
+merge prefers the later or more precise report. Spans captured before this
+change keep their original open, unset state.
 
 When a close arrives without local open bookkeeping, Gently still emits a span.
 Its duration is zero unless the hook provides `duration_ms`. This fallback
@@ -118,7 +145,9 @@ of model computation alone.
 
 Status describes the mapped hook result. Claude `StopFailure` closes a turn
 with error status; Codex `Interrupt` closes it as unset with an interruption
-attribute. Opaque Codex tool results remain unset. Neither a normal close nor
+attribute. Opaque Codex tool results remain unset: in Codex 0.172.0 a shell
+command's `PostToolUse` carries only its output text, not its exit code, so a
+non-zero exit is not an error here. Neither a normal close nor
 an `ok` status proves the task's result is correct.
 
 Resources include the harness, session ID, working directory, transcript path,

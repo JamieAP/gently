@@ -133,6 +133,16 @@ impl Store {
         Ok(moved)
     }
 
+    /// When the most recent envelope was quarantined, if any was.
+    pub fn quarantine_newest_unix_nano(&self) -> Result<Option<u64>> {
+        let newest: Option<i64> = self.conn.query_row(
+            "SELECT MAX(quarantined_unix_nano) FROM quarantine",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(newest.map(|nanos| nanos as u64))
+    }
+
     /// Number of quarantined envelopes, rather than the spans they contain.
     pub fn quarantine_len(&self) -> Result<usize> {
         let n: i64 = self

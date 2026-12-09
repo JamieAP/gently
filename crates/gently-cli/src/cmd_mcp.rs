@@ -27,7 +27,13 @@ pub fn run() -> Result<()> {
         .enable_all()
         .build()?;
 
-    serve(stdin_lock(), &mut std::io::stdout(), &client, &runtime)
+    let tools = Tools {
+        client: &client,
+        runtime: &runtime,
+        state_dir: &cfg.state_dir,
+        capture_usage: cfg.capture_usage,
+    };
+    serve(stdin_lock(), &mut std::io::stdout(), &tools)
 }
 
 fn stdin_lock() -> std::io::StdinLock<'static> {
@@ -59,6 +65,9 @@ fn tool_failure(error: &anyhow::Error) -> String {
         return error.to_string();
     }
     if let Some(error) = error.downcast_ref::<crate::query_client::QueryFailure>() {
+        return error.to_string();
+    }
+    if let Some(error) = error.downcast_ref::<crate::usage_report::UsageFailure>() {
         return error.to_string();
     }
     COLLECTOR_FAILURE.into()
@@ -100,17 +109,22 @@ fn frame(input: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn serve(
-    mut input: impl BufRead,
-    output: &mut impl Write,
-    client: &QueryClient,
-    runtime: &tokio::runtime::Runtime,
-) -> Result<()> {
+/// What tool calls read from: the collector, and the state directory that
+/// may hold the owner's usage price table.
+struct Tools<'a> {
+    client: &'a QueryClient,
+    runtime: &'a tokio::runtime::Runtime,
+    state_dir: &'a std::path::Path,
+    /// Whether this device reads Claude transcripts for usage.
+    capture_usage: bool,
+}
+
+fn serve(mut input: impl BufRead, output: &mut impl Write, tools: &Tools) -> Result<()> {
     let mut lifecycle = Lifecycle::AwaitingInitialize;
     while let Some(bytes) = frame(&mut input)? {
         let reply;
         (lifecycle, reply) = step(lifecycle, decode(&bytes), |method, params| {
-            handle(method, params, client, runtime)
+            handle(method, params, tools)
         });
         if let Some(reply) = reply {
             writeln!(output, "{reply}")?;
@@ -240,12 +254,7 @@ fn rpc_result(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-fn handle(
-    method: &str,
-    params: &Value,
-    client: &QueryClient,
-    rt: &tokio::runtime::Runtime,
-) -> std::result::Result<Value, RpcError> {
+fn handle(method: &str, params: &Value, tools: &Tools) -> std::result::Result<Value, RpcError> {
     if !params.is_object() {
         return Err(rpc_failure(-32602, "Expected object parameters"));
     }
@@ -284,7 +293,7 @@ fn handle(
             validate_tool(params)?;
             // Execution errors belong in CallToolResult, not JSON-RPC errors. Do
             // not expose collector URLs, credentials, payloads or filter source.
-            Ok(call_tool(params, client, rt).unwrap_or_else(|error| {
+            Ok(call_tool(params, tools).unwrap_or_else(|error| {
                 json!({
                     "isError": true,
                     "content": [{"type": "text", "text": tool_failure(&error)}]
@@ -410,7 +419,8 @@ fn expected(property: &Value) -> String {
     }
 }
 
-fn call_tool(params: &Value, client: &QueryClient, rt: &tokio::runtime::Runtime) -> Result<Value> {
+fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
+    let (client, rt) = (tools.client, tools.runtime);
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -462,6 +472,15 @@ fn call_tool(params: &Value, client: &QueryClient, rt: &tokio::runtime::Runtime)
             };
             serde_json::to_value(rt.block_on(client.stats(&f))?)?
         }
+        "token_usage" => {
+            let prices = crate::usage_report::price_table(tools.state_dir, None)?;
+            let report = rt.block_on(crate::usage_report::report(
+                client,
+                &usage_filters(&args)?,
+                prices.as_ref(),
+            ))?;
+            crate::usage_report::with_capture_hint(report.to_json()?, tools.capture_usage)
+        }
         "response_fields" => response_fields(str_arg(&args, "tool").as_deref())?,
         "span_attr_keys" => {
             let rows = rt.block_on(client.spans(&span_filters(&args), RawMode::Metadata))?;
@@ -512,6 +531,37 @@ fn limit_arg(args: &Value) -> Option<u32> {
     args.get("limit").and_then(Value::as_f64).map(|v| v as u32)
 }
 
+/// Groups an agent can hold in context; jq or a larger limit asks for more.
+const DEFAULT_USAGE_GROUPS: u32 = 20;
+
+fn usage_filters(args: &Value) -> Result<crate::usage_report::UsageFilters> {
+    let since = match args.get("last_days").and_then(Value::as_u64) {
+        Some(days) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            Some(crate::usage_report::since_last(&format!("{days}d"), now)?)
+        }
+        None => str_arg(args, "since"),
+    };
+    Ok(crate::usage_report::UsageFilters {
+        group_by: str_arg(args, "group_by")
+            .map(|by| by.split(',').map(|d| d.trim().to_string()).collect())
+            .unwrap_or_else(|| vec!["model".into()]),
+        since,
+        until: str_arg(args, "until"),
+        harness: str_arg(args, "harness"),
+        session_id: str_arg(args, "session_id"),
+        trace_id: str_arg(args, "trace_id"),
+        turn_id: str_arg(args, "turn_id"),
+        model: str_arg(args, "model"),
+        agent: str_arg(args, "agent"),
+        cwd: str_arg(args, "cwd"),
+        order: str_arg(args, "order"),
+        limit: Some(limit_arg(args).unwrap_or(DEFAULT_USAGE_GROUPS)),
+    })
+}
+
 fn span_filters(args: &Value) -> SpanFilters {
     SpanFilters {
         trace_id: str_arg(args, "trace_id"),
@@ -529,20 +579,26 @@ fn span_filters(args: &Value) -> SpanFilters {
     }
 }
 
+const USAGE_SUMMARY_NOTE: &str = "usage is null when no API usage was recorded, else {calls, input_tokens (uncached), cache_read_tokens, cache_write_tokens, output_tokens (includes reasoning_tokens), reasoning_tokens, prompt_tokens_max}";
+
 fn response_fields(tool: Option<&str>) -> Result<Value> {
     let all = json!({
         "list_traces": {
-            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count", "turn_count"],
+            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count", "turn_count", "usage"],
+            "notes": [USAGE_SUMMARY_NOTE],
             "jq_examples": [
                 "map({session_id, harness, last_activity})",
-                ".[] | {trace_id, last_activity}"
+                ".[] | {trace_id, last_activity}",
+                "map(select(.usage) | {session_id, cache_read: .usage.cache_read_tokens})"
             ]
         },
         "sessions": {
-            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count", "turn_count"],
+            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count", "turn_count", "usage"],
+            "notes": [USAGE_SUMMARY_NOTE],
             "jq_examples": [
                 "map({session_id, harness, last_activity})",
-                ".[] | {trace_id, last_activity}"
+                ".[] | {trace_id, last_activity}",
+                "map(select(.usage) | {session_id, cache_read: .usage.cache_read_tokens})"
             ]
         },
         "get_trace": {
@@ -578,11 +634,28 @@ fn response_fields(tool: Option<&str>) -> Result<Value> {
             ]
         },
         "list_turns": {
-            "fields": ["turn_id", "turn_span_id", "name", "parent_span_id", "ordinal", "start", "end", "span_count", "tool_count", "error_count", "prompt_bytes"],
-            "notes": ["turn_span_id, name and ordinal are null for turns known only from hook receipts"],
+            "fields": ["turn_id", "turn_span_id", "name", "parent_span_id", "ordinal", "start", "end", "span_count", "tool_count", "error_count", "prompt_bytes", "usage"],
+            "notes": ["turn_span_id, name and ordinal are null for turns known only from hook receipts", USAGE_SUMMARY_NOTE],
             "jq_examples": [
                 "map(select(.error_count > 0) | {turn_id, ordinal, error_count})",
-                "max_by(.span_count)"
+                "max_by(.span_count)",
+                "map(select(.usage)) | max_by(.usage.prompt_tokens_max) | {turn_id, ordinal, usage}"
+            ]
+        },
+        "token_usage": {
+            "fields": ["group_by", "groups", "totals", "truncated", "recorded", "pricing", "note"],
+            "notes": [
+                "each group has its group_by columns (session: trace_id, session_id; turn: trace_id, turn_id; agent: agent_id, agent_type; others: their own name) and the totals fields",
+                "totals fields: calls, reported_calls, error_calls, input_tokens (uncached), cache_read_tokens, cache_write_tokens (= cache_write_5m_tokens + cache_write_1h_tokens + any without a TTL), output_tokens (includes reasoning_tokens), reasoning_tokens, prompt_tokens (input + cache read + cache write), prompt_tokens_max, calls_over_100k, calls_over_200k, calls_over_500k, first, last, and with a price table estimated_usd, unpriced_calls, unpriced_tokens",
+                "estimated_usd is null for any group or total that includes a model with no configured price (unpriced_calls and unpriced_tokens say how much); a null is never a partial sum, and order=cost puts null groups last",
+                "usage_capture = \"off\" with usage_capture_note: this device does not read Claude Code transcripts, so Claude sessions captured here have no usage; the note says how to turn it on (Codex usage is unaffected)",
+                "one row per API response: the same response recorded in two sessions counts once",
+                "recorded false (with a note) means no usage was ever captured: zeros are not data",
+                "turn_id null groups calls that carry no turn"
+            ],
+            "jq_examples": [
+                ".totals | {calls, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens}",
+                ".groups | map({model, calls, cache_read_tokens, calls_over_200k})"
             ]
         },
         "trace_stats": {
@@ -739,10 +812,30 @@ fn tool_specs() -> Value {
             }}
         },
         {
+            "name": "token_usage",
+            "description": "Where did the tokens go: API token usage rolled up by harness, model, session, turn, agent_type, agent, cwd, day or week, with uncached input, cache read, cache write (5m/1h), output and reasoning kept apart, prompt-size buckets and totals. Top 20 groups by default. estimated_usd, unpriced_calls and unpriced_tokens appear only when the owner configured usage-prices.json; estimated_usd is null for any group or total that includes a model with no configured price (never a partial figure), and order=cost sorts those last.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "group_by": {"type": "string", "description": "comma-separated, up to 4 of harness, model, session, turn, agent_type, agent, cwd, day, week (default model)"},
+                "last_days": {"type": "integer", "minimum": 1, "maximum": 3660, "description": "only calls from the last N days (overrides since)"},
+                "since": {"type": "string", "description": "earliest call, decimal Unix nanoseconds"},
+                "until": {"type": "string", "description": "latest call, decimal Unix nanoseconds"},
+                "harness": {"type": "string", "description": "claude-code or codex"},
+                "session_id": {"type": "string"},
+                "trace_id": {"type": "string"},
+                "turn_id": {"type": "string", "description": "exact turn id from list_turns"},
+                "model": {"type": "string", "description": "exact model name"},
+                "agent": {"type": "string", "enum": ["main", "subagent"], "description": "only the main agent's or only subagents' calls"},
+                "cwd": {"type": "string", "description": "exact working directory"},
+                "order": {"type": "string", "enum": ["tokens", "calls", "input", "cache_read", "cache_write", "output", "reasoning", "prompt_max", "over_200k", "key", "cost"], "description": "sort groups (descending; key sorts by the group columns; cost needs a price table)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max groups (default 20)"},
+                "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
+            }}
+        },
+        {
             "name": "response_fields",
             "description": "Describe top-level JSON response fields for gently MCP tools.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                "tool": {"type": "string", "enum": ["list_traces", "sessions", "get_trace", "get_trace_page", "list_turns", "get_turn", "search_spans", "trace_stats", "span_attr_keys"]},
+                "tool": {"type": "string", "enum": ["list_traces", "sessions", "get_trace", "get_trace_page", "list_turns", "get_turn", "search_spans", "trace_stats", "token_usage", "span_attr_keys"]},
                 "jq": {"type": "string", "description": "local jq filter applied to the schema result before returning"}
             }}
         },

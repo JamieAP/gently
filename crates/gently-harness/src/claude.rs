@@ -7,10 +7,10 @@
 //! is ever placed in a span - only its byte length.
 
 use crate::hooks::{
-    common_attrs, push_first_str_length, push_observed_tool_attrs, push_value_length, str_field,
-    u64_field,
+    common_attrs, push_first_str_length, push_observed_tool_attrs, push_value_length, settle,
+    str_field, u64_field,
 };
-use crate::{Attrs, Harness, HarnessError, Parsed, SpanOp};
+use crate::{Attrs, Harness, HarnessError, Parsed, Pending, Settlement, SpanOp};
 use gently_core::Status;
 
 /// The Claude Code harness adapter.
@@ -46,10 +46,13 @@ impl Harness for ClaudeCode {
             "SessionStart" => vec![SpanOp::OpenSession {
                 attrs: claude_attrs(raw, event),
             }],
-            "SessionEnd" => vec![SpanOp::CloseSession {
-                status: Status::Ok,
-                attrs: claude_attrs(raw, event),
-            }],
+            "SessionEnd" => vec![
+                settle(Pending::Session, Settlement::NoResult, event),
+                SpanOp::CloseSession {
+                    status: Status::Ok,
+                    attrs: claude_attrs(raw, event),
+                },
+            ],
             "UserPromptSubmit" => {
                 let mut attrs = claude_attrs(raw, event);
                 push_first_str_length(
@@ -60,14 +63,45 @@ impl Harness for ClaudeCode {
                 );
                 vec![SpanOp::OpenTurn { attrs }]
             }
-            "Stop" => vec![SpanOp::CloseTurn {
-                status: Status::Ok,
-                attrs: claude_attrs(raw, event),
-            }],
-            "StopFailure" => vec![SpanOp::CloseTurn {
-                status: Status::Error(None),
-                attrs: claude_attrs(raw, event),
-            }],
+            // Claude runs every result hook of a turn before its Stop, so an
+            // invocation still open here never reported a result.
+            "Stop" => vec![
+                settle(Pending::Turn, Settlement::NoResult, event),
+                SpanOp::CloseTurn {
+                    status: Status::Ok,
+                    attrs: claude_attrs(raw, event),
+                },
+            ],
+            "StopFailure" => vec![
+                settle(Pending::Turn, Settlement::NoResult, event),
+                SpanOp::CloseTurn {
+                    status: Status::Error(None),
+                    attrs: claude_attrs(raw, event),
+                },
+            ],
+            // A denied, rejected or hook-blocked call gets neither PostToolUse
+            // nor PostToolUseFailure; its batch still lists it, after every
+            // executed call's own result hook.
+            "PostToolBatch" => vec![
+                claude_mark(raw, event),
+                settle(
+                    Pending::Ids(batch_tool_use_ids(raw)),
+                    Settlement::NotExecuted,
+                    event,
+                ),
+            ],
+            // Fired only for the auto-mode classifier's denial.
+            "PermissionDenied" => {
+                let mut ops = vec![claude_mark(raw, event)];
+                if let Some(id) = str_field(raw, "tool_use_id").filter(|id| !id.is_empty()) {
+                    ops.push(settle(
+                        Pending::Ids(vec![id]),
+                        Settlement::PermissionDenied,
+                        event,
+                    ));
+                }
+                ops
+            }
             "PreToolUse" => {
                 let tool_name = str_field(raw, "tool_name").unwrap_or_default();
                 let mut attrs = claude_attrs(raw, event);
@@ -133,11 +167,18 @@ impl Harness for ClaudeCode {
                         ops,
                     });
                 };
-                vec![SpanOp::CloseAgent {
-                    agent_id,
-                    status: Status::Ok,
-                    attrs: claude_attrs(raw, event),
-                }]
+                vec![
+                    settle(
+                        Pending::Agent(agent_id.clone()),
+                        Settlement::NoResult,
+                        event,
+                    ),
+                    SpanOp::CloseAgent {
+                        agent_id,
+                        status: Status::Ok,
+                        attrs: claude_attrs(raw, event),
+                    },
+                ]
             }
             _ => vec![claude_mark(raw, event)],
         };
@@ -162,7 +203,25 @@ fn claude_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
             attrs.push((format!("gently.{field}"), value));
         }
     }
+    // Tool events name the MCP server of an MCP tool (2.1.332): a configured
+    // server name, already part of the `mcp__<server>__<tool>` tool name.
+    if let Some(server) = str_field(raw, "mcp_server").filter(|value| !value.is_empty()) {
+        attrs.push(("gently.mcp_server".into(), server));
+    }
+    // A generated title can quote the prompt, so only its length is kept.
+    push_first_str_length(&mut attrs, "gently.session_title", raw, &["session_title"]);
     match event {
+        "Stop" | "SubagentStop" => {
+            // Work still running when the loop stopped (2.1.332): counts only.
+            for field in ["background_tasks", "session_crons"] {
+                if let Some(items) = raw.get(field).and_then(serde_json::Value::as_array) {
+                    attrs.push((format!("gently.{field}.count"), items.len().to_string()));
+                }
+            }
+        }
+        "PreSkillShellCommand" => {
+            push_first_str_length(&mut attrs, "gently.command_name", raw, &["command_name"]);
+        }
         "SessionStart" => {
             push_cache_estimates(&mut attrs, raw);
             push_u64_attr(&mut attrs, raw, "seconds_since_last_response");
@@ -230,12 +289,7 @@ fn claude_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
                 push_value_length(&mut attrs, "gently.tool_calls", calls);
                 // Content is not sealed for the batch; ids point at the
                 // per-call spans that hold it.
-                let ids: Vec<&str> = calls
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|call| call.get("tool_use_id")?.as_str())
-                    .collect();
+                let ids = batch_tool_use_ids(raw);
                 if !ids.is_empty() {
                     attrs.push(("gently.tool_calls.ids".into(), ids.join(",")));
                 }
@@ -300,6 +354,18 @@ fn claude_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
     attrs
 }
 
+/// Invocation ids a `PostToolBatch` answered, in batch order.
+fn batch_tool_use_ids(raw: &serde_json::Value) -> Vec<String> {
+    raw.get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|call| call.get("tool_use_id")?.as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn push_u64_attr(attrs: &mut Attrs, raw: &serde_json::Value, field: &str) {
     if let Some(value) = u64_field(raw, field) {
         attrs.push((format!("gently.{field}"), value.to_string()));
@@ -332,7 +398,10 @@ fn push_cache_estimates(attrs: &mut Attrs, raw: &serde_json::Value) {
 
 fn claude_mark(raw: &serde_json::Value, event: &str) -> SpanOp {
     let mut attrs = claude_attrs(raw, event);
-    if matches!(event, "PermissionRequest" | "PermissionDenied") {
+    if matches!(
+        event,
+        "PermissionRequest" | "PermissionDenied" | "PreSkillShellCommand"
+    ) {
         push_observed_tool_attrs(&mut attrs, raw);
     }
     if matches!(
@@ -365,6 +434,14 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use serde_json::json;
+
+    /// Lifecycle ops without the tool settlement that accompanies a close.
+    fn lifecycle(ops: &[SpanOp]) -> Vec<SpanOp> {
+        ops.iter()
+            .filter(|op| !matches!(op, SpanOp::SettleTools { .. }))
+            .cloned()
+            .collect()
+    }
 
     #[test]
     fn pre_then_post_tool_use_pairs_via_tool_use_id() {
@@ -693,9 +770,16 @@ mod tests {
                 {"tool_name": "Read", "tool_use_id": "tool-2", "tool_response": [{"type":"text","text":"synthetic private text"}]}
             ]
         })).unwrap();
+        // The batch never re-closes a call: it only settles ids still open
+        // after every executed call's own result hook has run.
         match &parsed.ops[..] {
-            [SpanOp::Mark { name, attrs }] => {
+            [SpanOp::Mark { name, attrs }, SpanOp::SettleTools {
+                pending: Pending::Ids(ids),
+                outcome: Settlement::NotExecuted,
+                ..
+            }] => {
                 assert_eq!(name, "PostToolBatch");
+                assert_eq!(ids, &["tool-1", "tool-2"]);
                 assert!(attrs.contains(&("gently.tool_calls.count".into(), "2".into())));
                 assert!(attrs.iter().any(|(k, _)| k == "gently.tool_calls.bytes"));
                 assert!(!format!("{parsed:?}").contains("synthetic private text"));
@@ -705,12 +789,109 @@ mod tests {
     }
 
     #[test]
+    fn current_payload_fields_are_kept_as_metadata_without_content() {
+        // Field shapes from Claude Code 2.1.332 payloads; values invented.
+        let parsed = ClaudeCode
+            .parse(&json!({
+                "hook_event_name": "PreSkillShellCommand", "session_id": "s", "prompt_id": "p",
+                "tool_name": "Bash", "tool_input": {"command": "synthetic private command"},
+                "tool_use_id": "skill-1", "command_name": "synthetic-skill",
+                "command_source": "plugin", "invoked_by": "other"
+            }))
+            .unwrap();
+        match &parsed.ops[..] {
+            [SpanOp::Mark { name, attrs }] => {
+                assert_eq!(name, "PreSkillShellCommand");
+                for (k, v) in [
+                    ("gently.hook.tool_name", "Bash"),
+                    ("gently.hook.tool_use_id", "skill-1"),
+                    ("gently.command_name.bytes", "15"),
+                ] {
+                    assert!(attrs.contains(&(k.into(), v.into())), "{k}: {attrs:?}");
+                }
+                assert!(!attrs.iter().any(|(k, _)| k == "gently.tool_name"));
+            }
+            other => panic!("a skill shell command is an observation, got {other:?}"),
+        }
+        assert!(!format!("{parsed:?}").contains("synthetic private command"));
+
+        let stop = claude_attrs(
+            &json!({"background_tasks": [{"id": "x"}, {"id": "y"}], "session_crons": []}),
+            "Stop",
+        );
+        assert!(stop.contains(&("gently.background_tasks.count".into(), "2".into())));
+        assert!(stop.contains(&("gently.session_crons.count".into(), "0".into())));
+
+        let tool = claude_attrs(
+            &json!({"mcp_server": "example", "session_title": "synthetic title"}),
+            "PreToolUse",
+        );
+        assert!(tool.contains(&("gently.mcp_server".into(), "example".into())));
+        assert!(tool.contains(&("gently.session_title.bytes".into(), "15".into())));
+        assert!(!format!("{tool:?}").contains("synthetic title"));
+    }
+
+    #[test]
+    fn permission_denied_settles_its_invocation_and_keeps_the_marker() {
+        let parsed = ClaudeCode
+            .parse(&json!({
+                "hook_event_name": "PermissionDenied", "session_id": "s", "prompt_id": "p",
+                "tool_name": "Bash", "tool_use_id": "tool-9",
+                "tool_input": {"command": "synthetic"}, "reason": "synthetic classifier reason"
+            }))
+            .unwrap();
+        match &parsed.ops[..] {
+            [SpanOp::Mark { name, .. }, SpanOp::SettleTools {
+                pending: Pending::Ids(ids),
+                outcome: Settlement::PermissionDenied,
+                attrs,
+            }] => {
+                assert_eq!(name, "PermissionDenied");
+                assert_eq!(ids, &["tool-9"]);
+                assert_eq!(
+                    attrs,
+                    &vec![("gently.settled_by".into(), "PermissionDenied".into())]
+                );
+            }
+            other => panic!("expected marker and settlement, got {other:?}"),
+        }
+        assert!(!format!("{parsed:?}").contains("synthetic classifier reason"));
+        let without_id = ClaudeCode
+            .parse(&json!({"hook_event_name": "PermissionDenied", "session_id": "s"}))
+            .unwrap();
+        assert!(matches!(&without_id.ops[..], [SpanOp::Mark { .. }]));
+    }
+
+    #[test]
+    fn turn_agent_and_session_ends_settle_what_they_enclose() {
+        for (event, pending) in [
+            ("Stop", Pending::Turn),
+            ("StopFailure", Pending::Turn),
+            ("SubagentStop", Pending::Agent("agent-1".into())),
+            ("SessionEnd", Pending::Session),
+        ] {
+            let parsed = ClaudeCode
+                .parse(&json!({"hook_event_name": event, "session_id": "s", "agent_id": "agent-1"}))
+                .unwrap();
+            assert!(
+                parsed.ops.contains(&SpanOp::SettleTools {
+                    pending,
+                    outcome: Settlement::NoResult,
+                    attrs: vec![("gently.settled_by".into(), event.into())],
+                }),
+                "{event}: {:?}",
+                parsed.ops
+            );
+        }
+    }
+
+    #[test]
     fn api_failure_keeps_error_type_and_measures_freeform_details() {
         let parsed = ClaudeCode.parse(&json!({
             "hook_event_name": "StopFailure", "session_id": "s", "error": "rate_limit",
             "error_details": "synthetic private API diagnostic", "last_assistant_message": "synthetic error rendering"
         })).unwrap();
-        match &parsed.ops[..] {
+        match &lifecycle(&parsed.ops)[..] {
             [SpanOp::CloseTurn { status, attrs }] => {
                 assert_eq!(*status, Status::Error(None));
                 assert!(attrs.contains(&("gently.error_type".into(), "rate_limit".into())));
@@ -798,7 +979,7 @@ mod tests {
                 }))
                 .unwrap();
             assert_eq!(parsed.agent_id, None, "{event} reports the subject agent");
-            match &parsed.ops[..] {
+            match &lifecycle(&parsed.ops)[..] {
                 [SpanOp::OpenAgent { agent_id, .. }] | [SpanOp::CloseAgent { agent_id, .. }] => {
                     assert_eq!(agent_id, "agent-1")
                 }
@@ -843,7 +1024,7 @@ mod tests {
             "hook_event_name": "StopFailure", "session_id": "s",
             "error": "synthetic future diagnostic containing private output", "error_details": null
         })).unwrap();
-        match &parsed.ops[..] {
+        match &lifecycle(&parsed.ops)[..] {
             [SpanOp::CloseTurn { status, attrs }] => {
                 assert_eq!(*status, Status::Error(None));
                 assert!(attrs.iter().any(|(key, _)| key == "gently.error.bytes"));

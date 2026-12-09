@@ -7,9 +7,9 @@
 //! span was ever opened, so a trace renders even if `SessionStart`/`UserPromptSubmit`
 //! never fired or the local state was wiped.
 
-use crate::{Attrs, Parsed, SpanOp};
+use crate::{Attrs, Parsed, Pending, RequestIdentity, RequestParent, Settlement, SpanOp};
 use gently_core::{Span, SpanId, SpanKind, Status, TraceId};
-use gently_store::{OpenSpan, Store};
+use gently_store::{OpenSpan, OpenTools, Store};
 
 /// Apply one event's operations. Opens are persisted; closes/marks return the
 /// completed spans the caller should encode and enqueue. `now_nanos` is the
@@ -22,10 +22,7 @@ pub fn apply(
     let root = &parsed.session_id;
     // Scope counters and keyed tools to the execution agent while retaining the
     // harness session's trace ID. Length-prefixing avoids ambiguous scopes.
-    let scope = parsed
-        .agent_id
-        .as_ref()
-        .map(|id| format!("{}:{root}:agent:{}:{id}", root.len(), id.len()));
+    let scope = parsed.agent_id.as_ref().map(|id| agent_scope(root, id));
     let session = scope.as_deref().unwrap_or(root);
     let trace_id = TraceId::from_session(root);
     let context_parent = parsed
@@ -75,13 +72,16 @@ pub fn apply(
                 )?);
             }
             SpanOp::OpenTurn { attrs } => {
-                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), true)?;
-                op_turn_id = Some(effective_turn_id(
+                let turn = resolve_turn(
+                    store,
                     root,
                     parsed.agent_id.as_deref(),
+                    session,
                     parsed.turn_id.as_deref(),
-                    &turn.key,
-                ));
+                    true,
+                )?;
+                store.record_turn_start(session, &turn.id, now_nanos)?;
+                op_turn_id = Some(turn.id);
                 let attrs = merge_attrs(attrs.clone(), &turn_attrs(None, Some(turn.ordinal)));
                 let parent = context_parent;
                 // Provisional turn so an interrupted turn (no Stop) still appears;
@@ -99,13 +99,15 @@ pub fn apply(
                 )?);
             }
             SpanOp::CloseTurn { status, attrs } => {
-                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
-                op_turn_id = Some(effective_turn_id(
+                let turn = resolve_turn(
+                    store,
                     root,
                     parsed.agent_id.as_deref(),
+                    session,
                     parsed.turn_id.as_deref(),
-                    &turn.key,
-                ));
+                    false,
+                )?;
+                op_turn_id = Some(turn.id);
                 let attrs = merge_attrs(attrs.clone(), &turn_attrs(None, Some(turn.ordinal)));
                 let mut span = close(
                     store,
@@ -128,13 +130,15 @@ pub fn apply(
                 attrs,
             } => {
                 let key = tool_key(tool_use_id.as_deref(), tool_name);
-                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
-                op_turn_id = Some(effective_turn_id(
+                let turn = resolve_turn(
+                    store,
                     root,
                     parsed.agent_id.as_deref(),
+                    session,
                     parsed.turn_id.as_deref(),
-                    &turn.key,
-                ));
+                    false,
+                )?;
+                op_turn_id = Some(turn.id.clone());
                 ensure_turn_span(
                     store,
                     session,
@@ -145,7 +149,10 @@ pub fn apply(
                     &mut emitted,
                 )?;
                 let parent = SpanId::derive(session, &turn.key);
-                let attrs = tool_metadata(attrs.clone(), tool_name, tool_use_id.as_deref(), "open");
+                // Persist the turn stamp with the open record: a settlement
+                // from another event must keep the invocation's own turn.
+                let attrs = merge_attrs(attrs.clone(), &turn_attrs(op_turn_id.as_deref(), None));
+                let attrs = tool_metadata(attrs, tool_name, tool_use_id.as_deref(), "open");
                 emitted.push(open_provisional(
                     store,
                     session,
@@ -168,13 +175,15 @@ pub fn apply(
                 let key = tool_key(tool_use_id.as_deref(), tool_name);
                 // Post hooks can be the first observable tool event. Resolve
                 // an inferred turn so these spans remain attached to the tree.
-                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
-                op_turn_id = Some(effective_turn_id(
+                let turn = resolve_turn(
+                    store,
                     root,
                     parsed.agent_id.as_deref(),
+                    session,
                     parsed.turn_id.as_deref(),
-                    &turn.key,
-                ));
+                    false,
+                )?;
+                op_turn_id = Some(turn.id.clone());
                 ensure_turn_span(
                     store,
                     session,
@@ -239,13 +248,15 @@ pub fn apply(
                             .unwrap_or_else(|| SpanId::derive(session, &tool_key))
                     }
                     None => {
-                        let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
-                        op_turn_id = Some(effective_turn_id(
+                        let turn = resolve_turn(
+                            store,
                             root,
                             parsed.agent_id.as_deref(),
+                            session,
                             parsed.turn_id.as_deref(),
-                            &turn.key,
-                        ));
+                            false,
+                        )?;
+                        op_turn_id = Some(turn.id.clone());
                         ensure_turn_span(
                             store,
                             session,
@@ -281,6 +292,15 @@ pub fn apply(
                 attrs,
             } => {
                 let key = format!("agent:{agent_id}");
+                // Claude also stops internal loops that never started as
+                // subagents. With no open record and no activity in the
+                // child's scope there is no agent to close; the event's
+                // receipt still records it.
+                if store.peek_open(session, &key)?.is_none()
+                    && !store.scope_seen(&agent_scope(root, agent_id))?
+                {
+                    continue;
+                }
                 let mut span = close(
                     store,
                     session,
@@ -294,13 +314,15 @@ pub fn apply(
                     None,
                 )?;
                 if span.parent_span_id.is_none() {
-                    let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
-                    op_turn_id = Some(effective_turn_id(
+                    let turn = resolve_turn(
+                        store,
                         root,
                         parsed.agent_id.as_deref(),
+                        session,
                         parsed.turn_id.as_deref(),
-                        &turn.key,
-                    ));
+                        false,
+                    )?;
+                    op_turn_id = Some(turn.id.clone());
                     ensure_turn_span(
                         store,
                         session,
@@ -337,14 +359,122 @@ pub fn apply(
                     attributes: attrs.clone(),
                 });
             }
+            SpanOp::ModelRequest {
+                key,
+                identity,
+                at_unix_nano,
+                parent,
+                status,
+                attrs,
+            } => {
+                let mut attrs = attrs.clone();
+                let (scope, parent) = match parent {
+                    RequestParent::Context => (session.to_string(), context_parent),
+                    // An internal loop that never started as a subagent has
+                    // no agent span: attach its usage to the session instead.
+                    // Either way the call ran under that agent id, which the
+                    // collector's per-agent rollups read from the span itself.
+                    RequestParent::Agent(id) => {
+                        let scope = agent_scope(root, id);
+                        let open = store.peek_open(root, &format!("agent:{id}"))?;
+                        attrs = merge_attrs(attrs, &agent_attrs(id, open.as_ref()));
+                        let known = open.is_some() || store.scope_seen(&scope)?;
+                        let parent = match known {
+                            true => SpanId::derive(root, &format!("agent:{id}")),
+                            false => context_parent,
+                        };
+                        (scope, parent)
+                    }
+                    RequestParent::Turn => {
+                        let turn = resolve_turn(
+                            store,
+                            root,
+                            parsed.agent_id.as_deref(),
+                            session,
+                            parsed.turn_id.as_deref(),
+                            false,
+                        )?;
+                        op_turn_id = Some(turn.id.clone());
+                        ensure_turn_span(
+                            store,
+                            session,
+                            trace_id,
+                            context_parent,
+                            &turn,
+                            now_nanos,
+                            &mut emitted,
+                        )?;
+                        (session.to_string(), SpanId::derive(session, &turn.key))
+                    }
+                };
+                let at = at_unix_nano.unwrap_or(now_nanos);
+                emitted.push(Span {
+                    trace_id,
+                    span_id: match identity {
+                        RequestIdentity::Scope => SpanId::derive(&scope, &format!("api:{key}")),
+                        RequestIdentity::Response => SpanId::derive(root, &format!("api:{key}")),
+                    },
+                    parent_span_id: Some(parent),
+                    name: "model_request".into(),
+                    kind: SpanKind::Client,
+                    start_unix_nano: at,
+                    end_unix_nano: at,
+                    status: status.clone(),
+                    attributes: attrs,
+                });
+            }
+            SpanOp::SettleTools {
+                pending,
+                outcome,
+                attrs,
+            } => {
+                let open = match pending {
+                    Pending::Ids(ids) => ids
+                        .iter()
+                        .filter(|id| !id.is_empty())
+                        .map(|id| store.peek_open(session, &format!("tool:{id}")))
+                        .filter_map(Result::transpose)
+                        .collect::<Result<Vec<_>, _>>()?
+                        .into_iter()
+                        .filter(|open| !is_settled(open))
+                        .collect(),
+                    Pending::Turn => {
+                        let turn = resolve_turn(
+                            store,
+                            root,
+                            parsed.agent_id.as_deref(),
+                            session,
+                            parsed.turn_id.as_deref(),
+                            false,
+                        )?;
+                        let parent = SpanId::derive(session, &turn.key).to_hex();
+                        store.open_tools(OpenTools::UnderParent {
+                            scope: session,
+                            parent_span_id: &parent,
+                        })?
+                    }
+                    Pending::Agent(id) => {
+                        store.open_tools(OpenTools::InScope(&agent_scope(root, id)))?
+                    }
+                    Pending::Session => store.open_tools(OpenTools::InScopes {
+                        root,
+                        child_prefix: &format!("{}:{root}:agent:", root.len()),
+                    })?,
+                };
+                for opened in open {
+                    emitted.push(settle(store, trace_id, opened, *outcome, attrs, now_nanos)?);
+                }
+            }
             SpanOp::Mark { name, attrs } => {
-                let turn = resolve_turn(store, session, parsed.turn_id.as_deref(), false)?;
-                op_turn_id = Some(effective_turn_id(
+                let turn = resolve_turn(
+                    store,
                     root,
                     parsed.agent_id.as_deref(),
+                    session,
                     parsed.turn_id.as_deref(),
-                    &turn.key,
-                ));
+                    false,
+                )?;
+                op_turn_id = Some(turn.id.clone());
                 ensure_turn_span(
                     store,
                     session,
@@ -413,9 +543,73 @@ fn effective_turn_id(
     }
 }
 
+/// A subagent's execution scope inside its root session. Length prefixes keep
+/// distinct (root, agent) pairs from ever producing the same scope.
+fn agent_scope(root: &str, agent_id: &str) -> String {
+    format!("{}:{root}:agent:{}:{agent_id}", root.len(), agent_id.len())
+}
+
+/// Close one still-open tool invocation with a settlement. The span keeps its
+/// open identity, parent, name and turn; only definite outcomes consume the
+/// open record, so an inferred one yields to a result that arrives later.
+fn settle(
+    store: &Store,
+    trace_id: TraceId,
+    opened: OpenSpan,
+    outcome: Settlement,
+    settle_attrs: &Attrs,
+    now_nanos: u64,
+) -> Result<Span, gently_store::StoreError> {
+    let by = attr(settle_attrs, "gently.settled_by").unwrap_or_default();
+    match outcome.is_final() {
+        true => drop(store.take_open(&opened.session_id, &opened.logical_key)?),
+        false => store.mark_settled(&opened.session_id, &opened.logical_key, &by)?,
+    }
+    let (status, attrs) = outcome.close();
+    let attrs = merge_attrs(attrs, settle_attrs);
+    let session = opened.session_id.clone();
+    let key = opened.logical_key.clone();
+    let mut span = closed_span(
+        Some(opened),
+        &session,
+        trace_id,
+        &key,
+        "",
+        SpanKind::Client,
+        now_nanos,
+        &status,
+        &attrs,
+        None,
+    );
+    let name = attr(&span.attributes, "gently.tool_name").unwrap_or_else(|| span.name.clone());
+    let id = attr(&span.attributes, "gently.tool_use_id");
+    span.attributes = tool_metadata(span.attributes, &name, id.as_deref(), "closed");
+    Ok(span)
+}
+
+/// Whether an inferred settlement already closed this open record.
+fn is_settled(open: &OpenSpan) -> bool {
+    serde_json::from_str::<Attrs>(&open.attrs_json)
+        .map(|attrs| attrs.iter().any(|(k, _)| k == SETTLEMENT))
+        .unwrap_or(false)
+}
+
+/// Bookkeeping marker on an open record; never part of an emitted span.
+const SETTLEMENT: &str = "gently.settlement";
+
+fn attr(attrs: &Attrs, key: &str) -> Option<String> {
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, value)| value.clone())
+}
+
 /// The turn an op belongs to: its logical key (the span-id seed), display name,
 /// per-session ordinal, and whether this is the first time the turn was seen.
 struct TurnRef {
+    /// Effective `gently.turn_id`: harness-supplied when present, or a
+    /// deterministic scope-unique counter id (`turn:<n>` / `agent:<id>:turn:<n>`).
+    id: String,
     key: String,
     name: String,
     ordinal: u64,
@@ -426,11 +620,13 @@ struct TurnRef {
 /// (Codex, and Claude whenever `prompt_id` is present), the turn span is keyed
 /// by that stable id and named by its per-session ordinal, so out-of-order
 /// `Stop`s and tool events resolve the correct turn. Otherwise (Claude counter
-/// turns, before 2.1.196) we fall back to the monotonic counter, where key and
-/// name coincide. `opening` only affects the counter path: a new turn advances
-/// the counter; other ops read the current.
+/// turns, before 2.1.196, or Antigravity) we fall back to the monotonic counter,
+/// where key and name coincide. `opening` only affects the counter path: a new
+/// turn advances the counter; other ops read the current.
 fn resolve_turn(
     store: &Store,
+    root: &str,
+    agent_id: Option<&str>,
     session: &str,
     turn_id: Option<&str>,
     opening: bool,
@@ -449,7 +645,9 @@ fn resolve_turn(
             (n, f, turn_key(n))
         }
     };
+    let id = effective_turn_id(root, agent_id, turn_id, &key);
     Ok(TurnRef {
+        id,
         key,
         name: turn_key(ordinal),
         ordinal,
@@ -492,6 +690,7 @@ fn ensure_turn_span(
     if !turn.first_sight {
         return Ok(());
     }
+    store.record_turn_start(session, &turn.id, now_nanos)?;
     let attrs = merge_attrs(
         vec![("gently.event".to_string(), "TurnInferred".to_string())],
         &turn_attrs(None, Some(turn.ordinal)),
@@ -508,6 +707,22 @@ fn ensure_turn_span(
         &attrs,
     )?);
     Ok(())
+}
+
+/// The executing agent of a model request: its id, and its type while the
+/// agent's SubagentStart record is still open.
+fn agent_attrs(agent_id: &str, open: Option<&OpenSpan>) -> Attrs {
+    let agent_type = open
+        .and_then(|record| serde_json::from_str::<Attrs>(&record.attrs_json).ok())
+        .and_then(|attrs| {
+            attrs
+                .into_iter()
+                .find(|(key, _)| key == "gently.agent_type")
+        })
+        .filter(|(_, value)| !value.is_empty());
+    std::iter::once(("gently.agent_id".to_string(), agent_id.to_string()))
+        .chain(agent_type)
+        .collect()
 }
 
 /// Merge `base` with `overrides`, keeping keys unique. An overriding key
@@ -565,7 +780,8 @@ fn open_provisional(
         .peek_open(session, logical_key)?
         .and_then(|s| serde_json::from_str(&s.attrs_json).ok())
         .unwrap_or_default();
-    let attrs = merge_attrs(existing_attrs, attrs);
+    let mut attrs = merge_attrs(existing_attrs, attrs);
+    attrs.retain(|(key, _)| key != SETTLEMENT);
     let opened = store.reopen_provisional(&open(
         logical_key,
         parent,
@@ -626,7 +842,34 @@ fn close(
     duration_ms: Option<u64>,
 ) -> Result<Span, gently_store::StoreError> {
     let opened = store.take_open(session, logical_key)?;
+    Ok(closed_span(
+        opened,
+        session,
+        trace_id,
+        logical_key,
+        name,
+        kind,
+        end_nanos,
+        status,
+        close_attrs,
+        duration_ms,
+    ))
+}
 
+/// The completed span for an open record (if any) plus close information.
+#[allow(clippy::too_many_arguments)]
+fn closed_span(
+    opened: Option<OpenSpan>,
+    session: &str,
+    trace_id: TraceId,
+    logical_key: &str,
+    name: &str,
+    kind: SpanKind,
+    end_nanos: u64,
+    status: &Status,
+    close_attrs: &Attrs,
+    duration_ms: Option<u64>,
+) -> Span {
     // duration_ms (when the harness supplies it) is the most accurate width:
     // the gap between two separate hook processes includes hook overhead.
     let dur_nanos = duration_ms.map(|ms| ms.saturating_mul(1_000_000));
@@ -643,7 +886,8 @@ fn close(
     // Merge the open-event attrs with the close-event attrs, deduping by key so
     // a paired span (e.g. PreToolUse + PostToolUse) carries unique keys; the
     // close (later) value wins, per the OTLP "attribute keys are unique" rule.
-    let attributes = merge_attrs(opened_attrs, close_attrs);
+    let mut attributes = merge_attrs(opened_attrs, close_attrs);
+    attributes.retain(|(key, _)| key != SETTLEMENT);
 
     let (span_id, parent, span_kind, span_name) = match &opened {
         Some(o) => (
@@ -660,7 +904,7 @@ fn close(
         ),
     };
 
-    Ok(Span {
+    Span {
         trace_id,
         span_id,
         parent_span_id: parent,
@@ -670,7 +914,7 @@ fn close(
         end_unix_nano: end_nanos,
         status: status.clone(),
         attributes,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1827,5 +2071,627 @@ mod tests {
         assert_eq!(stop[0].start_unix_nano, 200);
         assert_eq!(stop[0].end_unix_nano, 600);
         assert_eq!(stop[0].status, Status::Ok);
+    }
+
+    #[test]
+    fn antigravity_stop_settles_unclosed_tools_and_allows_late_result() {
+        let (_d, store) = store();
+        let h = Antigravity;
+        apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "ag-settle",
+                "rootConversationId": "ag-settle",
+                "invocationNum": 0
+            }))
+            .unwrap(),
+            100,
+        )
+        .unwrap();
+        let opened = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "ag-settle",
+                "rootConversationId": "ag-settle",
+                "toolCall": {"id": "call_bg", "name": "run_command", "args": {"CommandLine": "sleep"}}
+            }))
+            .unwrap(),
+            200,
+        )
+        .unwrap();
+        let stop = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "Stop",
+                "conversationId": "ag-settle",
+                "rootConversationId": "ag-settle",
+                "terminationReason": "USER_CANCELED"
+            }))
+            .unwrap(),
+            300,
+        )
+        .unwrap();
+        let settled = stop
+            .iter()
+            .find(|s| s.span_id == opened[0].span_id)
+            .expect("open tool should be settled on Stop");
+        assert_eq!(settled.status, Status::Unset);
+        assert!(has_attr(settled, "gently.tool_state", "closed"));
+        assert!(has_attr(settled, "gently.settled_by", "Stop"));
+        assert!(has_attr(settled, "gently.interrupted", "true"));
+        assert!(has_attr(settled, "gently.turn_id", "turn:1"));
+
+        // A late PostToolUse still supersedes the inferred settlement with the real result.
+        let late = apply(
+            &store,
+            &h.parse(&json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "ag-settle",
+                "rootConversationId": "ag-settle",
+                "error": "",
+                "result": "done",
+                "toolCall": {"id": "call_bg", "name": "run_command", "args": {}}
+            }))
+            .unwrap(),
+            450,
+        )
+        .unwrap();
+        assert_eq!(late[0].span_id, opened[0].span_id);
+        assert_eq!(late[0].start_unix_nano, 200);
+        assert_eq!(late[0].end_unix_nano, 450);
+        assert_eq!(late[0].status, Status::Ok);
+    }
+
+    // --- Settling invocations that never report a result -------------------
+    // Shapes follow Claude Code 2.1.332 and Codex 0.172.0 payloads; values are
+    // invented.
+
+    fn run(store: &Store, harness: &dyn Harness, raw: serde_json::Value, now: u64) -> Vec<Span> {
+        apply(store, &harness.parse(&raw).unwrap(), now).unwrap()
+    }
+
+    fn tool_span<'a>(spans: &'a [Span], id: &str) -> Option<&'a Span> {
+        spans
+            .iter()
+            .find(|span| has_attr(span, "gently.tool_use_id", id) && span.kind == SpanKind::Client)
+    }
+
+    fn claude_pre(id: &str) -> serde_json::Value {
+        json!({"hook_event_name": "PreToolUse", "session_id": "s", "prompt_id": "p1",
+            "tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": "synthetic"}})
+    }
+
+    #[test]
+    fn claude_batch_closes_a_denied_call_as_not_executed_and_leaves_executed_calls() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt_id": "p1", "prompt": "x"}),
+            1,
+        );
+        let opened = run(&s, &h, claude_pre("tu_denied"), 10);
+        run(&s, &h, claude_pre("tu_ran"), 11);
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s", "prompt_id": "p1",
+            "tool_name": "Bash", "tool_use_id": "tu_ran", "tool_response": {}, "duration_ms": 1}),
+            20,
+        );
+        // PermissionRequest carries no tool_use_id; the prompt is refused and
+        // neither PostToolUse nor PostToolUseFailure follows.
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PermissionRequest", "session_id": "s", "prompt_id": "p1",
+            "tool_name": "Bash", "tool_input": {}}),
+            25,
+        );
+        let batch = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PostToolBatch", "session_id": "s",
+            "prompt_id": "p1", "tool_calls": [
+                {"tool_name": "Bash", "tool_use_id": "tu_ran", "tool_input": {}, "tool_response": "synthetic"},
+                {"tool_name": "Bash", "tool_use_id": "tu_denied", "tool_input": {}, "tool_response": "synthetic refusal"}
+            ]}),
+            30,
+        );
+
+        let denied = tool_span(&batch, "tu_denied").expect("denied call is closed");
+        assert_eq!(
+            denied.span_id,
+            tool_span(&opened, "tu_denied").unwrap().span_id
+        );
+        assert_eq!(denied.parent_span_id, Some(SpanId::derive("s", "turn:p1")));
+        assert_eq!((denied.start_unix_nano, denied.end_unix_nano), (10, 30));
+        assert_eq!(denied.status, Status::Error(None));
+        assert!(has_attr(denied, "gently.error_type", "not_executed"));
+        assert!(has_attr(denied, "gently.tool_state", "closed"));
+        assert!(has_attr(denied, "gently.settled_by", "PostToolBatch"));
+        assert!(
+            has_attr(denied, "gently.event", "PreToolUse"),
+            "keeps its execution event"
+        );
+        assert!(has_attr(denied, "gently.turn_id", "p1"));
+        assert!(
+            tool_span(&batch, "tu_ran").is_none(),
+            "an executed call is never re-closed"
+        );
+        assert!(s.peek_open("s", "tool:tu_denied").unwrap().is_none());
+        // Nothing is left for Stop to settle.
+        let stop = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "Stop", "session_id": "s", "prompt_id": "p1"}),
+            40,
+        );
+        assert!(stop.iter().all(|span| span.kind != SpanKind::Client));
+    }
+
+    #[test]
+    fn claude_classifier_denial_closes_its_call_as_permission_denied() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        run(&s, &h, claude_pre("tu_auto"), 10);
+        let spans = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PermissionDenied", "session_id": "s",
+            "prompt_id": "p1", "tool_name": "Bash", "tool_use_id": "tu_auto",
+            "tool_input": {}, "reason": "synthetic"}),
+            20,
+        );
+        let denied = tool_span(&spans, "tu_auto").unwrap();
+        assert_eq!(denied.status, Status::Error(None));
+        assert!(has_attr(denied, "gently.error_type", "permission_denied"));
+        assert!(
+            spans.iter().any(|span| span.name == "PermissionDenied"),
+            "marker kept"
+        );
+        assert!(s.peek_open("s", "tool:tu_auto").unwrap().is_none());
+    }
+
+    #[test]
+    fn claude_stop_settles_only_its_own_turn_and_a_late_result_still_closes() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        run(
+            &s,
+            &h,
+            claude_pre("tu_old_turn")
+                .as_object()
+                .cloned()
+                .map(|mut v| {
+                    v.insert("prompt_id".into(), json!("p0"));
+                    serde_json::Value::Object(v)
+                })
+                .unwrap(),
+            5,
+        );
+        run(&s, &h, claude_pre("tu_open"), 10);
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PreToolUse", "session_id": "s", "prompt_id": "p1",
+            "agent_id": "child", "tool_name": "Read", "tool_use_id": "tu_child", "tool_input": {}}),
+            11,
+        );
+        let stop = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "Stop", "session_id": "s", "prompt_id": "p1"}),
+            50,
+        );
+        let settled = tool_span(&stop, "tu_open").expect("open call settled at turn end");
+        assert_eq!(settled.status, Status::Error(None));
+        assert!(has_attr(settled, "gently.error_type", "no_result"));
+        assert!(has_attr(settled, "gently.settled_by", "Stop"));
+        assert!(
+            tool_span(&stop, "tu_old_turn").is_none(),
+            "another turn is untouched"
+        );
+        assert!(
+            tool_span(&stop, "tu_child").is_none(),
+            "a subagent scope is untouched"
+        );
+        // Inferred: the record stays, so a late result keeps start and parent.
+        let late = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "prompt_id": "p1", "tool_name": "Bash", "tool_use_id": "tu_open", "tool_response": {}}),
+            60,
+        );
+        let closed = tool_span(&late, "tu_open").unwrap();
+        assert_eq!(
+            (closed.span_id, closed.start_unix_nano),
+            (settled.span_id, 10)
+        );
+        assert_eq!(closed.parent_span_id, settled.parent_span_id);
+        assert_eq!(closed.status, Status::Ok);
+    }
+
+    #[test]
+    fn subagent_stop_settles_the_child_scope_and_session_end_settles_everything() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "SubagentStart", "session_id": "s", "prompt_id": "p1",
+            "agent_id": "child", "agent_type": "Explore"}),
+            1,
+        );
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PreToolUse", "session_id": "s", "prompt_id": "p1",
+            "agent_id": "child", "tool_name": "Read", "tool_use_id": "tu_child", "tool_input": {}}),
+            2,
+        );
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PreToolUse", "session_id": "s", "prompt_id": "p1",
+            "agent_id": "other", "tool_name": "Read", "tool_use_id": "tu_other", "tool_input": {}}),
+            3,
+        );
+        run(&s, &h, claude_pre("tu_root"), 4);
+        let stopped = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "SubagentStop", "session_id": "s",
+            "prompt_id": "p1", "agent_id": "child", "agent_type": "Explore"}),
+            10,
+        );
+        let child = tool_span(&stopped, "tu_child").expect("child tool settled");
+        assert_eq!(
+            child.span_id,
+            SpanId::derive(&agent_scope("s", "child"), "tool:tu_child")
+        );
+        assert!(tool_span(&stopped, "tu_other").is_none());
+        assert!(tool_span(&stopped, "tu_root").is_none());
+        assert!(stopped.iter().any(|span| span.name == "agent:child"));
+        let ended = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "SessionEnd", "session_id": "s", "reason": "other"}),
+            20,
+        );
+        for id in ["tu_other", "tu_root"] {
+            let span =
+                tool_span(&ended, id).unwrap_or_else(|| panic!("{id} settled at session end"));
+            assert!(has_attr(span, "gently.settled_by", "SessionEnd"));
+        }
+        assert!(
+            tool_span(&ended, "tu_child").is_none(),
+            "settled once, at SubagentStop"
+        );
+    }
+
+    #[test]
+    fn codex_stop_errors_unreported_calls_and_interrupt_does_not() {
+        let (_d, s) = store();
+        let h = Codex;
+        let pre = |id: &str, turn: &str| {
+            json!({"hook_event_name": "PreToolUse", "session_id": "s",
+            "turn_id": turn, "model": "m", "permission_mode": "default", "cwd": "/w",
+            "transcript_path": null, "tool_name": "apply_patch", "tool_input": {"command": "x"},
+            "tool_use_id": id})
+        };
+        run(&s, &h, pre("call_failed", "t1"), 10);
+        let stop = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "Stop", "session_id": "s", "turn_id": "t1",
+            "stop_hook_active": false, "last_assistant_message": null}),
+            20,
+        );
+        let failed = tool_span(&stop, "call_failed").unwrap();
+        assert_eq!(failed.status, Status::Error(None));
+        assert!(has_attr(failed, "gently.error_type", "no_result"));
+        assert!(has_attr(failed, "gently.turn_id", "t1"));
+
+        run(&s, &h, pre("call_cut", "t2"), 30);
+        let interrupted = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "Interrupt", "session_id": "s", "turn_id": "t2"}),
+            40,
+        );
+        let cut = tool_span(&interrupted, "call_cut").unwrap();
+        assert_eq!(cut.status, Status::Unset);
+        assert!(has_attr(cut, "gently.interrupted", "true"));
+        assert!(lacks_attr(cut, "gently.error_type"));
+    }
+
+    #[test]
+    fn subagent_stop_without_start_or_activity_emits_no_agent_span() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        // Claude stops internal loops that were never started as subagents.
+        let phantom = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "SubagentStop", "session_id": "s",
+            "prompt_id": "p1", "agent_id": "internal", "agent_type": "",
+            "last_assistant_message": "synthetic"}),
+            10,
+        );
+        assert!(
+            phantom.iter().all(|span| !span.name.starts_with("agent:")),
+            "{phantom:?}"
+        );
+
+        // A missed start with recorded child activity still closes the agent.
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PreToolUse", "session_id": "s", "prompt_id": "p1",
+            "agent_id": "late", "tool_name": "Read", "tool_use_id": "tu_late", "tool_input": {}}),
+            20,
+        );
+        let late = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "SubagentStop", "session_id": "s",
+            "prompt_id": "p1", "agent_id": "late", "agent_type": "Explore"}),
+            30,
+        );
+        assert!(late.iter().any(|span| span.name == "agent:late"));
+
+        // An observed start always closes normally.
+        run(
+            &s,
+            &h,
+            json!({"hook_event_name": "SubagentStart", "session_id": "s", "prompt_id": "p1",
+            "agent_id": "real", "agent_type": "Plan"}),
+            40,
+        );
+        let real = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "SubagentStop", "session_id": "s",
+            "prompt_id": "p1", "agent_id": "real", "agent_type": "Plan"}),
+            50,
+        );
+        let agent = real.iter().find(|span| span.name == "agent:real").unwrap();
+        assert_eq!((agent.start_unix_nano, agent.end_unix_nano), (40, 50));
+    }
+
+    #[test]
+    fn subagent_usage_parents_to_its_agent_or_to_the_session_when_it_never_started() {
+        let (_d, s) = store();
+        let request = |agent: &str| Parsed {
+            event_name: String::new(),
+            session_id: "s".into(),
+            cwd: String::new(),
+            transcript_path: None,
+            turn_id: None,
+            agent_id: None,
+            ops: vec![SpanOp::ModelRequest {
+                key: format!("msg-{agent}"),
+                identity: RequestIdentity::Response,
+                at_unix_nano: Some(7),
+                parent: RequestParent::Agent(agent.into()),
+                status: Status::Ok,
+                attrs: vec![],
+            }],
+        };
+        run(
+            &s,
+            &ClaudeCode,
+            json!({"hook_event_name": "SubagentStart", "session_id": "s",
+            "agent_id": "real", "agent_type": "Plan"}),
+            1,
+        );
+        let real = apply(&s, &request("real"), 10).unwrap();
+        assert_eq!(
+            real[0].parent_span_id,
+            Some(SpanId::derive("s", "agent:real"))
+        );
+        assert_eq!(real[0].span_id, SpanId::derive("s", "api:msg-real"));
+        assert_eq!((real[0].start_unix_nano, real[0].end_unix_nano), (7, 7));
+        let internal = apply(&s, &request("internal"), 10).unwrap();
+        assert_eq!(
+            internal[0].parent_span_id,
+            Some(SpanId::derive("s", "session"))
+        );
+        assert!(lacks_attr(&internal[0], "gently.turn_id"));
+    }
+
+    #[test]
+    fn a_settled_call_is_settled_once_and_a_real_result_still_closes_it() {
+        let (_d, s) = store();
+        let h = Codex;
+        let pre = |id: &str, turn: &str| {
+            json!({"hook_event_name": "PreToolUse", "session_id": "s",
+            "turn_id": turn, "tool_name": "Bash", "tool_input": {}, "tool_use_id": id})
+        };
+        run(&s, &h, pre("call_cut", "t1"), 10);
+        run(&s, &h, pre("call_lost", "t1"), 11);
+        let interrupted = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "Interrupt", "session_id": "s", "turn_id": "t1"}),
+            20,
+        );
+        assert_eq!(
+            tool_span(&interrupted, "call_cut").unwrap().end_unix_nano,
+            20
+        );
+        for (end, event) in [(10_000, "SessionEnd"), (99_000, "SessionEnd")] {
+            let ended = run(
+                &s,
+                &h,
+                json!({"hook_event_name": event, "session_id": "s"}),
+                end,
+            );
+            assert!(
+                tool_span(&ended, "call_cut").is_none() && tool_span(&ended, "call_lost").is_none(),
+                "an interrupted call is not re-settled later as an error: {ended:?}"
+            );
+        }
+        // A real result still closes it once, with its original start.
+        let late = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "turn_id": "t1", "tool_name": "Bash", "tool_use_id": "call_cut", "tool_response": "x"}),
+            100_000,
+        );
+        let closed = tool_span(&late, "call_cut").unwrap();
+        assert_eq!(closed.start_unix_nano, 10);
+        assert!(lacks_attr(closed, "gently.settlement"));
+        assert!(lacks_attr(closed, "gently.interrupted"));
+        assert!(s.peek_open("s", "tool:call_cut").unwrap().is_none());
+    }
+
+    #[test]
+    fn repeated_session_ends_settle_a_stop_settled_call_only_once() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        run(&s, &h, claude_pre("tu_x"), 10);
+        let stop = run(
+            &s,
+            &h,
+            json!({"hook_event_name": "Stop", "session_id": "s", "prompt_id": "p1"}),
+            20,
+        );
+        assert_eq!(tool_span(&stop, "tu_x").unwrap().end_unix_nano, 20);
+        for end in [10_000, 99_000] {
+            let ended = run(
+                &s,
+                &h,
+                json!({"hook_event_name": "SessionEnd", "session_id": "s"}),
+                end,
+            );
+            assert!(tool_span(&ended, "tu_x").is_none(), "{ended:?}");
+        }
+    }
+
+    #[test]
+    fn subagent_usage_names_its_agent_and_the_type_it_started_as() {
+        let (_d, s) = store();
+        let request = |agent: &str| Parsed {
+            event_name: String::new(),
+            session_id: "s".into(),
+            cwd: String::new(),
+            transcript_path: None,
+            turn_id: None,
+            agent_id: None,
+            ops: vec![SpanOp::ModelRequest {
+                key: format!("msg-{agent}"),
+                identity: RequestIdentity::Response,
+                at_unix_nano: Some(7),
+                parent: RequestParent::Agent(agent.into()),
+                status: Status::Ok,
+                attrs: vec![("gently.model".into(), "model-x".into())],
+            }],
+        };
+        run(
+            &s,
+            &ClaudeCode,
+            json!({"hook_event_name": "SubagentStart", "session_id": "s",
+            "agent_id": "typed", "agent_type": "Explore"}),
+            1,
+        );
+        let attr = |span: &Span, key: &str| {
+            span.attributes
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let typed = apply(&s, &request("typed"), 10).unwrap();
+        assert_eq!(attr(&typed[0], "gently.agent_id").as_deref(), Some("typed"));
+        assert_eq!(
+            attr(&typed[0], "gently.agent_type").as_deref(),
+            Some("Explore")
+        );
+        assert_eq!(attr(&typed[0], "gently.model").as_deref(), Some("model-x"));
+        // Read after the agent closed (or never opened): id only.
+        let untyped = apply(&s, &request("late"), 10).unwrap();
+        assert_eq!(
+            attr(&untyped[0], "gently.agent_id").as_deref(),
+            Some("late")
+        );
+        assert_eq!(attr(&untyped[0], "gently.agent_type"), None);
+        // Main-thread usage names no agent.
+        let main = apply(
+            &s,
+            &Parsed {
+                ops: vec![SpanOp::ModelRequest {
+                    key: "msg-main".into(),
+                    identity: RequestIdentity::Response,
+                    at_unix_nano: Some(7),
+                    parent: RequestParent::Context,
+                    status: Status::Ok,
+                    attrs: vec![],
+                }],
+                ..request("unused")
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!(attr(&main[0], "gently.agent_id"), None);
+    }
+
+    #[test]
+    fn codex_request_ids_are_unique_per_thread_and_claude_message_ids_per_session() {
+        let (_d, s) = store();
+        // Codex request ids are minted per thread: the same id in two
+        // subagents is two responses.
+        let request = |agent: &str| {
+            json!({"kind": "sampling", "request_id": "req-1", "attempt_number": 1,
+                "session_id": "s", "thread_id": agent, "turn_id": "t", "model": "m",
+                "agent_id": agent, "agent_type": "worker", "hook_event_name": "PostModelRequest",
+                "status": "completed", "token_usage": {"input_tokens": 1, "output_tokens": 1}})
+        };
+        let a = run(&s, &Codex, request("thread-a"), 10);
+        let b = run(&s, &Codex, request("thread-b"), 20);
+        let id = |spans: &[Span]| {
+            spans
+                .iter()
+                .find(|s| s.name == "model_request")
+                .unwrap()
+                .span_id
+        };
+        assert_eq!(
+            id(&a),
+            SpanId::derive(&agent_scope("s", "thread-a"), "api:req-1:1")
+        );
+        assert_ne!(id(&a), id(&b));
+        // A response id names one response in the root session, whichever
+        // scope reports it: the hook and the rollout's record coincide.
+        let mut answered = request("thread-a");
+        answered["response_id"] = json!("resp-1");
+        let c = run(&s, &Codex, answered, 30);
+        assert_eq!(id(&c), SpanId::derive("s", "api:resp-1"));
+        // A Claude message id names one response wherever its line is read.
+        let response = |parent: RequestParent| Parsed {
+            event_name: String::new(),
+            session_id: "s".into(),
+            cwd: String::new(),
+            transcript_path: None,
+            turn_id: None,
+            agent_id: None,
+            ops: vec![SpanOp::ModelRequest {
+                key: "msg_1".into(),
+                identity: RequestIdentity::Response,
+                at_unix_nano: Some(5),
+                parent,
+                status: Status::Ok,
+                attrs: vec![],
+            }],
+        };
+        let main = apply(&s, &response(RequestParent::Context), 30).unwrap();
+        let child = apply(&s, &response(RequestParent::Agent("thread-a".into())), 40).unwrap();
+        assert_eq!(main[0].span_id, child[0].span_id);
+        assert_eq!(main[0].span_id, SpanId::derive("s", "api:msg_1"));
     }
 }

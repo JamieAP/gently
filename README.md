@@ -179,6 +179,10 @@ fingerprints. Optional raw fields are encrypted before local persistence to
 only the readers in an owner-signed, locally pinned tenant policy. Capture,
 ciphertext cloud sync and reader resolution are independent and disabled by
 default. Cloudflare receives opaque ciphertext and never a raw-decryption key.
+Gently does not read Claude Code transcripts unless `capture_usage = true`,
+which `gently init --claude` writes and announces; it then keeps only token
+counts, the model and message/request ids from them. Codex usage comes from
+its own `PostModelRequest` hook.
 
 [Enroll Mac/Linux readers](docs/guides/encrypted-raw-values.md), including a
 recovery device, before enabling capture. Readers unlock their identity only

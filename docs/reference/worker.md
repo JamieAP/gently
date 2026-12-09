@@ -53,6 +53,7 @@ Every path below also requires `tenant_id=TENANT` in its query string.
 | `GET /v1/query?op=trace&trace_id=TRACE_ID` | read | One trace, with effective bounds; add `page=1` (and `cursor`, `limit`) for [bounded pages](#bounded-full-trace-queries) |
 | `GET /v1/query?op=spans` | read | Limited, filtered span search |
 | `GET /v1/query?op=stats` | read | Tenant-wide tool rollups |
+| `GET /v1/query?op=usage` | read | [Token usage rollups](#token-usage-rollups) per API response |
 | `POST /v1/raw-values` | ingest | Store an immutable encrypted raw object |
 | `GET /v1/raw-values/RAW_REF` | read | Fetch that tenant's opaque ciphertext object |
 | `GET /v1/whoami` | authenticated | Protocol probe for the request |
@@ -105,6 +106,7 @@ arguments. Use the [CLI](cli.md) for tables and waterfalls, or
 | `turns` | `trace_id` (required), `since`, `until`, `limit`, `order` |
 | `spans` | `trace_id`, `session_id`, `harness`, `tool_name`, `turn_id`, `name`, `status`, `kind`, `since`, `until`, `limit`, `order` |
 | `stats` | `trace_id`, `turn_id` |
+| `usage` | `group_by`, `since`, `until`, `harness`, `session_id`, `trace_id`, `turn_id`, `model`, `agent`, `cwd`, `order`, `limit` |
 
 Text filters are exact matches. `since` and `until` are inclusive bounds on raw
 span start, supplied as decimal Unix nanosecond strings. In `traces`, filtering
@@ -148,11 +150,17 @@ through JavaScript clients.
 
 | Result | Fields |
 | --- | --- |
-| Trace summary | `trace_id`, `session_id`, `harness`, `start`, `last_activity`, `span_count`, `error_count`, `turn_count` |
+| Trace summary | `trace_id`, `session_id`, `harness`, `start`, `last_activity`, `span_count`, `error_count`, `turn_count`, `usage` |
 | Span row | `span_id`, `trace_id`, `parent_span_id`, `name`, `kind`, `start_unix_nano`, `end_unix_nano`, `status`, `session_id`, `harness`, `tool_name`, `tool_use_id`, `turn_id`, `attrs_json`, `resource_json`, `ingested_unix_nano` |
 | Single-trace additions | `effective_start_unix_nano`, `effective_end_unix_nano` |
-| Turn summary | `turn_id`, `turn_span_id`, `name`, `parent_span_id`, `ordinal`, `start`, `end`, `span_count`, `tool_count`, `error_count`, `prompt_bytes` |
+| Turn summary | `turn_id`, `turn_span_id`, `name`, `parent_span_id`, `ordinal`, `start`, `end`, `span_count`, `tool_count`, `error_count`, `prompt_bytes`, `usage` |
 | Tool stats | `tool_name`, `span_count`, `error_count`, `avg_duration_ms` |
+| Usage rollup (an object) | `group_by`, `groups`, `totals`, `truncated`, `recorded`; see [token usage rollups](#token-usage-rollups) |
+
+A trace's or turn's `usage` is `null` when no API usage was recorded for it,
+else `{calls, input_tokens, cache_read_tokens, cache_write_tokens,
+output_tokens, reasoning_tokens, prompt_tokens_max}` with the meanings below.
+An older Worker omits the field.
 
 Optional context and end fields can be null. `attrs_json` and `resource_json`
 are strings encoding OTLP key/value arrays, not embedded JSON arrays. The Worker
@@ -220,6 +228,12 @@ uses `(tenant_id, span_id)` as the primary key and preserves the earliest report
 latest reported end-or-start. Status, name, parent, and attribute fields come
 from the report whose end-or-start is latest. Equal ending timestamps favor
 the incoming report, so conflicting metadata at a tie depends on delivery order.
+Three rules stop a later report degrading what is stored: a report never
+clears a stored `turn_id`; a `model_request` report without `gently.agent_id`
+or `gently.agent_type` keeps the stored ones (its counts still replace the
+stored counts); and a `model_request` marked `gently.usage.copied = "true"` (a
+response read from another session's transcript, such as a fork) is stored
+only when nothing is stored for that span, never replacing a row.
 Changing a span's trace ID returns `409`, including conflicts within a single
 request; repeated reports for the same logical span remain valid. Each row has an authoritative immutable
 `source_device_id` from authentication. A different device cannot update that
@@ -293,11 +307,120 @@ touches nothing else. Both backfills change only `turn_id`, so no trace
 generation advances. On a remote D1 with a very large table, chunk the backfill UPDATEs by
 rowid before applying: each must finish within the 30 s statement limit.
 
+`usage_calls`, the `usage_projection` and `usage_counted` views and three
+triggers on `spans` come from `worker/migrations/0004_usage_calls.sql`; see
+[token usage rollups](#token-usage-rollups). Its backfill reads
+`model_request` rows through `idx_spans_name_start` only, so its cost is
+proportional to usage spans already stored, not to the table: on a database
+with no usage spans it is a few index seeks.
+
 `raw_values` keys immutable envelopes by `(tenant_id, raw_ref)`, with capture
 device, key epoch and creation time. D1 stores bounded ciphertext directly;
 no R2 bucket or decryption broker is provisioned. Databases from early development
 builds, before the tenant/encrypted schema, are not migrated: initialize a fresh
 database after an explicit reset of that disposable state. See [schema.sql](https://github.com/JamieAP/gently/blob/main/worker/schema.sql).
+
+## Token usage rollups
+
+Every `model_request` span (one API response, captured from Claude Code
+transcripts and Codex `PostModelRequest`) is projected into `usage_calls`, one
+narrow row of counts. Triggers on `spans` maintain the projection on insert,
+merge and delete, so it always equals the projection of the stored spans,
+whichever Worker version wrote them and however the spans were split into
+envelopes, reordered or re-delivered. A re-reported span replaces its row.
+
+Rollups read `usage_counted`, which keeps one row per API response,
+identified by `gently.message.id` (Claude), `gently.response_id` (Codex), else
+`gently.request_id` and `gently.attempt`. A response recorded under two span ids
+(a transcript copied into a forked or resumed session) counts once, under the
+lowest span id. This does not depend on how span ids are derived.
+
+Token types stay apart, normalised in one place, the `usage_projection` view:
+
+| Field | Claude Code | Codex |
+| --- | --- | --- |
+| `input_tokens` (uncached) | `input_tokens` | `input_tokens` − `cached_input_tokens` − `cache_write_input_tokens` (Codex input includes both) |
+| `cache_read_tokens` | `cache_read_input_tokens` | `cached_input_tokens` |
+| `cache_write_tokens` | `cache_creation_input_tokens` | `cache_write_input_tokens` |
+| `cache_write_5m_tokens`, `cache_write_1h_tokens` | the TTL split of cache writes | 0 (no TTL reported) |
+| `output_tokens` | `output_tokens` (includes thinking) | `output_tokens` (includes reasoning) |
+| `reasoning_tokens` | `output_tokens_details.thinking_tokens` | `reasoning_output_tokens` |
+| `prompt_tokens` | input + cache read + cache write: what the call sent | same |
+
+The convention is told by `gently.usage.source`: `hook` (Codex's own report)
+uses the inclusive one, anything else (`transcript`, Claude) does not. A missing
+cached or cache-write count is 0, so a Codex report without
+`cached_input_tokens` is still normalised, and uncached input never goes below
+0. A span with no source falls back to the key names: one carrying
+`gently.usage.cached_input_tokens` is inclusive. `reasoning_tokens` is part of
+`output_tokens`; never add the two.
+
+`op=usage` parameters:
+
+| Parameter | Meaning |
+| --- | --- |
+| `group_by` | Comma-separated, up to four of `harness`, `model`, `session` (returns `trace_id`, `session_id`), `turn` (`trace_id`, `turn_id`), `agent_type` (`main` for the main agent, `unknown` for a subagent whose type was not known), `agent` (`agent_id`, `agent_type`), `cwd`, `day`, `week` (the UTC Monday). Default `model`. |
+| `since`, `until` | Inclusive bounds on the call's time, decimal Unix nanoseconds. |
+| `harness`, `session_id`, `trace_id`, `turn_id`, `model`, `cwd` | Exact filters. |
+| `agent` | `main` or `subagent`. |
+| `order` | `tokens` (prompt + output, default), `calls`, `input`, `cache_read`, `cache_write`, `output`, `reasoning`, `prompt_max`, `over_200k`, all descending, or `key` (ascending by the group columns). Ties order by the group columns. |
+| `limit` | Groups returned, 1–1,000, default 50. |
+
+The response is one object: `group_by`; `groups`, each with its group columns
+and the metrics; `totals`, the same metrics over every matching call (not only
+the returned groups); `truncated`, whether more groups matched than `limit`;
+and `recorded`, whether the tenant has any usage at all. `recorded: false`
+means nothing was ever captured, so zero totals are not a measurement. Metrics:
+`calls`, `reported_calls` (calls that carried usage; a failed Codex request
+may not), `error_calls`, the token fields above, `prompt_tokens_max`,
+`calls_over_100k`, `calls_over_200k`, `calls_over_500k` (calls whose prompt
+exceeded each size), and `first` and `last` (decimal nanosecond strings).
+A turn group with a null `turn_id` holds calls that carry no turn. Invalid
+parameters return `400`; a Worker without the operation returns `404`.
+
+Prices never reach the collector. Weighting is done by the client from the
+owner's own table; see [`gently usage`](cli.md#gently-usage).
+
+Cost: each usage span costs about 60 µs more to store (the trigger's
+projection) and other spans nothing measurable. `usage_calls` and its indexes
+take about 350 bytes per call. Queries read `usage_calls` through an index on
+time, session, or trace and turn, never `spans`; a week of calls or one session
+is milliseconds, and a rollup over 1.1 million calls with no filter about one
+second on a laptop (see the S8 entry of the
+[capture-completeness plan](../plans/2026-11-30-capture-completeness.md)).
+
+### Check and rebuild `usage_calls`
+
+`usage_calls` is a projection of the stored spans, never a source of truth. The
+triggers keep it equal, but nothing else would notice if it drifted (a trigger
+dropped by a hand-edited database, rows written or deleted by an operator, a
+restore that copied one table without the other). Two read-and-repair scripts
+live in `worker/sql/`:
+
+- `usage-calls-check.sql` is read-only. It returns one row per drifted span, as
+  `problem`, `tenant_id`, `span_id`, in that order, and no rows when there is
+  no drift. `missing`: a projected span with no `usage_calls` row, so its usage
+  is not counted. `orphan`: a `usage_calls` row with no projected span, so it
+  counts usage that never happened. `differs`: the row exists but a column
+  differs from the projection.
+- `usage-calls-rebuild.sql` makes `usage_calls` exactly equal to the
+  projection for every tenant, in one batch of two statements: delete the rows
+  whose span is not projected, then insert every projected row that is absent
+  or differs. The table is never emptied, so a rollup running meanwhile never
+  sees a half-built table; it is idempotent, and a clean database is unchanged.
+
+From `worker/`, against the local database:
+
+```sh
+npx wrangler d1 execute gently --local --file sql/usage-calls-check.sql
+npx wrangler d1 execute gently --local --file sql/usage-calls-rebuild.sql
+npx wrangler d1 execute gently --local --file sql/usage-calls-check.sql
+```
+
+Use `--remote` in place of `--local` for a deployed database. Check, rebuild
+only if rows came back, then check again; the second check returns an empty
+`results`. Both read the projection of every usage span (about 50 µs each), so
+run them in a quiet period on a large database.
 
 ## Encrypted raw object contract
 

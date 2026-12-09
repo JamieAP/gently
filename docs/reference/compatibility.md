@@ -1,5 +1,91 @@
 # Coding-agent compatibility
 
+## Checked on 9 December 2026
+
+> **Changed in this release:** Gently adds Google Antigravity support
+> (`gently init --antigravity`), synthesizes scoped `gently.turn_id` values for
+> counter-keyed turns, and can read Claude Code transcripts to record
+> per-response token usage when `capture_usage = true`. The key is absent by
+> default, so an upgrade alone reads nothing; `gently init --claude` writes it
+> and says so. Only counts, the model, the stop reason and message/request ids
+> are kept. Codex usage arrives through its `PostModelRequest` hook and reads no
+> file.
+
+Claude Code 2.1.340, Codex CLI 0.175.0, and Antigravity CLI 1.5.27. Evidence, in
+order: Codex's hook schema and dispatcher (checked at `rust-v0.172.0` and
+re-verified against installed `0.175.0`); the hook-input builders and event list
+in installed Claude Code `2.1.332`–`2.1.340` plus headless captures; live
+`agy 1.5.27` headless captures for Antigravity; and the attribute census of
+spans already collected.
+
+| Harness × event | Fields | Gently |
+| --- | --- | --- |
+| Claude, every event | `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode`, `agent_id`, `agent_type`, `effort.level`; `scratchpad_dir` | Supported; `scratchpad_dir` (a path) ignored. `model` is not on ordinary events. |
+| Claude `SessionStart` | `source`, `model`, `agent_type`, `session_title`, cache estimates | Supported; `session_title` kept as a byte length. |
+| Claude `UserPromptSubmit` | `prompt`, `session_title` | Supported (lengths only). |
+| Claude `PreToolUse` / `PostToolUse` / `PostToolUseFailure` | `tool_*`, `duration_ms`, `error`, `is_interrupt`, `mcp_server` | Supported; `mcp_server` kept. |
+| Claude `PostToolBatch` | `tool_calls[]` with `tool_name`, `tool_input`, `tool_use_id`, `tool_response` | Supported; settles still-open ids (previously mark only). |
+| Claude `PermissionRequest` | `tool_name`, `tool_input`, `permission_suggestions`; no `tool_use_id` | Marker. |
+| Claude `PermissionDenied` | `tool_use_id`, `reason`; auto-mode classifier denials only | Settles the call (previously mark only). |
+| Claude `Stop` / `SubagentStop` | `stop_hook_active`, `last_assistant_message`, `background_tasks`, `session_crons`; SubagentStop also `agent_id`, `agent_type` (empty for internal loops), `agent_transcript_path` | Supported; task and cron counts kept. SubagentStop without a start or activity adds no agent span. |
+| Claude `PreSkillShellCommand` (new) | `tool_name`, `tool_input.command`, `tool_use_id`, `command_name`, `command_source`, `invoked_by` | Registered; marker with tool metadata, command name as a byte length. |
+| Claude `WorktreeCreate` / `WorktreeRemove` | replace Git operations | Deliberately not registered. |
+| Claude other 19 events | unchanged since 2.1.291 | Supported as before. |
+| Codex tool, prompt, stop, compaction events | `turn_id`, `model`, `permission_mode`, `agent_id`/`agent_type` (thread-spawned subagents only) | Supported. Review, compaction and other internal subagents send no `agent_id`, so their tools file under the main thread. |
+| Codex `PostToolUse` | `tool_response` is the output text for shell; no exit code | Status stays unset for shell; a call without `PostToolUse` is settled at turn end. |
+| Codex `write_stdin`, code-mode `wait` | no PreToolUse by design; a poll that sees completion emits the original command's `PostToolUse` | Nothing to register. |
+| Codex `PreModelRequest` / `PostModelRequest` (new) | `kind`, `request_id`, `attempt_number`, `thread_id`, `turn_id`, `model`; Post adds `status`, `error`, `token_usage`, `response_id` | `PostModelRequest` registered with `async = true`; one `model_request` span per response attempt with token usage. `PreModelRequest` not registered. |
+| Antigravity `SessionStart` | `conversationId`, `rootConversationId`, `cwd`, `workspaceRoots`, `modelName`, `transcriptPath` | Supported; child conversations (`rootConversationId != conversationId`) scope under `agent:<conversationId>` in the root trace, with child transcripts on `gently.agent_transcript_path`. |
+| Antigravity `PreInvocation` / `PostInvocation` | `invocationNum`, `initialNumSteps`, `lastUserInput` | `invocationNum == 0` (or omitted) opens a counter-keyed turn with `lastUserInput` measured as `gently.prompt.bytes` and synthetic `gently.turn_id`; follow-up invocations and `PostInvocation` become turn markers. |
+| Antigravity `PreToolUse` / `PostToolUse` | `stepIdx`, `toolCall.{id,name,args}`, `result`, `error` | Supported (lengths only for `args`, `result`, `error`); non-empty `error` marks error status. |
+| Antigravity `Stop` | `executionNum`, `terminationReason`, `error`, `fullyIdle`, `continuationActive` | Supported; allowlisted `terminationReason` maps status and settles still-open turn tools (`USER_CANCELED` as interrupted, others as `no_result`). Hook stdout stays strictly empty on all 6 events. |
+
+### Files read by `gently usage backfill`
+
+`gently usage backfill` reads the harnesses' own records, read-only, as
+observed in Codex rollouts written by releases up to 0.172.0 and Claude Code
+2.1.332 transcripts. Codex rollouts without `token_usage_record` lines (none
+observed) cannot be backfilled.
+
+| Source | Fields used |
+| --- | --- |
+| Codex `session_meta` | `id`, `session_id`, `cwd`, `source` (main thread, thread-spawned subagent with its role, or internal such as guardian auto-review); the first one in a file is the thread's own |
+| Codex `turn_context` | `turn_id`, `model`, `effort`, `cwd` |
+| Codex `token_usage_record` | `response_id`, `thread_id`, `session_id`, `turn_id`, `usage` |
+| Codex `compacted` | `compaction_response_id`, naming the compaction response |
+| Claude main transcript | `projects/<project>/<session>.jsonl`: assistant lines with `sessionId`, `message.id`, `message.usage`, `cwd`, timestamp |
+| Claude subagents | `<session>/subagents/agent-<id>.jsonl` and `<session>/subagents/workflows/<run>/agent-<id>.jsonl`; the filename gives the agent id and `agentType` comes from the `.meta.json` beside it |
+
+`event_msg/token_count` is never read: it repeats, and forked or guardian
+threads start at the parent's running total.
+
+**Codex usage span identity changed in this release.** A `PostModelRequest`
+response is now keyed by `response_id` within the root session; before, it was
+the request id and attempt within the executing scope. An attempt with no
+response keeps the request id and attempt. No released version emitted Codex
+usage spans, so no stored span changes. The new key is what makes a backfilled
+Codex response the same span as the live one.
+
+Usage capture was checked live on 1 December 2026 with one Codex 0.172.0
+`exec` session and one Claude Code 2.1.333 headless session, each with the
+hooks supplied for that run only: every API response the rollout or transcripts
+recorded became exactly one `model_request` span with equal token counts, a
+turn id and the right agent (details in the plan's S6 and S7 entries). Codex
+ran `PostModelRequest` asynchronously as registered.
+
+Token usage capture can be re-checked on any machine with
+`scripts/usage-completeness.py`, which compares Gently's `model_request` spans
+with Codex rollouts' `token_usage_record` lines and Claude transcripts'
+per-`message.id` usage; see
+[Verify token usage capture](../guides/troubleshooting.md#verify-token-usage-capture).
+
+Unregistered events are never delivered by either harness. A registered event
+Gently does not model becomes a turn marker with a receipt, so it is visible
+rather than dropped; rerun `gently init` after upgrading Gently to register
+newly modelled events.
+
+## Baseline of 5–6 October 2026
+
 Checked on 5–6 October 2026 against the installed runtimes and current official
 hook references. This records a compatibility baseline, not a claim that every
 future release or desktop execution mode exposes the same events.
@@ -70,8 +156,11 @@ default. Raw payloads never enter ordinary OTLP exports. See
 Hook fidelity covers what the runtime sends to a configured, trusted hook.
 It cannot recover absent events, hidden reasoning, every intermediate assistant
 message, unsupported tools, binary attachments or a complete transcript from
-metadata alone. Gently records supplied transcript paths but does not scrape
-transcripts or native authentication stores. Missing IDs can limit parentage;
+metadata alone. Gently records supplied transcript paths and, by default,
+does not read transcripts or native authentication stores. With
+`capture_usage = true` (written by `gently init --claude`) it reads only the
+per-response usage records of Claude transcripts, keeping counts, the model
+and message/request ids; it never keeps or seals transcript content. Missing IDs can limit parentage;
 storage failures, queue trimming and absent closing hooks can limit delivery.
 
 Claude's `WorktreeCreate` and `WorktreeRemove` hooks replace worktree operations.

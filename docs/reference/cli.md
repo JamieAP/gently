@@ -9,10 +9,10 @@ Use `gently --help` or `gently <command> --help` for command syntax;
 | Command | Collector URL and token required? |
 | --- | --- |
 | `hook` | No. Events queue locally without credentials. |
-| `init`, `uninstall`, `status`, `state`, `raw`, `quarantine` | No. These use local configuration and files. |
+| `init`, `uninstall`, `status`, `state`, `raw`, `quarantine`, `usage backfill` | No. These use local configuration and files. |
 | `waterfall` | No. Reads stdin without loading configuration or local state. |
 | `export` | Yes. |
-| `traces`, `trace`, `spans`, `stats`, `whoami`, `mcp` | URL plus token, or a local query watcher on Unix. |
+| `traces`, `trace`, `spans`, `stats`, `usage`, `whoami`, `mcp` | URL plus token, or a local query watcher on Unix. |
 
 Set `GENTLY_COLLECTOR_URL` and supply `GENTLY_TOKEN` to the process that exports
 or queries. Installing hooks does not supply a token to agent processes.
@@ -172,8 +172,12 @@ Normally the harness invokes this command, rather than a person.
 
 It records span updates in the local SQLite outbox. With a configured collector
 URL and token, it can start a detached exporter. Without them, it queues locally.
-Once dispatched, the hook writes nothing to stdout and suppresses processing
-errors so it exits successfully; argument-parsing errors are separate.
+Once dispatched, the hook suppresses processing errors so it exits successfully;
+argument-parsing errors are separate. It writes nothing to stdout, with one
+exception: on `SessionStart`, when export has been stalled longer than
+`stale_export_warning_hours` (default 6; `0` disables), it prints a single
+`{"systemMessage": "..."}` JSON line that Claude Code and Codex show to you. See
+[Export stalled](../guides/troubleshooting.md#export-stalled).
 
 ## `gently export`
 
@@ -244,9 +248,9 @@ issue, then use `gently export`; collector authentication and tenant checks stil
 apply. Retry of an absent/already retried row fails explicitly. Ciphertext retry
 remains `gently export --retry-raw-quarantine`.
 
-## `gently status [--json]`
+## `gently status [--json | --check]`
 
-Print local queue depth, quarantine count, configured collector URL, transport
+Print the export state first, then local queue depth, quarantine count, configured collector URL, transport
 preference, consecutive failures, last attempt, last success, and last error.
 It does not contact the collector or verify that a token works. Capture health is
 separate from export health: it reports the last capture time and outcome, plus
@@ -266,8 +270,22 @@ when recipient policy is unavailable or expired. Recipient policy is verified
 using only public files, with a seven-day expiry warning; status never unlocks a
 reader.
 
+The first row, `export_state`, is `idle` (nothing queued), `flowing` (queued but
+draining or young) or a `STALLED: ...` summary: the oldest queued span is more
+than one hour old and no export has succeeded within the last hour. See
+[Export stalled](../guides/troubleshooting.md#export-stalled).
+
+`--check` prints nothing and exits 0 when export is idle or flowing. When it is
+stalled it writes the summary to stderr and exits 3, so a scheduler can alert on
+it. When the queue drains but envelopes sit in quarantine (the collector
+refused them, so they were not delivered) the state is `rejecting` and it exits
+4. Other errors exit 1. It cannot be combined with `--json`.
+
 `--json` prints one object with `capture`, `policy`, `export` and `raw` sections,
-without raw payloads or exporter error strings. `raw` contains `objects`,
+without raw payloads or exporter error strings. `export` includes `state`
+(`idle`, `flowing`, `stalled` or `rejecting`) and `oldest_pending_unix_nano` (`null` when
+nothing is queued) beside `pending`, `quarantined`, `consecutive_failures`,
+`last_attempt_unix_nano` and `last_ok_unix_nano`. `raw` contains `objects`,
 `bytes`, `pending`, `pending_bytes`, `delivered`, `delivered_bytes`,
 `quarantined`, `quarantined_bytes`,
 `last_rejection_status` (HTTP status or `null`), `budget_bytes` (`null`,
@@ -402,6 +420,151 @@ Return span counts, error counts, and mean raw duration per tool, ordered by spa
 count descending. `--trace-id` limits the rollup to one trace and `--turn-id`
 (which requires `--trace-id`) to one turn. There are no other filters or
 percentile metrics. An old collector ignores both silently.
+
+## `gently usage`
+
+```sh
+gently usage                                   # by model, all time
+gently usage --by day --last 30d --order key   # a timeline
+gently usage --by session --last 7d --order cache_read --limit 10
+gently usage --by turn --session-id SESSION_ID
+gently usage --by agent_type,model --harness claude-code
+gently usage --by session --prices ~/prices.json --order cost
+gently usage --json
+```
+
+Where did the tokens go: one row per group of API responses, with uncached
+input, cache read, cache write, output and reasoning kept apart (cache reads
+are usually most of the tokens, so a single total misleads), the largest
+prompt, and how many calls sent more than 200k. A summary line gives the
+totals and the cache-read share. `--by` takes up to four of `harness`, `model`,
+`session`, `turn`, `agent_type`, `agent`, `cwd`, `day` and `week` (default
+`model`). Filters: `--last 7d|24h|90m` or `--since`/`--until` (decimal Unix
+nanoseconds), `--harness`, `--session-id`, `--trace-id`, `--turn-id`,
+`--model`, `--agent main|subagent` and `--cwd`. `--order` takes `tokens`
+(default), `calls`, `input`, `cache_read`, `cache_write`, `output`,
+`reasoning`, `prompt_max`, `over_200k`, `key` (by group, for timelines) or
+`cost`. `--limit` caps the groups (default 50); the summary always covers every
+matching call. The fields and their Claude/Codex normalisation are in the
+[Worker reference](worker.md#token-usage-rollups). Each API response counts
+once, even when two sessions recorded it.
+
+Gently has no built-in prices. With a price table, `--prices FILE` or
+`usage-prices.json` in the state directory, each group also gets
+`estimated_usd`, labelled `configured`:
+
+```json
+{"usd_per_million_tokens": {
+  "example-model-large": {"input": 5, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10, "output": 25},
+  "example-model-*":     {"input": 1, "cache_read": 0.1, "cache_write_5m": 1.25, "cache_write_1h": 2, "output": 5}
+}}
+```
+
+An exact model name wins over the longest matching `prefix*`. Cache writes
+with no TTL (Codex) take the 5m rate; reasoning is priced as output. Calls of
+models missing from the table are never priced and never silently dropped from
+a figure: a group, or the total, that includes any of them has no
+`estimated_usd` (`null` in JSON, `-` in the table) rather than a partial sum.
+Each group and the totals carry `unpriced_calls` and `unpriced_tokens` (prompt
+plus output tokens of those calls, zero when fully priced), and the report's
+`pricing` lists the unpriced models. `--order cost` puts groups without a
+figure last, in the usual group order. Rates are
+flat: the table cannot express long-context surcharges, so read
+`calls_over_200k` alongside the figure. Weighting needs every group split by
+model, so a rollup of more than 1,000 such groups is refused; narrow it.
+
+When no usage was ever recorded, the command says so and how to enable
+capture instead of printing zeros. A collector or local query watcher older
+than this release is named as the thing to restart.
+
+To check that capture is complete rather than only present, compare the
+recorded responses with the harnesses' own rollouts and transcripts:
+`python3 scripts/usage-completeness.py --query --since INSTALL_TIME` (see
+[Verify token usage capture](../guides/troubleshooting.md#verify-token-usage-capture)).
+
+## `gently usage backfill`
+
+```sh
+gently usage backfill --dry-run --exclude-cwd CLIENT
+gently usage backfill --exclude-cwd CLIENT
+gently usage backfill --harness codex --since 2026-09-01 --until 2026-12-01
+gently usage backfill --dry-run --json
+```
+
+Record the token usage the harnesses already wrote to disk: Claude Code
+transcripts and Codex rollouts, which live capture misses for any session that
+ran before install. Running the command is the consent to read those files. It
+neither reads nor changes `capture_usage`. It only reads transcripts and
+rollouts and never writes under the harness directories.
+
+| Flag | Meaning |
+| --- | --- |
+| `--harness claude\|codex` | Only this harness. Default: both. |
+| `--exclude-cwd VALUE` | Repeatable, case-insensitive substring; see below. |
+| `--since WHEN`, `--until WHEN` | Window `[since, until)`. `WHEN` is `YYYY-MM-DD` (UTC midnight) or `YYYY-MM-DDTHH:MM:SSZ`. |
+| `--dry-run` | Print what would be recorded; write nothing. |
+| `--json` | Print the summary, with per-session counts, as JSON. |
+| `--claude-dir DIR` | Default `$CLAUDE_CONFIG_DIR` or `~/.claude`; reads `projects/`. |
+| `--codex-home DIR` | Default `$CODEX_HOME` or `~/.codex`; reads `sessions/` and `archived_sessions/`, plain `.jsonl` or zstd `.jsonl.zst`. |
+
+It records the same `model_request` spans live capture produces. Claude uses
+live capture's own parser and crediting: a response is the span of the line's
+`sessionId` and `message.id`, and a copy in another session's transcript is
+marked `gently.usage.copied`. Subagent transcripts
+(`<session>/subagents/agent-<id>.jsonl`) and workflow agents
+(`<session>/subagents/workflows/<run>/agent-<id>.jsonl`) give the agent id and,
+from the `.meta.json` beside them, the agent type. A turn id is set only from
+turns Gently recorded locally, never guessed. Codex gets one span per rollout
+`token_usage_record`, keyed by `response_id`; `event_msg/token_count` is never
+read. A spawned subagent's agent id is its thread id and its type its role (or
+`default`), a guardian auto-review's type is `guardian`, and a compaction
+response gets `gently.request_kind = compaction`. A response already captured
+live is one response with the live attribution, in either order. See
+[S10 design](../plans/2026-11-30-capture-completeness.md#s10-usage-backfill).
+
+`--exclude-cwd` matches case-insensitively, both as typed and in Claude's
+folder-name encoding (every character that is not a letter or digit becomes
+`-`), so a full path such as `/work/client.co` also matches the project folder
+`-work-client-co`. A directory or file whose path matches is skipped before it
+is opened or listed. A Claude response whose line cwd matches is dropped. A
+Codex rollout's path does not name its cwd, so a rollout is read up to its
+first `session_meta` line (its first line in every rollout observed); when that
+thread's cwd matches, nothing more is read and nothing of it is kept, printed
+or counted. A record whose turn cwd matches is dropped. The encoded match can
+only leave more out. Only ids and counts are printed.
+
+Rows go through the normal outbox, at most 32 spans and 768 KiB each, in short
+transactions with a pause between them so hooks are not starved. Queued span
+ids are remembered locally, so an interrupted run (Ctrl-C, crash) resumes and a
+re-run queues nothing. Responses live capture already read are counted as
+already recorded, not queued. A Claude main transcript read cleanly to its end
+moves its live cursor forward, so live capture does not read it again. The
+command starts the exporter if none is running. Progress goes to stderr, at
+most once a second.
+
+The dry run prints, per harness: files read, not modified since `--since`,
+skipped unopened and unreadable; sessions; responses (counted
+once per call key, as the collector counts them, with the span count); already
+recorded; would record; left out by `--exclude-cwd` and the window; duplicate
+copies; lines longer than 16 MiB, skipped without being held in memory; and
+token totals as `gently usage` shows them.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Done. |
+| 2 | Partial: some files were unreadable; the rest are recorded. Run again. |
+| 3 | Nothing to do: every response found is already recorded. |
+| 1 | An error, such as no configuration or state store. |
+
+Upgrade the collector together with the CLI: with an older collector a live
+Codex report that arrives after a backfill of the same response may not replace
+it. The response still counts once. After the run, wait for `gently status` to
+show the backlog drained, then check completeness (see
+[Verify a backfill](../guides/troubleshooting.md#verify-a-backfill)):
+
+```sh
+python3 scripts/usage-completeness.py --query --since 2026-09-01 --backfill --exclude-cwd CLIENT
+```
 
 ## `gently whoami --pane <pane>`
 

@@ -18,12 +18,14 @@ Codex registrations also require the agent's hook trust step.
 | Action | Claude Code | Codex | Antigravity |
 | --- | --- | --- | --- |
 | Session open/close | `SessionStart` / `SessionEnd` | `SessionStart` / `SessionEnd` | `SessionStart` / — |
+| Model response and token usage | `Stop`, `StopFailure` and `SessionEnd` read new lines of `transcript_path` (and catch up subagent transcripts already being read); `SubagentStop` reads `agent_transcript_path`. Each assistant message becomes one `model_request` span keyed by `message.id` and the line's own `sessionId` (so a forked session's copied lines are the original session's spans), at the line's timestamp, under that session or subagent, stamped with the `gently.turn_id` of the turn running at the line's own timestamp (none for a line older than every turn Gently has seen), with `gently.usage.*` (input, output, cache read, cache creation 5m/1h, thinking, web search/fetch), `gently.model`, `gently.request_id` and `gently.stop_reason`. At most 16 MiB and 256 responses per transcript per event, queued in rows separate from the event's own. Only with `capture_usage = true` (off by default; `gently init --claude` turns it on). | `PostModelRequest` (Codex 0.172.0+, registered `async`) emits one `model_request` span per response attempt, keyed by `request_id` and `attempt_number`, in its turn. It carries `gently.usage.*` token counts, `gently.model`, `gently.response_id`, `gently.request_kind`, `gently.request_status` and an error byte length; completed is ok, failed is error, cancelled is unset. | — |
 | Turn open/close | `UserPromptSubmit` / `Stop` | `UserPromptSubmit` / `Stop` | `PreInvocation` (`invocationNum == 0`) / `Stop` |
 | Failed or interrupted turn | `StopFailure` closes with error status. | `Interrupt` closes with unset status and an interruption attribute. | `Stop` maps `ERROR` / limit reasons to error status and `USER_CANCELED` to unset status with `gently.interrupted = "true"`. |
 | Tool open/close | `PreToolUse` / `PostToolUse`; `PostToolUseFailure` closes with error status. | `PreToolUse` / `PostToolUse` | `PreToolUse` / `PostToolUse` (non-empty `error` closes with error status) |
+| Tool settlement | `PermissionDenied`, `PostToolBatch`, `Stop`, `StopFailure`, `SubagentStop` and `SessionEnd` close invocations still open without a result hook. | `Stop`, `Interrupt`, `SubagentStop` and `SessionEnd` do the same. | `Stop` closes invocations still open in the turn without a result hook (`USER_CANCELED` settles as interrupted). |
 | Subagent open/close | `SubagentStart` / `SubagentStop` | `SubagentStart` / `SubagentStop` | Child conversations with `rootConversationId != conversationId` scope under `agent:<conversationId>` in the root trace. |
 | Compaction markers | `PreCompact`, `PostCompact` | `PreCompact`, `PostCompact` | — |
-| Turn markers | `PermissionRequest`, `PermissionDenied`, `PostToolBatch`, `UserPromptExpansion`, `TaskCreated`, `TaskCompleted`, `Elicitation`, `ElicitationResult` | `PermissionRequest` | Follow-up `PreInvocation` (`invocationNum > 0`), `PostInvocation` |
+| Turn markers | `PermissionRequest`, `PermissionDenied`, `PostToolBatch`, `PreSkillShellCommand`, `UserPromptExpansion`, `TaskCreated`, `TaskCompleted`, `Elicitation`, `ElicitationResult` | `PermissionRequest` | Follow-up `PreInvocation` (`invocationNum > 0`), `PostInvocation` |
 | Context markers | `Setup`, `Notification`, `InstructionsLoaded`, `ConfigChange`, `CwdChanged`, `DirectoryAdded`, `FileChanged`, `MessageDisplay`, `TeammateIdle`, `PreModelSwitch`, `PostModelSwitch` | — | — |
 
 A turn marker attaches to the current or inferred turn. Context markers attach
@@ -33,7 +35,7 @@ also emits an immutable `hook:<Event>` receipt with a complete payload byte leng
 except instant markers, whose own span carries `gently.hook_payload.bytes`.
 Opt-in encrypted capture and explicit reader resolution can retain and return
 that normalized JSON.
-Init registers 31 Claude, 12 Codex and 6 Antigravity events. Claude worktree create/remove
+Init registers 32 Claude, 13 Codex and 6 Antigravity events. Claude worktree create/remove
 handlers are intentionally excluded because they replace Git operations.
 
 Claude and Codex adapters require string `session_id` and `hook_event_name` fields;
@@ -68,7 +70,14 @@ On `SubagentStart`, parent selection depends on the payload and local state:
   supplied prompt/turn ID when needed.
 
 A matching local open record supplies parentage on close. If that record is
-missing, the close falls back to turn parentage. These fallbacks preserve a
+missing but the child's scope recorded activity, the close falls back to turn
+parentage. Claude also sends `SubagentStop` for internal loops that never fire
+`SubagentStart` and run no hooked tools; with neither an open record nor scope
+activity, Gently adds no agent span and keeps only the `hook:SubagentStop`
+receipt. If a real subagent's `SubagentStop` is processed before its
+`SubagentStart` (separate hook processes can race), the stop is treated the
+same way and the later start leaves a provisional agent span that nothing
+closes; its tools and receipts are unaffected. These fallbacks preserve a
 record but cannot always recover nested caller context from incomplete payloads.
 
 ## Status and content handling
@@ -90,10 +99,14 @@ opaque tool results remain unset. A Codex tool named with the `mcp__` prefix and
 a structured result containing a `content` array is treated as an MCP result:
 boolean `isError: true` means error; false or absent means success. Malformed
 `isError` values remain unset. Arbitrary shell output is not interpreted as a
-success or failure signal.
+success or failure signal. Codex 0.172.0 sends a shell command's `PostToolUse`
+with its output text only, never its exit code, so a non-zero exit stays unset;
+a call whose handler fails sends no `PostToolUse` and is settled at turn end.
 
 Claude batch events create one marker instead of repeating individual tool
-closes. Content-bearing tool diagnostics, API failure details, compaction and
+closes; only an id still open after the batch's own result hooks is settled.
+See [settled tools](../concepts/trace-model.md#settled-tools) for every
+settling event and status. Content-bearing tool diagnostics, API failure details, compaction and
 batch values emit byte lengths and can be retained only as encrypted raw
 fields. Public content hashes are not emitted. Recognized error categories and selected lifecycle
 metadata may remain readable; freeform details are not raw status text.

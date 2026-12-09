@@ -933,6 +933,7 @@ describe("op=turns", () => {
   type Turn = {
     turn_id: string; turn_span_id: string | null; name: string | null; parent_span_id: string | null; ordinal: number | null;
     start: string; end: string; span_count: number; tool_count: number; error_count: number; prompt_bytes: number | null;
+    usage: unknown;
   };
 
   it("summarises one row per turn in a trace", async () => {
@@ -942,7 +943,7 @@ describe("op=turns", () => {
     expect(rows).toEqual([{
       turn_id: "turn-abc", turn_span_id: SPAN_ID_2, name: "turn:1", parent_span_id: null, ordinal: 1,
       start: "1700000000000000000", end: "1700000004000000000",
-      span_count: 3, tool_count: 1, error_count: 0, prompt_bytes: 42,
+      span_count: 3, tool_count: 1, error_count: 0, prompt_bytes: 42, usage: null,
     }]);
     await env.DB.prepare("UPDATE spans SET status = 2 WHERE span_id = ?").bind(SPAN_ID_1).run();
     expect((await (await q(`&trace_id=${TRACE_ID}`)).json<Turn[]>())[0].error_count).toBe(1);
@@ -968,15 +969,15 @@ describe("op=turns", () => {
     expect(rows).toEqual([
       {
         turn_id: "root-2", turn_span_id: "t310000000000000", name: "turn:2", parent_span_id: "r300000000000000", ordinal: 2,
-        start: "1700000000000000000", end: "1700000000000000100", span_count: 2, tool_count: 0, error_count: 0, prompt_bytes: null,
+        start: "1700000000000000000", end: "1700000000000000100", span_count: 2, tool_count: 0, error_count: 0, prompt_bytes: null, usage: null,
       },
       {
         turn_id: "sub-2", turn_span_id: "t320000000000000", name: "turn:2", parent_span_id: "g300000000000000", ordinal: 2,
-        start: "1700000000000000050", end: "1700000000000000080", span_count: 1, tool_count: 0, error_count: 0, prompt_bytes: null,
+        start: "1700000000000000050", end: "1700000000000000080", span_count: 1, tool_count: 0, error_count: 0, prompt_bytes: null, usage: null,
       },
       {
         turn_id: "unparsable", turn_span_id: "t330000000000000", name: "turn:x", parent_span_id: "r300000000000000", ordinal: null,
-        start: "1700000000000000200", end: "1700000000000000210", span_count: 1, tool_count: 0, error_count: 0, prompt_bytes: null,
+        start: "1700000000000000200", end: "1700000000000000210", span_count: 1, tool_count: 0, error_count: 0, prompt_bytes: null, usage: null,
       },
     ]);
     // An explicit gently.turn_ordinal outranks the name.

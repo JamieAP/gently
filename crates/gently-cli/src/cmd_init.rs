@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
 
-/// Observational Claude Code events checked through the 2.1.291 schema.
+/// Observational Claude Code events checked through 2.1.332, which emits these
+/// plus the two worktree replacers.
 /// WorktreeCreate/Remove replace Git operations and must remain user-owned.
 /// FileChanged observes existing watchers; the omitted matcher adds no files.
 const MODELED_EVENTS: &[&str] = &[
@@ -46,6 +47,7 @@ const MODELED_EVENTS: &[&str] = &[
     "PreModelSwitch",
     "Elicitation",
     "ElicitationResult",
+    "PreSkillShellCommand",
 ];
 
 pub fn run_claude(resolve_raw_values: bool) -> Result<()> {
@@ -55,17 +57,66 @@ pub fn run_claude(resolve_raw_values: bool) -> Result<()> {
     let exe = std::env::current_exe().context("cannot resolve current executable")?;
 
     scaffold_config(&cfg)?;
-    let added_hooks = install_hooks(&home, &exe)?;
-    install_mcp(&home, &exe, resolve_raw_values)?;
+    let hooks_path = home.join(".claude").join("settings.json");
+    let mcp_path = home.join(".claude.json");
+    let cfg_path = cfg.state_dir.join("config.toml");
+    // Stage and validate all three files before publishing any edit.
+    let (settings, added_hooks) = stage_claude_hooks(&hooks_path, &exe)?;
+    let mcp_config = stage_claude_mcp(&mcp_path, &exe, resolve_raw_values)?;
+    let (usage_doc, usage) = stage_usage_capture(&cfg_path)?;
+    write_json(&hooks_path, &settings)?;
+    write_json(&mcp_path, &mcp_config)?;
+    if let Some(doc) = usage_doc {
+        write_toml_doc(&cfg_path, &doc)?;
+    }
 
     eprintln!("gently: installed {added_hooks} hook event(s) into ~/.claude/settings.json");
     eprintln!("gently: registered MCP server 'gently' in ~/.claude.json");
-    eprintln!(
-        "gently: config at {}",
-        cfg.state_dir.join("config.toml").display()
-    );
+    eprintln!("{}", usage.message());
+    eprintln!("gently: config at {}", cfg_path.display());
     eprintln!("gently: set collector_url there or GENTLY_COLLECTOR_URL, and inherit GENTLY_TOKEN from your secret launcher, then restart your session");
     Ok(())
+}
+
+/// What init did about reading Claude transcripts for token usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsageCapture {
+    /// The key was absent: init turned it on.
+    Enabled,
+    /// The owner's explicit setting is kept.
+    Kept(bool),
+}
+
+impl UsageCapture {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Enabled => "gently: enabled Claude transcript usage capture (capture_usage = true in config.toml; token counts, model and ids only); set it to false to turn it off",
+            Self::Kept(true) => "gently: Claude transcript usage capture is on (capture_usage = true)",
+            Self::Kept(false) => "gently: Claude transcript usage capture stays off (capture_usage = false); set it to true to record token usage",
+        }
+    }
+}
+
+/// Init is the owner's consent to read Claude transcripts for usage: an
+/// absent key becomes `capture_usage = true`; an explicit value is kept.
+fn stage_usage_capture(path: &Path) -> Result<(Option<DocumentMut>, UsageCapture)> {
+    harden_existing_file(path)?;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read Gently configuration at {}", path.display()))?;
+    let mut doc = text.parse::<DocumentMut>().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid Gently configuration TOML at {}; inspect the file before retrying init",
+            path.display()
+        )
+    })?;
+    if let Some(existing) = doc.get("capture_usage") {
+        let on = existing
+            .as_bool()
+            .context("capture_usage in config.toml must be true or false")?;
+        return Ok((None, UsageCapture::Kept(on)));
+    }
+    doc["capture_usage"] = value(true);
+    Ok((Some(doc), UsageCapture::Enabled))
 }
 
 /// The coding agent whose registrations a command edits.
@@ -479,9 +530,11 @@ fn scaffold_config(cfg: &Config) -> Result<()> {
         # export_batch = 512          # OTLP envelope rows per export request\n\
         # export_timeout_secs = 15    # per-request export timeout\n\
         # query_timeout_secs = 30     # per-request query / MCP timeout\n\
+        # stale_export_warning_hours = 6  # warn at SessionStart after this many stalled hours; 0 disables\n\
         # tenant_id = \"personal\"      # must match the collector principal\n\
         # device_id = \"local\"         # distinct capture host within the tenant\n\
         # capture_raw_values = false  # retain encrypted raw values using public reader policy\n\
+        # capture_usage = false       # read Claude transcripts for token usage; init --claude sets true\n\
         # sync_raw_values = false     # upload opaque ciphertext to the collector\n\
         # resolve_raw_values = false  # decrypt for CLI/MCP on an enrolled reader\n\
         # raw_manifest = \"/path/to/signed-manifest.json\"\n\
@@ -491,9 +544,8 @@ fn scaffold_config(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn install_hooks(home: &Path, exe: &Path) -> Result<usize> {
-    let path = home.join(".claude").join("settings.json");
-    let mut settings = read_json(&path)?;
+fn stage_claude_hooks(path: &Path, exe: &Path) -> Result<(Value, usize)> {
+    let mut settings = read_json(path)?;
     let command = format!("{} hook", shell_quote(exe));
 
     let hooks = settings
@@ -524,13 +576,11 @@ fn install_hooks(home: &Path, exe: &Path) -> Result<usize> {
         added += 1;
     }
 
-    write_json(&path, &settings)?;
-    Ok(added)
+    Ok((settings, added))
 }
 
-fn install_mcp(home: &Path, exe: &Path, resolve_raw_values: bool) -> Result<()> {
-    let path = home.join(".claude.json");
-    let mut config = read_json(&path)?;
+fn stage_claude_mcp(path: &Path, exe: &Path, resolve_raw_values: bool) -> Result<Value> {
+    let mut config = read_json(path)?;
     let servers = config
         .as_object_mut()
         .context(".claude.json is not an object")?
@@ -561,7 +611,7 @@ fn install_mcp(home: &Path, exe: &Path, resolve_raw_values: bool) -> Result<()> 
             server.remove("env");
         }
     }
-    write_json(&path, &config)
+    Ok(config)
 }
 
 /// Keep managed hook groups and preferences intact. Exact commands match.
@@ -632,9 +682,12 @@ fn shell_quote(p: &Path) -> String {
     format!("'{}'", p.to_string_lossy().replace('\'', "'\"'\"'"))
 }
 
-/// Supported Codex 0.160.0 events. No tool matcher limits collection. The
-/// PermissionRequest marker emits no verdict and leaves approval flow intact.
+/// Supported Codex events, checked through 0.172.0. No tool matcher limits
+/// collection. The PermissionRequest marker emits no verdict and leaves
+/// approval flow intact. PreModelRequest is not registered: PostModelRequest
+/// carries everything Gently records for a response.
 const CODEX_MODELED_EVENTS: &[&str] = &[
+    "PostModelRequest",
     "SessionStart",
     "SessionEnd",
     "UserPromptSubmit",
@@ -913,6 +966,10 @@ fn require_groups<'a>(item: &'a mut Item, name: &str) -> Result<&'a mut ArrayOfT
         .with_context(|| format!("{name} must be an array of tables"))
 }
 
+/// Events registered as asynchronous observers: Codex runs them on its hook
+/// executor instead of holding up the model request they describe.
+const CODEX_OBSERVER_EVENTS: &[&str] = &["PostModelRequest"];
+
 /// Append one command-handler group under `hooks.<event>`. No `matcher` is set,
 /// so tool events match every tool. Idempotent: returns false if a group already
 /// points at `command`.
@@ -941,6 +998,9 @@ fn add_codex_hook_group(
     let mut handler = Table::new();
     handler["type"] = value("command");
     handler["command"] = value(command);
+    if CODEX_OBSERVER_EVENTS.contains(&event) {
+        handler["async"] = value(true);
+    }
     let mut inner = ArrayOfTables::new();
     inner.push(handler);
 

@@ -302,6 +302,20 @@ async fn resolve_raw(
     Ok(response)
 }
 
+/// What a watcher answers for an op it does not relay; an older watcher
+/// says this for ops added after it was built.
+const UNSUPPORTED_OPERATION: &str = "query operation is not read-only";
+
+/// The local watcher does not relay this query operation: it predates it.
+#[derive(Debug)]
+pub struct UnsupportedQueryOperation;
+impl std::fmt::Display for UnsupportedQueryOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UNSUPPORTED_OPERATION)
+    }
+}
+impl std::error::Error for UnsupportedQueryOperation {}
+
 /// A relayed read must be one known read-only op with known parameters.
 fn validate_read_query(params: &[(String, String)]) -> Result<()> {
     let ops: Vec<_> = params.iter().filter(|(key, _)| key == "op").collect();
@@ -309,9 +323,9 @@ fn validate_read_query(params: &[(String, String)]) -> Result<()> {
         ops.len() == 1
             && matches!(
                 ops[0].1.as_str(),
-                "traces" | "trace" | "turns" | "spans" | "stats"
+                "traces" | "trace" | "turns" | "spans" | "stats" | "usage"
             ),
-        "query operation is not read-only"
+        UNSUPPORTED_OPERATION
     );
     for (key, _) in params {
         anyhow::ensure!(
@@ -331,6 +345,10 @@ fn validate_read_query(params: &[(String, String)]) -> Result<()> {
                     | "order"
                     | "page"
                     | "cursor"
+                    | "group_by"
+                    | "model"
+                    | "agent"
+                    | "cwd"
             ),
             "unsupported query parameter"
         );
@@ -435,12 +453,15 @@ fn relayed<T: for<'de> Deserialize<'de>>(reply: Reply) -> Result<T> {
     }
 }
 
-/// The watcher reports errors as text; restore the two that the trace reader
-/// acts on, so the relayed category wraps them without hiding their type.
+/// The watcher reports errors as text; restore the ones readers act on (a
+/// changed trace, and parameters or operations an older peer predates), so
+/// the relayed category wraps them without hiding their type.
 fn restored(error: &str) -> anyhow::Error {
     match error {
         "unsupported query parameter" => UnsupportedQueryParameter.into(),
         crate::collector::TraceChanged::MESSAGE => crate::collector::TraceChanged.into(),
+        crate::collector::QueryNotFound::MESSAGE => crate::collector::QueryNotFound.into(),
+        UNSUPPORTED_OPERATION => UnsupportedQueryOperation.into(),
         other => anyhow::anyhow!("{other}"),
     }
 }
@@ -453,6 +474,34 @@ mod read_query_tests {
         v.iter()
             .map(|(k, x)| (k.to_string(), x.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn usage_queries_are_read_only_with_their_own_parameters() {
+        assert!(validate_read_query(&p(&[
+            ("op", "usage"),
+            ("group_by", "model,day"),
+            ("since", "1"),
+            ("model", "m"),
+            ("agent", "main"),
+            ("cwd", "/w"),
+            ("order", "tokens"),
+            ("limit", "5")
+        ]))
+        .is_ok());
+        assert!(validate_read_query(&p(&[("op", "usage"), ("price", "1")])).is_err());
+    }
+
+    #[test]
+    fn relayed_errors_keep_the_types_readers_act_on() {
+        let restored = |text: &str| super::restored(text);
+        assert!(
+            restored("collector query returned HTTP 404").is::<crate::collector::QueryNotFound>()
+        );
+        assert!(
+            restored("query operation is not read-only").is::<super::UnsupportedQueryOperation>()
+        );
+        assert!(restored("unsupported query parameter").is::<super::UnsupportedQueryParameter>());
     }
 
     #[test]

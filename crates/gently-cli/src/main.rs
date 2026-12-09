@@ -1,6 +1,7 @@
 //! `gently` - capture OTel traces from coding-harness hooks, ship them to a
 //! Cloudflare collector, and query them from the CLI or over MCP.
 
+mod cmd_backfill;
 #[cfg(unix)]
 mod cmd_enrollment;
 mod cmd_export;
@@ -18,6 +19,7 @@ mod cmd_state;
 mod cmd_status;
 mod collector;
 mod config;
+mod export_state;
 mod json_fidelity;
 mod local_raw;
 mod logging;
@@ -25,8 +27,11 @@ mod mcp_jq;
 #[cfg(unix)]
 mod query_broker;
 mod query_client;
+mod rollout_usage;
 #[cfg(unix)]
 mod service_reminder;
+mod transcript_usage;
+mod usage_report;
 mod waterfall;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -84,8 +89,9 @@ enum Command {
         )]
         antigravity: bool,
     },
-    /// Harness hook entrypoint (reads the event JSON on stdin). Never writes
-    /// stdout and always exits 0.
+    /// Harness hook entrypoint (reads the event JSON on stdin). Always exits 0
+    /// and writes nothing to stdout, except one `systemMessage` JSON line on
+    /// SessionStart when export has been stalled for `stale_export_warning_hours`.
     Hook {
         /// Which harness produced the event (selects the parser).
         #[arg(long, value_enum, default_value_t = HarnessKind::Claude)]
@@ -138,8 +144,12 @@ enum Command {
     /// Show local capture, recipient-policy and export health.
     Status {
         /// Print health as machine-readable JSON without contacting the collector.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "check")]
         json: bool,
+        /// Print nothing and exit 0 when export is idle or flowing; print the
+        /// summary to stderr and exit 3 when it is stalled.
+        #[arg(long)]
+        check: bool,
     },
     /// Print the resolved public configuration for setup and local launchers.
     Config {
@@ -301,6 +311,62 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Token usage per API response, rolled up: where did the tokens go.
+    /// Every token type is kept apart; prices come only from your own table.
+    #[command(args_conflicts_with_subcommands = true)]
+    Usage {
+        #[command(subcommand)]
+        command: Option<UsageCommand>,
+        /// Group by up to four of: harness, model, session, turn, agent_type,
+        /// agent, cwd, day, week (comma-separated).
+        #[arg(long, value_delimiter = ',', default_value = "model")]
+        by: Vec<String>,
+        /// Only calls from this long ago: e.g. 7d, 24h or 90m.
+        #[arg(long, conflicts_with = "since")]
+        last: Option<String>,
+        /// Earliest call, as a decimal Unix timestamp in nanoseconds.
+        #[arg(long)]
+        since: Option<String>,
+        /// Latest call, as a decimal Unix timestamp in nanoseconds.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only calls from this harness: claude-code or codex.
+        #[arg(long)]
+        harness: Option<String>,
+        /// Only calls of this exact session id.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Only calls of this trace id.
+        #[arg(long)]
+        trace_id: Option<String>,
+        /// Only calls of this turn id; requires --trace-id.
+        #[arg(long, requires = "trace_id")]
+        turn_id: Option<String>,
+        /// Only calls to this exact model.
+        #[arg(long)]
+        model: Option<String>,
+        /// Only the main agent's calls (main) or only subagents' (subagent).
+        #[arg(long, value_parser = ["main", "subagent"])]
+        agent: Option<String>,
+        /// Only calls made in this exact working directory.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Sort groups by: tokens (default), calls, input, cache_read,
+        /// cache_write, output, reasoning, prompt_max, over_200k, key, or
+        /// cost (needs a price table).
+        #[arg(long)]
+        order: Option<String>,
+        /// Maximum number of groups (1-1000, default 50).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        limit: Option<u32>,
+        /// Price table (USD per million tokens per model) to weigh the
+        /// rollup with; default usage-prices.json in the state directory.
+        #[arg(long)]
+        prices: Option<std::path::PathBuf>,
+        /// Print the rollup as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Resolve the live session id running in a tmux pane (e.g. `%42`), via the
     /// `gently.tmux_pane` the live session stamps on every event.
     Whoami {
@@ -308,6 +374,46 @@ enum Command {
         pane: String,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsageCommand {
+    /// Record the token usage the harnesses already wrote to disk: Claude Code
+    /// transcripts and Codex rollouts, read-only. Running it is the consent to
+    /// read them; `capture_usage` is not changed. Only counts, models, ids and
+    /// enumerations are recorded, with the session's cwd. A response captured
+    /// live, before or after, is one response with the live attribution.
+    /// Exits 0 when done, 2 when some files could not be read, 3 when there
+    /// was nothing to record.
+    Backfill {
+        /// Only this harness (default both).
+        #[arg(long, value_enum)]
+        harness: Option<HarnessKind>,
+        /// Leave out every directory, file and session whose path or cwd
+        /// contains VALUE (case-insensitive; repeatable). Excluded directories
+        /// and files are never opened.
+        #[arg(long, value_name = "VALUE")]
+        exclude_cwd: Vec<String>,
+        /// Only responses at or after this time: YYYY-MM-DD or
+        /// YYYY-MM-DDTHH:MM:SSZ (UTC).
+        #[arg(long, value_parser = cmd_backfill::parse_moment)]
+        since: Option<u64>,
+        /// Only responses before this time (same forms as --since).
+        #[arg(long, value_parser = cmd_backfill::parse_moment)]
+        until: Option<u64>,
+        /// Print what would be recorded, per harness, without recording it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the summary, with per-session counts, as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Claude Code configuration directory (default $CLAUDE_CONFIG_DIR or ~/.claude).
+        #[arg(long, value_name = "DIR")]
+        claude_dir: Option<std::path::PathBuf>,
+        /// Codex home (default $CODEX_HOME or ~/.codex).
+        #[arg(long, value_name = "DIR")]
+        codex_home: Option<std::path::PathBuf>,
     },
 }
 
@@ -367,7 +473,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         }
         Command::Quarantine { command } => cmd_quarantine::run(command),
         Command::Raw { command } => cmd_raw::run(command),
-        Command::Status { json } => cmd_status::run(json),
+        Command::Status { json, check } => cmd_status::run(json, check),
         Command::Config { check, .. } => {
             if check {
                 config::check_setup()
@@ -490,6 +596,75 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             json,
         } => cmd_query::stats(
             StatsFilters { trace_id, turn_id },
+            Format::from_json_flag(json),
+        ),
+        Command::Usage {
+            command:
+                Some(UsageCommand::Backfill {
+                    harness,
+                    exclude_cwd,
+                    since,
+                    until,
+                    dry_run,
+                    json,
+                    claude_dir,
+                    codex_home,
+                }),
+            ..
+        } => {
+            let outcome = cmd_backfill::run(cmd_backfill::Options {
+                harness,
+                claude_dir,
+                codex_home,
+                exclude: exclude_cwd
+                    .iter()
+                    .map(|value| value.to_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .collect(),
+                since,
+                until,
+                dry_run,
+                json,
+            })?;
+            match outcome.exit_code() {
+                0 => Ok(()),
+                code => std::process::exit(code),
+            }
+        }
+        Command::Usage {
+            command: None,
+            by,
+            last,
+            since,
+            until,
+            harness,
+            session_id,
+            trace_id,
+            turn_id,
+            model,
+            agent,
+            cwd,
+            order,
+            limit,
+            prices,
+            json,
+        } => cmd_query::usage(
+            usage_report::UsageFilters {
+                group_by: by,
+                since,
+                until,
+                harness,
+                session_id,
+                trace_id,
+                turn_id,
+                model,
+                agent,
+                cwd,
+                order,
+                limit,
+            },
+            last,
+            prices,
             Format::from_json_flag(json),
         ),
         Command::Whoami { pane, json } => cmd_query::whoami(pane, Format::from_json_flag(json)),

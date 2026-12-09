@@ -54,6 +54,8 @@ device_id = "mac-main"
 # export_batch = 512
 # export_timeout_secs = 15
 # query_timeout_secs = 30
+# capture_usage = false
+# stale_export_warning_hours = 6
 # capture_raw_values = false
 # sync_raw_values = false
 # resolve_raw_values = false
@@ -70,6 +72,8 @@ device_id = "mac-main"
 | `export_batch` | `512` | 1–4096 queued envelopes coalesced into one export request. |
 | `export_timeout_secs` | `15` | Per-request export timeout, 1–3600 seconds. |
 | `query_timeout_secs` | `30` | Per-request CLI/MCP query timeout, 1–3600 seconds. |
+| `capture_usage` | unset (off) | Read per-response token usage from Claude transcripts at turn, subagent and session ends (counts, model and ids only; no content). Off unless set: `gently init --claude` writes `true` and says so, and keeps an explicit `false`. `GENTLY_CAPTURE_USAGE=1` or `0` overrides it. Codex usage does not use it. |
+| `stale_export_warning_hours` | `6` | Hours a queue may be stalled before a new session's `SessionStart` hook prints a `systemMessage` warning; `0` disables the warning. `GENTLY_STALE_EXPORT_WARNING_HOURS` overrides it. See [Export stalled](../guides/troubleshooting.md#export-stalled). |
 | `capture_raw_values` | `false` | Encrypt selected raw fields before storing them locally. |
 | `sync_raw_values` | `false` | Upload retained ciphertext before draining metadata; needs no reader identity. |
 | `resolve_raw_values` | `false` | Unlock a reader only for referenced ciphertext and hydrate raw fields in query results. |

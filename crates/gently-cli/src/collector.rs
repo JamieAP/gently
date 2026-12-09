@@ -18,6 +18,19 @@ impl std::fmt::Display for TraceChanged {
 }
 impl std::error::Error for TraceChanged {}
 
+/// The collector has no such query operation (HTTP 404): it predates it.
+#[derive(Debug)]
+pub struct QueryNotFound;
+impl QueryNotFound {
+    pub const MESSAGE: &'static str = "collector query returned HTTP 404";
+}
+impl std::fmt::Display for QueryNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+impl std::error::Error for QueryNotFound {}
+
 pub struct CollectorClient {
     base: String,
     token: String,
@@ -63,6 +76,7 @@ impl CollectorClient {
         match response.status().as_u16() {
             200..=299 => {}
             409 => return Err(TraceChanged.into()),
+            404 => return Err(QueryNotFound.into()),
             // The Worker's client errors carry fixed, non-sensitive messages
             // (for example which page budget a trace exceeds); pass them on.
             status @ (400 | 413) => match worker_error(response).await {

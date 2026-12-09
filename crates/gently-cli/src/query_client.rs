@@ -26,6 +26,23 @@ pub struct TraceSummary {
     /// Distinct turns in the trace; `None` from a collector that predates turns.
     #[serde(default)]
     pub turn_count: Option<i64>,
+    /// Token usage of the trace's API responses; `None` when none were
+    /// recorded or the collector predates usage rollups.
+    #[serde(default)]
+    pub usage: Option<UsageSummary>,
+}
+
+/// Token usage of one trace or turn, as `op=traces` and `op=turns` report it.
+/// `output_tokens` includes `reasoning_tokens`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageSummary {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub prompt_tokens_max: u64,
 }
 
 /// One span row as returned by `op=trace` / `op=spans`.
@@ -94,6 +111,15 @@ enum TraceResponse {
     Page(TracePage),
     Legacy(Vec<SpanRow>),
 }
+#[cfg(unix)]
+fn predates_operation(cause: &(dyn std::error::Error + 'static)) -> bool {
+    cause.is::<crate::query_broker::UnsupportedQueryOperation>()
+}
+#[cfg(not(unix))]
+fn predates_operation(_: &(dyn std::error::Error + 'static)) -> bool {
+    false
+}
+
 fn is_trace_changed(error: &anyhow::Error) -> bool {
     error.is::<crate::collector::TraceChanged>()
 }
@@ -147,6 +173,10 @@ pub struct TurnSummary {
     pub error_count: Option<i64>,
     #[serde(default)]
     pub prompt_bytes: Option<i64>,
+    /// Token usage of the turn's API responses; `None` when none were
+    /// recorded or the collector predates usage rollups.
+    #[serde(default)]
+    pub usage: Option<UsageSummary>,
 }
 
 /// Filters for `op=turns`.
@@ -374,7 +404,9 @@ pub enum QueryFailure {
     )]
     RawDecrypt,
     #[error(
-        "Local query watcher failed; restart the unlocked watcher and check collector health."
+        "No local query watcher answered. Start one: run the local collector launcher \
+         (scripts/collector-local) or `gently service unlock`, then confirm with \
+         `gently status` (export_state should be flowing or idle)."
     )]
     WatcherUnavailable,
     #[error(
@@ -406,6 +438,11 @@ pub enum QueryFailure {
          repeat the query once capture for it is idle"
     )]
     TraceUnstable,
+    #[error(
+        "the collector or the local query watcher predates token usage rollups; \
+         restart both from this release (the collector applies its migration on start)"
+    )]
+    UsageUnsupported,
 }
 
 /// Decryption fails locally: a reader prompt not approved in time, a reader
@@ -808,6 +845,23 @@ impl QueryClient {
         Ok(rows)
     }
 
+    /// Token usage rollup (`op=usage`). An older collector (404) or watcher
+    /// (unrelayed operation) is named as such rather than as a failure.
+    pub async fn usage(
+        &self,
+        f: &crate::usage_report::UsageFilters,
+    ) -> Result<crate::usage_report::UsageReport> {
+        self.get(&f.params()).await.map_err(|error| {
+            let predates = error.chain().any(|cause| {
+                cause.is::<crate::collector::QueryNotFound>() || predates_operation(cause)
+            });
+            match predates {
+                true => anyhow::Error::new(QueryFailure::UsageUnsupported),
+                false => error,
+            }
+        })
+    }
+
     pub async fn stats(&self, f: &StatsFilters) -> Result<Vec<ToolStat>> {
         let mut p = vec![("op", "stats".to_string())];
         if let Some(v) = &f.trace_id {
@@ -1095,6 +1149,21 @@ fn validate_public_attributes(blob: &str) -> Result<()> {
 mod raw_guard_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_unanswered_watcher_names_the_command_to_run() {
+        let message = QueryFailure::WatcherUnavailable.to_string();
+        for needle in [
+            "scripts/collector-local",
+            "gently service unlock",
+            "gently status",
+        ] {
+            assert!(message.contains(needle), "{message}");
+        }
+        assert!(!QueryFailure::WatcherRelayed
+            .to_string()
+            .contains("gently status"));
+    }
 
     #[test]
     fn collector_validation_preserves_literal_private_json_keys() {

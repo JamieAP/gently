@@ -15,7 +15,7 @@
 //! are never copied into metadata; only byte lengths are recorded.
 
 use crate::hooks::{push_first_str_length, push_length, push_value_length, str_field, u64_field};
-use crate::{Attrs, Harness, HarnessError, Parsed, SpanOp};
+use crate::{Attrs, Harness, HarnessError, Parsed, Pending, Settlement, SpanOp};
 use gently_core::Status;
 use serde_json::Value;
 
@@ -185,7 +185,18 @@ impl Harness for Antigravity {
                 }
                 let has_error = push_non_empty_error_length(&mut attrs, raw);
                 let status = stop_status(raw, has_error, &mut attrs);
-                vec![SpanOp::CloseTurn { status, attrs }]
+                let outcome = match str_field(raw, "terminationReason").as_deref() {
+                    Some("USER_CANCELED") => Settlement::Interrupted,
+                    _ => Settlement::NoResult,
+                };
+                vec![
+                    SpanOp::SettleTools {
+                        pending: Pending::Turn,
+                        outcome,
+                        attrs: vec![("gently.settled_by".into(), "Stop".into())],
+                    },
+                    SpanOp::CloseTurn { status, attrs },
+                ]
             }
             _ => vec![SpanOp::Mark {
                 name: event.into(),
@@ -583,8 +594,22 @@ mod tests {
                     "continuationActive": false
                 }))
                 .unwrap();
+            let expected_outcome = if interrupted {
+                Settlement::Interrupted
+            } else {
+                Settlement::NoResult
+            };
             match &parsed.ops[..] {
-                [SpanOp::CloseTurn { status, attrs }] => {
+                [SpanOp::SettleTools {
+                    pending: Pending::Turn,
+                    outcome,
+                    attrs: settle_attrs,
+                }, SpanOp::CloseTurn { status, attrs }] => {
+                    assert_eq!(*outcome, expected_outcome, "reason={reason}");
+                    assert_eq!(
+                        settle_attrs,
+                        &vec![("gently.settled_by".into(), "Stop".into())]
+                    );
                     assert_eq!(*status, expected_status, "reason={reason} err={err}");
                     assert_eq!(
                         attrs.contains(&("gently.termination_reason".into(), reason.into())),

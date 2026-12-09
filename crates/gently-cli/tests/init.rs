@@ -553,6 +553,7 @@ fn claude_installs_observational_hooks_without_taking_over_worktrees() {
         "PreModelSwitch",
         "Elicitation",
         "ElicitationResult",
+        "PreSkillShellCommand",
     ] {
         assert!(settings["hooks"][event].is_array(), "missing {event}");
     }
@@ -741,9 +742,50 @@ fn init_never_rewrites_existing_gently_config() {
     let path = dir.path().join(".gently/config.toml");
     let original = "# user preferences\ncollector_url = 'http://127.0.0.1:8787'\ntenant_id = 'personal'\nprefer_quic = false\n";
     std::fs::write(&path, original).unwrap();
-    run_init(dir.path(), "--claude");
     run_init(dir.path(), "--codex");
-    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    // Claude init records the owner's consent to read transcripts for usage,
+    // adding exactly that key and keeping everything else byte for byte.
+    run_init(dir.path(), "--claude");
+    let with_usage = format!("{original}capture_usage = true\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), with_usage);
+    run_init(dir.path(), "--claude");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), with_usage);
+}
+
+#[test]
+fn claude_init_turns_usage_capture_on_once_and_keeps_an_explicit_choice() {
+    let init = |home: &std::path::Path| {
+        let out = Command::cargo_bin("gently")
+            .unwrap()
+            .args(["init", "--claude"])
+            .env("HOME", home)
+            .env("GENTLY_STATE_DIR", home.join(".gently"))
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_CAPTURE_USAGE")
+            .assert()
+            .success();
+        String::from_utf8_lossy(&out.get_output().stderr).into_owned()
+    };
+    let fresh = tempfile::tempdir().unwrap();
+    assert!(init(fresh.path()).contains("enabled Claude transcript usage capture"));
+    let config = std::fs::read_to_string(fresh.path().join(".gently/config.toml")).unwrap();
+    assert_eq!(
+        config.matches("\ncapture_usage = true").count(),
+        1,
+        "{config}"
+    );
+
+    let declined = tempfile::tempdir().unwrap();
+    std::fs::create_dir(declined.path().join(".gently")).unwrap();
+    let path = declined.path().join(".gently/config.toml");
+    std::fs::write(&path, "capture_usage = false\n").unwrap();
+    assert!(init(declined.path()).contains("stays off"));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "capture_usage = false\n"
+    );
 }
 
 #[cfg(unix)]
@@ -950,5 +992,56 @@ fn antigravity_init_validates_mcp_before_writing_hooks() {
     assert!(
         !hooks_path.exists(),
         "hooks.json must not be created when mcp_config.json fails validation"
+    );
+}
+
+#[test]
+fn codex_registers_model_requests_as_an_async_observer_only() {
+    let dir = tempfile::tempdir().unwrap();
+    run_init(dir.path(), "--codex");
+    let doc: toml_edit::DocumentMut =
+        std::fs::read_to_string(dir.path().join(".codex/config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+    let handler = |event: &str| {
+        doc["hooks"][event]
+            .as_array_of_tables()
+            .unwrap()
+            .get(0)
+            .unwrap()["hooks"]
+            .as_array_of_tables()
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(handler("PostModelRequest")["async"].as_bool(), Some(true));
+    assert!(
+        handler("PostToolUse").get("async").is_none(),
+        "lifecycle hooks stay ordered"
+    );
+    assert!(doc["hooks"].get("PreModelRequest").is_none());
+}
+
+#[test]
+fn claude_init_validates_mcp_before_writing_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks_path = dir.path().join(".claude/settings.json");
+    let mcp_path = dir.path().join(".claude.json");
+    std::fs::write(&mcp_path, "{ not valid json").unwrap();
+
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["init", "--claude"])
+        .env("HOME", dir.path())
+        .env("GENTLY_STATE_DIR", dir.path().join(".gently"))
+        .env_remove("GENTLY_TOKEN")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .assert()
+        .failure();
+    assert!(
+        !hooks_path.exists(),
+        "settings.json must not be created when .claude.json fails validation"
     );
 }

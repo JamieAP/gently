@@ -4,6 +4,7 @@ import type { Env } from "./d1.js";
 import { authenticate, ID_PATTERN } from "./auth.js";
 import { ClientError, jsonResponse, readJson, storageLimitResponse } from "./http.js";
 import { insertRawObject, rawObject, validateRawObject } from "./raw-values.js";
+import { usage } from "./usage.js";
 
 export type { Env };
 
@@ -150,6 +151,17 @@ export default {
           const result = await stats(env, tenantId, {
             trace_id: url.searchParams.get("trace_id"),
             turn_id: url.searchParams.get("turn_id"),
+          });
+          return jsonResponse(result);
+        }
+
+        if (op === "usage") {
+          const param = (name: string) => url.searchParams.get(name);
+          const result = await usage(env, tenantId, {
+            group_by: param("group_by"), since: param("since"), until: param("until"),
+            harness: param("harness"), session_id: param("session_id"), trace_id: param("trace_id"),
+            turn_id: param("turn_id"), model: param("model"), agent: param("agent"), cwd: param("cwd"),
+            order: param("order"), limit: param("limit"),
           });
           return jsonResponse(result);
         }

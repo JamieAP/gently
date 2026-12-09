@@ -46,7 +46,7 @@ fn mcp_initialize_and_tools_list() {
     assert!(names.contains(&"trace_stats"));
     assert!(names.contains(&"response_fields"));
     assert!(names.contains(&"span_attr_keys"));
-    for name in ["get_trace_page", "list_turns", "get_turn"] {
+    for name in ["get_trace_page", "list_turns", "get_turn", "token_usage"] {
         assert!(names.contains(&name), "{name}");
     }
     let tool = |name: &str| {
@@ -62,6 +62,36 @@ fn mcp_initialize_and_tools_list() {
         tool("get_turn")["inputSchema"]["required"],
         serde_json::json!(["trace_id", "turn_id"])
     );
+    let usage = &tool("token_usage")["inputSchema"]["properties"];
+    for key in [
+        "group_by",
+        "last_days",
+        "since",
+        "harness",
+        "session_id",
+        "agent",
+        "order",
+        "limit",
+        "jq",
+    ] {
+        assert!(usage.get(key).is_some(), "{key}");
+    }
+    assert_eq!(
+        usage["agent"]["enum"],
+        serde_json::json!(["main", "subagent"])
+    );
+    // A partial cost must not read as a complete one: the tool says so where a
+    // client looks (its description) and in response_fields.
+    let description = tool("token_usage")["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for word in ["null", "unpriced_calls", "unpriced_tokens"] {
+        assert!(
+            description.contains(word),
+            "token_usage description lacks {word}"
+        );
+    }
     let search = &tool("search_spans")["inputSchema"]["properties"];
     assert!(search.get("turn_id").is_some() && search.get("raw").is_some());
 
@@ -316,4 +346,38 @@ fn client_responses_are_ignored_without_a_reply() {
     assert_eq!(rows[0]["result"]["serverInfo"]["name"], "gently");
     assert_eq!(rows[1]["id"], 2);
     assert_eq!(rows[1]["result"], serde_json::json!({}));
+}
+
+#[test]
+fn mcp_response_fields_describes_unpriced_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"synthetic-client","version":"1"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"response_fields","arguments":{"tool":"token_usage","jq":".notes"}}}"#,
+        "\n",
+    );
+
+    let assert = Command::cargo_bin("gently")
+        .unwrap()
+        .arg("mcp")
+        .env("GENTLY_STATE_DIR", dir.path())
+        .env("GENTLY_COLLECTOR_URL", "http://127.0.0.1:9")
+        .env("GENTLY_TOKEN", "t")
+        .write_stdin(input)
+        .assert()
+        .success();
+
+    let out = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    let response: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    for word in ["unpriced_calls", "unpriced_tokens", "estimated_usd"] {
+        assert!(
+            text.contains(word),
+            "response_fields notes lack {word}: {text}"
+        );
+    }
 }

@@ -256,6 +256,7 @@ fn capture_export_remote_fetch_and_enrolled_reader_decrypt_without_plaintext_per
     #[cfg(unix)]
     reader_command.env_remove("GENTLY_TOKEN");
     let result = reader_command
+        // The configuration permits resolution; each call must ask for it.
         .args(["spans", "--json", "--raw"])
         .env("GENTLY_RESOLVE_RAW_VALUES", "1")
         .env("GENTLY_RAW_IDENTITY", &identity_path)

@@ -81,8 +81,14 @@ describe("test database reset", () => {
       "trace_generation_on_delete",
       "trace_generation_on_insert",
       "trace_generation_on_start",
+      // migrations/0004: usage_calls maintenance.
+      "usage_calls_on_delete",
+      "usage_calls_on_insert",
+      "usage_calls_on_update",
     ]);
-    for (const { sql } of results) expect(sql).toMatch(/generation \+ 1;\s*END$/);
+    for (const { name, sql } of results) {
+      expect(sql).toMatch(name.startsWith("trace_generation") ? /generation \+ 1;\s*END$/ : /span_id = NEW?\.span_id;\s*END$|span_id = OLD\.span_id;\s*END$/);
+    }
     expect(await generations()).toBe(0);
     expect((await postSpans(otlp())).status).toBe(200);
     await env.DB.prepare("DELETE FROM spans").run();

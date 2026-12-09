@@ -20,9 +20,13 @@
 //! Prompt and tool content is recorded only as a byte length.
 
 use crate::hooks::{
-    common_attrs, push_first_str_length, push_observed_tool_attrs, push_value_length, str_field,
+    common_attrs, push_first_str_length, push_observed_tool_attrs, push_value_length, settle,
+    str_field, u64_field,
 };
-use crate::{Attrs, Harness, HarnessError, Parsed, SpanOp};
+use crate::{
+    Attrs, Harness, HarnessError, Parsed, Pending, RequestIdentity, RequestParent, Settlement,
+    SpanOp,
+};
 use gently_core::Status;
 
 /// The Codex CLI harness adapter.
@@ -54,6 +58,8 @@ impl Harness for Codex {
                 | "Stop"
                 | "PreCompact"
                 | "PostCompact"
+                | "PreModelRequest"
+                | "PostModelRequest"
         ) {
             str_field(raw, "agent_id").filter(|id| !id.is_empty())
         } else {
@@ -64,10 +70,13 @@ impl Harness for Codex {
             "SessionStart" => vec![SpanOp::OpenSession {
                 attrs: codex_attrs(raw, event),
             }],
-            "SessionEnd" => vec![SpanOp::CloseSession {
-                status: Status::Ok,
-                attrs: codex_attrs(raw, event),
-            }],
+            "SessionEnd" => vec![
+                settle(Pending::Session, Settlement::NoResult, event),
+                SpanOp::CloseSession {
+                    status: Status::Ok,
+                    attrs: codex_attrs(raw, event),
+                },
+            ],
             "UserPromptSubmit" => {
                 let mut attrs = codex_attrs(raw, event);
                 push_first_str_length(
@@ -78,17 +87,27 @@ impl Harness for Codex {
                 );
                 vec![SpanOp::OpenTurn { attrs }]
             }
-            "Stop" => vec![SpanOp::CloseTurn {
-                status: Status::Ok,
-                attrs: codex_attrs(raw, event),
-            }],
+            // Codex runs PostToolUse only for a handler that succeeded: a
+            // failed, blocked, rejected or aborted call never reports. A
+            // command still running in a background terminal reports later,
+            // and that result supersedes this inferred one.
+            "Stop" => vec![
+                settle(Pending::Turn, Settlement::NoResult, event),
+                SpanOp::CloseTurn {
+                    status: Status::Ok,
+                    attrs: codex_attrs(raw, event),
+                },
+            ],
             "Interrupt" => {
                 let mut attrs = codex_attrs(raw, event);
                 attrs.push(("gently.interrupted".into(), "true".into()));
-                vec![SpanOp::CloseTurn {
-                    status: Status::Unset,
-                    attrs,
-                }]
+                vec![
+                    settle(Pending::Turn, Settlement::Interrupted, event),
+                    SpanOp::CloseTurn {
+                        status: Status::Unset,
+                        attrs,
+                    },
+                ]
             }
             "PermissionRequest" => {
                 let mut attrs = codex_attrs(raw, event);
@@ -154,11 +173,22 @@ impl Harness for Codex {
                         ops,
                     });
                 };
-                vec![SpanOp::CloseAgent {
-                    agent_id,
-                    status: Status::Ok,
-                    attrs: codex_attrs(raw, event),
-                }]
+                vec![
+                    settle(
+                        Pending::Agent(agent_id.clone()),
+                        Settlement::NoResult,
+                        event,
+                    ),
+                    SpanOp::CloseAgent {
+                        agent_id,
+                        status: Status::Ok,
+                        attrs: codex_attrs(raw, event),
+                    },
+                ]
+            }
+            // 0.172.0: one per model response attempt, with its token usage.
+            "PostModelRequest" => {
+                vec![model_request(raw, event).unwrap_or_else(|| codex_mark(raw, event))]
             }
             _ => vec![codex_mark(raw, event)],
         };
@@ -208,6 +238,76 @@ fn codex_mark(raw: &serde_json::Value, event: &str) -> SpanOp {
     }
 }
 
+/// Token counts a `PostModelRequest` reports (`codex_protocol::TokenUsage`).
+const TOKEN_USAGE_FIELDS: [&str; 6] = [
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "total_tokens",
+];
+
+/// A `PostModelRequest` as a model-request span. A response is keyed by its
+/// provider `response_id`, unique within the root session: the rollout's
+/// `token_usage_record` carries the same id, so a response read back from the
+/// rollout later (`gently usage backfill`) is the same span. An attempt that
+/// produced no response is keyed by its generation and attempt. Without a
+/// request id there is no stable identity: degrade to a marker. Only counts,
+/// enumerations and identifiers are kept.
+fn model_request(raw: &serde_json::Value, event: &str) -> Option<SpanOp> {
+    let request = str_field(raw, "request_id").filter(|id| !id.is_empty())?;
+    let attempt = u64_field(raw, "attempt_number").unwrap_or(1);
+    let response = str_field(raw, "response_id").filter(|id| !id.is_empty());
+    let mut attrs = codex_attrs(raw, event);
+    attrs.push(("gently.request_id".into(), request.clone()));
+    attrs.push(("gently.attempt".into(), attempt.to_string()));
+    if let Some(thread) = str_field(raw, "thread_id").filter(|value| !value.is_empty()) {
+        attrs.push(("gently.thread_id".into(), thread));
+    }
+    if let Some(response) = &response {
+        attrs.push(("gently.response_id".into(), response.clone()));
+    }
+    let kind = str_field(raw, "kind");
+    if let Some(kind @ ("sampling" | "foreground_compaction" | "background_compaction")) =
+        kind.as_deref()
+    {
+        attrs.push(("gently.request_kind".into(), kind.into()));
+    }
+    let status = match str_field(raw, "status").as_deref() {
+        Some("completed") => Status::Ok,
+        Some("failed") => Status::Error(None),
+        _ => Status::Unset,
+    };
+    if let Some(label @ ("completed" | "failed" | "cancelled")) =
+        raw.get("status").and_then(serde_json::Value::as_str)
+    {
+        attrs.push(("gently.request_status".into(), label.into()));
+    }
+    // Provider error text can quote request content.
+    push_first_str_length(&mut attrs, "gently.error", raw, &["error"]);
+    if let Some(usage) = raw.get("token_usage").filter(|usage| usage.is_object()) {
+        for field in TOKEN_USAGE_FIELDS {
+            if let Some(count) = u64_field(usage, field) {
+                attrs.push((format!("gently.usage.{field}"), count.to_string()));
+            }
+        }
+        attrs.push(("gently.usage.source".into(), "hook".into()));
+    }
+    let (key, identity) = match response {
+        Some(response) => (response, RequestIdentity::Response),
+        None => (format!("{request}:{attempt}"), RequestIdentity::Scope),
+    };
+    Some(SpanOp::ModelRequest {
+        key,
+        identity,
+        at_unix_nano: None,
+        parent: RequestParent::Turn,
+        status,
+        attrs,
+    })
+}
+
 fn tool_attrs(raw: &serde_json::Value, event: &str, tool_name: &str) -> Attrs {
     let mut attrs = codex_attrs(raw, event);
     attrs.push(("gently.tool_name".into(), tool_name.into()));
@@ -246,6 +346,14 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use serde_json::json;
+
+    /// Lifecycle ops without the tool settlement that accompanies a close.
+    fn lifecycle(ops: &[SpanOp]) -> Vec<SpanOp> {
+        ops.iter()
+            .filter(|op| !matches!(op, SpanOp::SettleTools { .. }))
+            .cloned()
+            .collect()
+    }
 
     #[test]
     fn pre_then_post_tool_use_pairs_via_tool_use_id() {
@@ -313,7 +421,7 @@ mod tests {
             .parse(&json!({"hook_event_name":"Stop","session_id":"s",
                 "last_assistant_message":"assistant secret here"}))
             .unwrap();
-        match &parsed.ops[..] {
+        match &lifecycle(&parsed.ops)[..] {
             [SpanOp::CloseTurn { attrs, .. }] => {
                 let joined = format!("{attrs:?}");
                 assert!(joined.contains("gently.assistant.bytes"));
@@ -336,7 +444,7 @@ mod tests {
             .parse(&json!({"hook_event_name":"Stop","session_id":"s"}))
             .unwrap();
         assert!(matches!(
-            &stop.ops[..],
+            &lifecycle(&stop.ops)[..],
             [SpanOp::CloseTurn {
                 status: Status::Ok,
                 ..
@@ -386,7 +494,7 @@ mod tests {
         let parsed = Codex
             .parse(&json!({"hook_event_name":"SubagentStop","session_id":"s","agent_id":"ag1"}))
             .unwrap();
-        match &parsed.ops[..] {
+        match &lifecycle(&parsed.ops)[..] {
             [SpanOp::CloseAgent {
                 agent_id, status, ..
             }] => {
@@ -459,7 +567,7 @@ mod tests {
             .unwrap();
         assert_eq!(parsed.transcript_path, None);
         assert!(matches!(
-            &parsed.ops[..],
+            &lifecycle(&parsed.ops)[..],
             [SpanOp::CloseSession {
                 status: Status::Ok,
                 ..
@@ -476,7 +584,7 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(parsed.turn_id.as_deref(), Some("interrupted-turn"));
-        match &parsed.ops[..] {
+        match &lifecycle(&parsed.ops)[..] {
             [SpanOp::CloseTurn { status, attrs }] => {
                 assert_eq!(*status, Status::Unset);
                 assert!(attrs.contains(&("gently.interrupted".into(), "true".into())));
@@ -527,7 +635,8 @@ mod tests {
                     "stop_hook_active": true, "last_assistant_message": null
                 }))
                 .unwrap();
-            let attrs = match &parsed.ops[..] {
+            let ops = lifecycle(&parsed.ops);
+            let attrs = match &ops[..] {
                 [SpanOp::CloseTurn { attrs, .. }] | [SpanOp::CloseAgent { attrs, .. }] => attrs,
                 other => panic!("expected lifecycle close, got {other:?}"),
             };
@@ -761,6 +870,110 @@ mod tests {
         assert_eq!(parsed.turn_id, None);
         assert_eq!(parsed.agent_id, None);
         assert!(matches!(&parsed.ops[..], [SpanOp::OpenTool { .. }]));
+    }
+
+    /// Shape of a Codex 0.172.0 `PostModelRequest` input (schema
+    /// `model-request.command.input`); values are invented.
+    fn post_model_request() -> serde_json::Value {
+        json!({
+            "kind": "sampling", "request_id": "req-1", "attempt_number": 2,
+            "session_id": "root", "thread_id": "thread-child", "turn_id": "turn-1",
+            "cwd": "/w", "transcript_path": null, "model": "gpt-test",
+            "agent_id": "thread-child", "agent_type": "worker",
+            "hook_event_name": "PostModelRequest", "status": "completed",
+            "error": null, "response_id": "resp-1",
+            "token_usage": {"input_tokens": 1200, "cached_input_tokens": 1000,
+                "cache_write_input_tokens": 0, "output_tokens": 80,
+                "reasoning_output_tokens": 30, "total_tokens": 1280}
+        })
+    }
+
+    #[test]
+    fn post_model_request_records_usage_per_response_attempt() {
+        let parsed = Codex.parse(&post_model_request()).unwrap();
+        assert_eq!(parsed.agent_id.as_deref(), Some("thread-child"));
+        assert_eq!(parsed.turn_id.as_deref(), Some("turn-1"));
+        let [SpanOp::ModelRequest {
+            key,
+            identity,
+            parent,
+            status,
+            attrs,
+            ..
+        }] = &parsed.ops[..]
+        else {
+            panic!("expected one model request, got {:?}", parsed.ops)
+        };
+        // Keyed by the response, as the rollout's token_usage_record is.
+        assert_eq!(
+            (key.as_str(), *identity),
+            ("resp-1", RequestIdentity::Response)
+        );
+        assert_eq!(*parent, RequestParent::Turn);
+        assert_eq!(*status, Status::Ok);
+        for (k, v) in [
+            ("gently.model", "gpt-test"),
+            ("gently.request_kind", "sampling"),
+            ("gently.request_status", "completed"),
+            ("gently.response_id", "resp-1"),
+            ("gently.thread_id", "thread-child"),
+            ("gently.usage.input_tokens", "1200"),
+            ("gently.usage.cached_input_tokens", "1000"),
+            ("gently.usage.cache_write_input_tokens", "0"),
+            ("gently.usage.output_tokens", "80"),
+            ("gently.usage.reasoning_output_tokens", "30"),
+            ("gently.usage.total_tokens", "1280"),
+            ("gently.usage.source", "hook"),
+        ] {
+            assert!(attrs.contains(&(k.into(), v.into())), "{k}: {attrs:?}");
+        }
+    }
+
+    #[test]
+    fn failed_and_cancelled_requests_keep_status_without_error_text() {
+        let mut failed = post_model_request();
+        failed["status"] = json!("failed");
+        failed["error"] = json!("synthetic provider error quoting private input");
+        failed["token_usage"] = serde_json::Value::Null;
+        failed["response_id"] = serde_json::Value::Null;
+        let parsed = Codex.parse(&failed).unwrap();
+        let [SpanOp::ModelRequest {
+            key,
+            identity,
+            status,
+            attrs,
+            ..
+        }] = &parsed.ops[..]
+        else {
+            panic!("expected a model request")
+        };
+        // No response: keyed by generation and attempt within its scope.
+        assert_eq!(
+            (key.as_str(), *identity),
+            ("req-1:2", RequestIdentity::Scope)
+        );
+        assert_eq!(*status, Status::Error(None));
+        assert!(attrs.contains(&("gently.error.bytes".into(), "46".into())));
+        assert!(!attrs.iter().any(|(k, _)| k.starts_with("gently.usage.")));
+        assert!(!format!("{parsed:?}").contains("private input"));
+
+        let mut cancelled = post_model_request();
+        cancelled["status"] = json!("cancelled");
+        let parsed = Codex.parse(&cancelled).unwrap();
+        assert!(matches!(
+            &parsed.ops[..],
+            [SpanOp::ModelRequest {
+                status: Status::Unset,
+                ..
+            }]
+        ));
+
+        let mut anonymous = post_model_request();
+        anonymous.as_object_mut().unwrap().remove("request_id");
+        let parsed = Codex.parse(&anonymous).unwrap();
+        assert!(
+            matches!(&parsed.ops[..], [SpanOp::Mark { name, .. }] if name == "PostModelRequest")
+        );
     }
 
     #[test]

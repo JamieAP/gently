@@ -112,6 +112,103 @@ pub enum SpanOp {
         name: String,
         attrs: Attrs,
     },
+    /// One model API response and its token usage. `key` identifies the
+    /// response within the execution scope, so repeated reports merge;
+    /// `at_unix_nano` is the harness's own time for it when known.
+    ModelRequest {
+        key: String,
+        identity: RequestIdentity,
+        at_unix_nano: Option<u64>,
+        parent: RequestParent,
+        status: Status,
+        attrs: Attrs,
+    },
+    /// Close tool invocations that are still open although the harness has
+    /// already answered them, or ended their turn, agent or session, without a
+    /// result hook. Invocations that already closed are untouched. `attrs`
+    /// name the settling event; each settled span keeps its own turn stamp.
+    SettleTools {
+        pending: Pending,
+        outcome: Settlement,
+        attrs: Attrs,
+    },
+}
+
+/// What a [`SpanOp::ModelRequest`] key is unique within.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestIdentity {
+    /// Unique within the executing scope (Codex request id and attempt).
+    Scope,
+    /// A provider response id, unique within the root session that produced
+    /// it, however many transcripts repeat it (Claude `message.id`).
+    Response,
+}
+
+/// Where a [`SpanOp::ModelRequest`] attaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestParent {
+    /// The current turn of the executing scope, which it joins.
+    Turn,
+    /// The session root or executing subagent, outside any turn.
+    Context,
+    /// This subagent of the root session, outside any turn: a lifecycle event
+    /// names the child it reports on rather than executing inside it.
+    Agent(String),
+}
+
+/// Which open tool invocations a [`SpanOp::SettleTools`] selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pending {
+    /// These invocation ids in the executing scope.
+    Ids(Vec<String>),
+    /// Every invocation in the executing scope's current turn.
+    Turn,
+    /// Every invocation in this subagent's own scope.
+    Agent(String),
+    /// Every invocation in the root session and all of its subagents.
+    Session,
+}
+
+/// What the harness told us about invocations that never reported a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settlement {
+    /// The harness refused the call through its permission system.
+    PermissionDenied,
+    /// The harness answered the call in a batch without running it: a
+    /// rejected prompt, a deny rule or a blocking hook.
+    NotExecuted,
+    /// The enclosing turn, agent or session ended with no result. Inferred,
+    /// so a result that arrives later supersedes it.
+    NoResult,
+    /// The enclosing turn was interrupted. Cancellation is not a failure.
+    Interrupted,
+}
+
+impl Settlement {
+    /// The status and attributes a settled invocation closes with.
+    pub fn close(self) -> (Status, Attrs) {
+        let error = |kind: &str| {
+            (
+                Status::Error(None),
+                vec![("gently.error_type".to_string(), kind.to_string())],
+            )
+        };
+        match self {
+            Self::PermissionDenied => error("permission_denied"),
+            Self::NotExecuted => error("not_executed"),
+            Self::NoResult => error("no_result"),
+            Self::Interrupted => (
+                Status::Unset,
+                vec![("gently.interrupted".to_string(), "true".to_string())],
+            ),
+        }
+    }
+
+    /// Definite outcomes consume the open record. Inferred ones leave it, so
+    /// a late result still closes the span with its true start and parent.
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::PermissionDenied | Self::NotExecuted)
+    }
 }
 
 impl SpanOp {
@@ -127,16 +224,44 @@ impl SpanOp {
             | Self::OpenAgent { attrs, .. }
             | Self::CloseAgent { attrs, .. }
             | Self::Mark { attrs, .. }
-            | Self::MarkContext { attrs, .. } => attrs,
+            | Self::MarkContext { attrs, .. }
+            | Self::ModelRequest { attrs, .. }
+            | Self::SettleTools { attrs, .. } => attrs,
+        }
+    }
+
+    /// Mutable access to the same parsed metadata.
+    pub fn observation_attrs_mut(&mut self) -> &mut Attrs {
+        match self {
+            Self::OpenSession { attrs }
+            | Self::CloseSession { attrs, .. }
+            | Self::OpenTurn { attrs }
+            | Self::CloseTurn { attrs, .. }
+            | Self::OpenTool { attrs, .. }
+            | Self::CloseTool { attrs, .. }
+            | Self::OpenAgent { attrs, .. }
+            | Self::CloseAgent { attrs, .. }
+            | Self::Mark { attrs, .. }
+            | Self::MarkContext { attrs, .. }
+            | Self::ModelRequest { attrs, .. }
+            | Self::SettleTools { attrs, .. } => attrs,
         }
     }
 
     /// Whether spans produced by this op are members of the current turn.
-    /// Session lifecycle and context observers are not.
+    /// Session lifecycle and context observers are not, and settled tools
+    /// keep the turn they were opened in.
     pub fn belongs_to_turn(&self) -> bool {
         !matches!(
             self,
-            Self::OpenSession { .. } | Self::CloseSession { .. } | Self::MarkContext { .. }
+            Self::OpenSession { .. }
+                | Self::CloseSession { .. }
+                | Self::MarkContext { .. }
+                | Self::SettleTools { .. }
+                | Self::ModelRequest {
+                    parent: RequestParent::Context | RequestParent::Agent(_),
+                    ..
+                }
         )
     }
 }

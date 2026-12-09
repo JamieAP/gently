@@ -492,3 +492,157 @@ fn old_watcher_rejection_of_a_turn_scoped_read_is_not_retried_as_a_legacy_read()
         .stderr(predicates::str::contains("restart gently export --watch"));
     assert_eq!(server.join().unwrap().len(), 1, "no legacy retry");
 }
+
+#[test]
+fn usage_against_a_collector_that_predates_it_names_the_upgrade() {
+    let (output, requests) = run_with(
+        &["usage", "--json", "--by", "model,day", "--agent", "main"],
+        vec![("404 Not Found", json!({"error":"Not found"}))],
+    );
+    output
+        .failure()
+        .stderr(predicates::str::contains("predates token usage rollups"));
+    assert!(requests[0].contains("op=usage"), "{requests:?}");
+    assert!(requests[0].contains("group_by=model%2Cday"), "{requests:?}");
+    assert!(requests[0].contains("agent=main"), "{requests:?}");
+}
+
+#[test]
+fn usage_with_prices_leaves_a_group_with_an_unpriced_model_unpriced() {
+    let metrics = |calls: u64, input: u64| {
+        json!({"calls":calls,"reported_calls":calls,"error_calls":0,"input_tokens":input,
+            "cache_read_tokens":0,"cache_write_tokens":0,"cache_write_5m_tokens":0,
+            "cache_write_1h_tokens":0,"output_tokens":10,"reasoning_tokens":0,
+            "prompt_tokens":input,"prompt_tokens_max":input,"calls_over_100k":0,
+            "calls_over_200k":0,"calls_over_500k":0,"first":"1","last":"2"})
+    };
+    let group = |harness: &str, model: &str, calls: u64, input: u64| {
+        let mut group = metrics(calls, input);
+        group["harness"] = harness.into();
+        group["model"] = model.into();
+        group
+    };
+    let report = json!({"group_by":["harness","model"],"recorded":true,"truncated":false,
+        "totals":metrics(6, 600),
+        "groups":[group("claude-code","priced-model",2,200), group("claude-code","bare-model",1,100),
+                  group("codex","priced-model",3,300)]});
+    let home = tempfile::tempdir().unwrap();
+    let prices = home.path().join("prices.json");
+    std::fs::write(
+        &prices,
+        r#"{"usd_per_million_tokens":{"priced-model":
+        {"input":1,"cache_read":1,"cache_write_5m":1,"cache_write_1h":1,"output":1}}}"#,
+    )
+    .unwrap();
+    let (output, _) = run_with(
+        &[
+            "usage",
+            "--json",
+            "--by",
+            "harness",
+            "--order",
+            "cost",
+            "--prices",
+            prices.to_str().unwrap(),
+        ],
+        vec![ok(report)],
+    );
+    let out: Value = serde_json::from_slice(&output.success().get_output().stdout).unwrap();
+    let groups = out["groups"].as_array().unwrap();
+    let harnesses: Vec<_> = groups.iter().map(|g| g["harness"].clone()).collect();
+    assert_eq!(
+        harnesses,
+        [json!("codex"), json!("claude-code")],
+        "the unpriced group sorts last"
+    );
+    assert!(groups[0]["estimated_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(
+        (&groups[0]["unpriced_calls"], &groups[0]["unpriced_tokens"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(groups[1]["estimated_usd"], Value::Null);
+    assert_eq!(
+        (&groups[1]["unpriced_calls"], &groups[1]["unpriced_tokens"]),
+        (&json!(1), &json!(110))
+    );
+    assert_eq!(out["totals"]["estimated_usd"], Value::Null);
+    assert_eq!(out["pricing"]["unpriced_models"], json!(["bare-model"]));
+    // This device does not read Claude transcripts, so the report says how
+    // to turn that on rather than letting missing usage read as none.
+    assert_eq!(out["usage_capture"], "off");
+    assert!(out["usage_capture_note"]
+        .as_str()
+        .unwrap()
+        .contains("capture_usage = true"));
+}
+
+#[test]
+fn usage_validates_dimensions_and_cost_order_before_any_request() {
+    for args in [
+        &["usage", "--by", "price"][..],
+        &["usage", "--order", "cost"][..],
+        &["usage", "--order", "sideways"][..],
+        &["usage", "--by", "model,day,week,cwd,harness"][..],
+    ] {
+        let (output, requests) = run_with(args, vec![]);
+        output.failure();
+        assert!(requests.is_empty(), "{args:?} reached the collector");
+    }
+}
+
+#[test]
+fn traces_and_turns_from_a_collector_without_usage_still_read() {
+    let trace = json!([{"trace_id":"t","session_id":"s","harness":"codex","start":"1",
+        "last_activity":"2","span_count":1,"error_count":0,"turn_count":1}]);
+    let (output, _) = run_with(&["traces", "--json"], vec![ok(trace)]);
+    let rows: Value = serde_json::from_slice(&output.success().get_output().stdout).unwrap();
+    assert_eq!(rows[0]["usage"], Value::Null);
+    let usage = json!({"calls":2,"input_tokens":1,"cache_read_tokens":2,"cache_write_tokens":3,
+        "output_tokens":4,"reasoning_tokens":1,"prompt_tokens_max":5});
+    let turns = json!([{"turn_id":"u","span_count":1,"usage":usage}]);
+    let (output, _) = run_with(&["turns", "t", "--json"], vec![ok(turns)]);
+    let rows: Value = serde_json::from_slice(&output.success().get_output().stdout).unwrap();
+    assert_eq!(rows[0]["usage"], usage);
+}
+
+#[test]
+fn usage_through_a_watcher_that_predates_it_names_the_upgrade() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let home = tempfile::Builder::new()
+        .prefix("gp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let runtime = home
+        .path()
+        .join(".gently/tenants/personal/devices/synthetic");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = runtime.join("query.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut stream).read_line(&mut request).unwrap();
+        // What a watcher built before op=usage answers.
+        writeln!(
+            stream,
+            "{}",
+            json!({"error":"query operation is not read-only"})
+        )
+        .unwrap();
+    });
+    Command::cargo_bin("gently")
+        .unwrap()
+        .env_clear()
+        .env("HOME", home.path())
+        .env("GENTLY_COLLECTOR_URL", "http://127.0.0.1:8787")
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "synthetic")
+        .args(["usage"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("predates token usage rollups"));
+    server.join().unwrap();
+}

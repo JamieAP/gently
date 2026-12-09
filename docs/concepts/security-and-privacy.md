@@ -9,15 +9,45 @@ activity patterns, so choose where that metadata may be sent.
 
 | Location | Contents |
 | --- | --- |
-| Collector metadata | IDs, names, timings, statuses, paths, host/session context, byte lengths and optional opaque raw references. |
+| Collector metadata | IDs, names, timings, statuses, paths, host/session context, byte lengths, per-response token counts and model names, and optional opaque raw references. |
 | Collector raw table | Immutable tenant-scoped age ciphertext envelopes when raw sync is enabled. |
-| Local `state.db` and SQLite sidecars | Metadata outbox, tracking, counters, quarantine and optional encrypted raw objects. |
+| Local `state.db` and SQLite sidecars | Metadata outbox, tracking, counters, transcript read offsets, quarantine and optional encrypted raw objects. |
 | Local logs | Operational diagnostics; processing failures use fixed messages without raw payloads. |
+
+Token usage comes from the Codex `PostModelRequest` hook (Codex hands the
+counts to the hook; no file is read) and, only when `capture_usage = true`,
+from Claude transcripts. By default Gently does not read transcripts; `gently
+init --claude` writes `capture_usage = true` and says so, and an explicit
+`false` is kept. When on, the hook reads new transcript lines in memory and
+keeps only an allowlist of counts, the model, the stop reason and
+message/request ids; transcript content is never stored, sealed or exported.
 
 Public content hashes are not emitted, even when capture is disabled. Random
 raw references do not reveal whether two captured values are equal. Byte
 lengths, ciphertext sizes, paths, hostnames, session IDs and timing patterns
 remain visible. Encryption does not make that metadata anonymous.
+
+## Backfilling past usage
+
+`gently usage backfill` reads Claude transcripts and Codex rollouts that
+already exist. Running it is the consent: it neither reads nor changes
+`capture_usage`, and it needs no other setting. It opens those files read-only
+and never writes under the harness directories.
+
+It keeps what live capture keeps: counts, the model, identifiers and
+enumerations, with the working directory spans already carry and, for Claude,
+the main transcript path that live capture already records in the resource. No
+prompt, reply, tool data or other path fragment leaves the parser, and nothing
+is sealed. A backfilled span has no tmux pane. A subagent's `.meta.json` is read
+only for `agentType`.
+
+`--exclude-cwd VALUE` is applied before anything is read: a directory or file
+whose path contains the value, as typed or in Claude's folder-name encoding of
+a cwd, is skipped before it is opened or listed. A Codex rollout, whose path
+does not name its cwd, is read only to its first `session_meta` line when its
+thread is excluded, and nothing of it is kept or counted. Output
+prints ids and counts only. See the
+[command reference](../reference/cli.md#gently-usage-backfill).
 
 ## Three separate opt-ins
 

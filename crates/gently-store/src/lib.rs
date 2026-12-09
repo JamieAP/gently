@@ -19,13 +19,15 @@ pub mod private_fs;
 mod quarantine;
 mod raw_objects;
 mod space;
+mod transcripts;
 
 pub use backup::{recovery_leftovers, remove_recovery_leftovers, Leftover};
 pub use health::{CaptureHealth, CaptureOutcome, Health};
-pub use open_spans::OpenSpan;
+pub use open_spans::{OpenSpan, OpenTools};
 pub use quarantine::{QuarantineReason, QuarantineSummary};
 pub use raw_objects::RawObjectStats;
 pub use space::{AutoVacuum, StorageStats};
+pub use transcripts::TranscriptCursor;
 
 use std::path::Path;
 
@@ -210,6 +212,27 @@ CREATE TABLE IF NOT EXISTS capture_health (
   outcome TEXT PRIMARY KEY,
   count INTEGER NOT NULL,
   last_unix_nano INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turn_starts (
+  session_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  start_unix_nano INTEGER NOT NULL,
+  PRIMARY KEY (session_id, turn_id)
+);
+CREATE INDEX IF NOT EXISTS turn_starts_by_time ON turn_starts (session_id, start_unix_nano);
+CREATE TABLE IF NOT EXISTS transcript_cursors (
+  path TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  agent_id TEXT,
+  agent_type TEXT,
+  file_id TEXT,
+  offset INTEGER NOT NULL,
+  updated_unix_nano INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS transcript_cursors_session ON transcript_cursors (session_id);
+CREATE TABLE IF NOT EXISTS usage_backfill (
+  span_id TEXT PRIMARY KEY,
+  queued_unix_nano INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS health (
   id INTEGER PRIMARY KEY CHECK (id = 1),
