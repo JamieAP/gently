@@ -31,6 +31,24 @@ fn mcp_initialize_and_tools_list() {
 
     let init: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(init["result"]["serverInfo"]["name"], "gently");
+    // The server documents its own workflows, so no standalone skill is needed.
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(!instructions.is_empty() && instructions.len() < 8192);
+    for marker in [
+        "raw=0",
+        "view=\"compact\"",
+        "subagent",
+        "list_traces",
+        "session_overview",
+        "list_errors",
+        "search_content",
+        "get_span_context",
+        "files_touched",
+        "token_usage",
+        "compare_turns",
+    ] {
+        assert!(instructions.contains(marker), "instructions lack {marker}");
+    }
 
     let tools: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
     let names: Vec<&str> = tools["result"]["tools"]

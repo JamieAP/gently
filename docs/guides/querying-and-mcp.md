@@ -155,6 +155,10 @@ watchers to enable this; the bundled local launchers pass the flag.
 - **Live mode (default when unindexed, or with `--live` / `--regex`):** narrows candidate spans by metadata filters and decrypts up to `max_spans` spans in memory, returning bounded snippets.
 - **Ephemeral broker FTS5 index (`gently index`):** builds a RAM-only SQLite FTS5 index inside the unlocked local query watcher (`scripts/collector-local` or `gently export --watch --serve-queries --identity-fd <fd>`, using `Connection::open_in_memory()`, `PRAGMA temp_store = MEMORY`, `PRAGMA secure_delete = ON`, core dumps disabled, hard cap of 25,000 spans / 64 MiB text). Zero bytes are written to disk, access stays gated on the unlocked raw reader + `resolve_raw_values`, and the index is automatically destroyed on stopping the watcher, logout, or crash. Inspect with `gently index --status` or wipe immediately with `gently index --clear`.
 
+### Self-documented workflows
+
+`gently mcp` documents its own recommended usage in the MCP `initialize` result's `instructions` field, so no standalone skill file is needed. Antigravity materializes it as `instructions.md` next to the tool schemas; Claude Code and Codex inject it into the session's MCP context. It covers context-hygiene rules (metadata first, `view="compact"`, `jq` projections, session-id and ordinal selectors), when to delegate broad multi-session exploration to a lightweight subagent (Gently does no server-side model sampling), and five workflow patterns: understand a session, debug failures, fuzzy cross-session lookup, change archaeology, and latency/token profiling. The same hints appear in the descriptions of `list_traces`, `session_overview`, `get_trace`, and `search_content`.
+
 `response_fields` does not fetch collector data, although server startup still
 requires credentials or a local query socket. `span_attr_keys` inspects only the returned search window;
 it is not an inventory of every attribute ever captured. When the harness emits

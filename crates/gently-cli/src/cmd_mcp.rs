@@ -20,6 +20,53 @@ const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// Returned in `initialize.result.instructions` so every MCP client (Antigravity,
+/// Claude Code, Codex) learns recommended workflows without a standalone skill.
+const SERVER_INSTRUCTIONS: &str = "\
+# Gently MCP: recommended workflows
+
+Gently exposes read-only OpenTelemetry traces captured across coding harnesses (claude-code, codex, antigravity).
+
+## Core rules (context, speed, privacy)
+- Metadata first: default to raw=0. Only pass raw=1 or call search_content / files_touched after narrowing to specific sessions, turns, or spans. If raw resolution is disabled, fall back to metadata tools instead of retrying raw calls.
+- Keep payloads small: pass view=\"compact\" on search_spans, get_turn, get_trace_page, and get_trace, and project only the fields you need with jq.
+- Use convenient selectors: most single-trace tools accept session_id (or an unambiguous hex prefix) in place of trace_id, relative windows like last=\"24h\" or \"7d\", and negative turn ordinals (ordinal=-1 is the latest turn).
+- Self-observation: when the harness hooks MCP calls, your own Gently queries can appear as call_mcp_tool or mcp__gently__* spans in the live trace.
+
+## Delegate broad exploration and synthesis to a lightweight subagent
+Gently MCP is deterministic and read-only: it does no server-side LLM sampling. For open-ended questions across multiple sessions, large traces (1,000+ spans), or synthesizing decrypted content:
+- Delegate to a fast, lightweight subagent (if your harness supports subagents or workflows) that has the Gently tools, scoped by last, cwd, or session_id.
+- Have it return only a concise, evidence-backed summary citing trace_id, turn_id or ordinal, and span_id, so raw spans stay out of the parent context.
+- To audit several sessions or turns, fan out read-only queries in parallel instead of dumping spans serially into the main thread.
+
+## Workflow patterns
+
+### 1. Understand or resume a session (\"What happened in X?\")
+1. list_traces(last=\"24h\", cwd=\"<repo>\", limit=10); filter by harness, model, has_errors=true, or min_turns; check span_count.
+2. Under ~1,000 spans: session_overview(session_id=...) (add jq to keep only needed sections; raw=1 only if prompt/reply previews are needed).
+3. 1,000+ spans: list_turns + trace_stats + list_errors(limit=20), then get_turn(ordinal=-1, view=\"compact\") or get_waterfall(ordinal=-1).
+
+### 2. Debug failures (\"Why did it break?\")
+1. list_errors(last=\"24h\", limit=20), optionally filtered by session_id, tool_category=\"shell\", or tool_name.
+2. get_span_context(session_id=..., span_id=..., window=3) for ancestors and neighboring calls.
+3. Add raw=1 only on the targeted call when error output or tool arguments are required.
+
+### 3. Fuzzy lookup across past sessions (\"Where did I fix or mention X?\")
+1. Narrow with metadata: list_traces(cwd=..., last=\"7d\") or search_spans(tool_category=\"file_write,shell\", last=\"7d\", view=\"compact\").
+2. search_content(query=..., cwd=..., last=\"7d\") searches decrypted content in local RAM (the unlocked broker's ephemeral FTS5 index when built with gently index, else bounded live decryption); use regex=true for exact error codes or symbols.
+3. Zoom into hits with get_span_context or get_turn(view=\"compact\"); delegate multi-session synthesis to a lightweight subagent.
+
+### 4. Change archaeology (\"What files were touched?\")
+- With raw resolution enabled: files_touched(session_id=..., ordinal=...); omit ordinal for the whole trace.
+- Metadata-only fallback: search_spans(session_id=..., tool_category=\"file_write,file_read\", view=\"compact\").
+
+### 5. Latency, subagent, and token or cost profiling (\"Where did time or tokens go?\")
+- Tokens and cost: token_usage(group_by=\"model,harness\", last=\"7d\"), or group_by=\"session\" or \"turn\" with trace_id. estimated_usd is null (never partial) if any model is unpriced; check unpriced_calls and unpriced_tokens.
+- Slow tools and timelines: trace_stats(session_id=...) plus get_waterfall(session_id=..., ordinal=...).
+- Subagents: list_subagents(session_id=...) for durations and span, tool, and error counts.
+- Turn regression: compare_turns(session_id=..., turn_a=\"1\", turn_b=\"-1\") for side-by-side duration, tool, error, and token deltas.
+";
+
 pub fn run() -> Result<()> {
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
@@ -291,6 +338,7 @@ fn handle(method: &str, params: &Value, tools: &Tools) -> std::result::Result<Va
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "gently", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": SERVER_INSTRUCTIONS,
             }))
         }
         "ping" => Ok(json!({})),
@@ -1101,7 +1149,7 @@ fn tool_specs() -> Value {
     json!([
         {
             "name": "list_traces",
-            "description": "List harness sessions/traces with cwd, models, duration, counts, and usage; newest first by default.",
+            "description": "List harness sessions/traces with cwd, models, duration, counts, and usage; newest first by default. Start here to narrow by last/cwd/harness/has_errors and check span_count before reading full traces.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max traces"},
                 "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "skip N traces for pagination"},
@@ -1141,7 +1189,7 @@ fn tool_specs() -> Value {
         },
         {
             "name": "session_overview",
-            "description": "High-signal digest of one session in a single call: metadata, cwd, models, duration, token usage, top tools, subagents, errors, and per-turn summary (with prompt/reply previews when raw=1).",
+            "description": "High-signal digest of one session in a single call: metadata, cwd, models, duration, token usage, top tools, subagents, errors, and per-turn summary (with prompt/reply previews when raw=1). Best for traces under ~1,000 spans; for larger traces prefer list_turns + trace_stats + list_errors or delegate synthesis to a lightweight subagent.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "trace_id": {"type": "string", "description": "trace id or unambiguous prefix (alternative to session_id)"},
                 "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
@@ -1161,7 +1209,7 @@ fn tool_specs() -> Value {
         },
         {
             "name": "get_trace",
-            "description": "Get all spans for a trace id or session id. Large sessions: use session_overview, list_turns, or get_turn instead. Pass view=\"compact\" for decoded flat attrs/duration_ms/start_iso.",
+            "description": "Get all spans for a trace id or session id. Large sessions: avoid in the main context; use session_overview, list_turns + get_turn, get_trace_page, jq, or a lightweight subagent instead. Pass view=\"compact\" for decoded flat attrs/duration_ms/start_iso.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "trace_id": {"type": "string", "description": "trace id or unambiguous prefix (alternative to session_id)"},
                 "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
@@ -1288,7 +1336,7 @@ fn tool_specs() -> Value {
         },
         {
             "name": "search_content",
-            "description": "Search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths locally with bounded snippets. Uses the unlocked broker's ephemeral in-memory FTS5 index when populated (zero plaintext on disk), else performs bounded live local decryption in RAM. The collector never sees search terms or plaintext.",
+            "description": "Search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths locally with bounded snippets. Uses the unlocked broker's ephemeral in-memory FTS5 index when populated (zero plaintext on disk), else performs bounded live local decryption in RAM. The collector never sees search terms or plaintext. For broad cross-session lookups, delegate exploration and synthesis to a lightweight subagent so snippets do not bloat the parent context.",
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["query"], "properties": {
                 "query": {"type": "string", "description": "keyword, phrase, or regex pattern (when regex=true)"},
                 "regex": {"type": "boolean", "description": "treat query as a regular expression (forces live local scan)"},
