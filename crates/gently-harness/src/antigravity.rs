@@ -625,10 +625,9 @@ mod tests {
                     assert!(attrs.contains(&("gently.fully_idle".into(), "true".into())));
                     assert!(attrs.contains(&("gently.continuation_active".into(), "false".into())));
                     if !err.is_empty() {
-                        assert!(attrs.contains(&(
-                            "gently.error.bytes".into(),
-                            err.len().to_string()
-                        )));
+                        assert!(
+                            attrs.contains(&("gently.error.bytes".into(), err.len().to_string()))
+                        );
                         assert!(!format!("{attrs:?}").contains(err));
                     }
                     if !keep_reason {

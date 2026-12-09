@@ -203,9 +203,8 @@ async fn forward(
     tenant: &str,
     raw_identities: Option<&gently_raw::ReaderIdentities>,
 ) -> Result<Value> {
-    let request: Request =
-        serde_json::from_slice(&read_line(&mut *stream, MAX_REQUEST).await?)
-            .map_err(|_| anyhow::anyhow!("invalid query request"))?;
+    let request: Request = serde_json::from_slice(&read_line(&mut *stream, MAX_REQUEST).await?)
+        .map_err(|_| anyhow::anyhow!("invalid query request"))?;
     anyhow::ensure!(
         request.collector_url.trim_end_matches('/') == url,
         "query collector differs from watcher's collector"

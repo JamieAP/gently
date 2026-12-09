@@ -271,7 +271,8 @@ pub fn apply(
                 };
                 // Persist turn_id on open agent spans so a later CloseAgent on
                 // counter-keyed harnesses retains the turn that spawned it.
-                let open_attrs = merge_attrs(attrs.clone(), &turn_attrs(op_turn_id.as_deref(), None));
+                let open_attrs =
+                    merge_attrs(attrs.clone(), &turn_attrs(op_turn_id.as_deref(), None));
                 // Provisional agent span so a subagent whose SubagentStop never
                 // fires (unreliable per #7881) still appears; CloseAgent finalizes.
                 emitted.push(open_provisional(
@@ -1342,7 +1343,11 @@ mod tests {
         )
         .unwrap();
         assert!(has_attr(&child[0], "gently.turn_ordinal", "1"));
-        assert!(has_attr(&child[0], "gently.turn_id", "agent:child-1:turn:1"));
+        assert!(has_attr(
+            &child[0],
+            "gently.turn_id",
+            "agent:child-1:turn:1"
+        ));
 
         // Very long agent ids hash down to stay within the 256-byte collector bound.
         let long_agent = "a".repeat(300);

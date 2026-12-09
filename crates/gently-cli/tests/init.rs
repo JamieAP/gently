@@ -937,7 +937,8 @@ fn init_and_uninstall_antigravity_roundtrip() {
 
     let hooks_path = dir.path().join(".gemini/config/hooks.json");
     let mcp_path = dir.path().join(".gemini/config/mcp_config.json");
-    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let hooks: Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
     for flat in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
         assert_eq!(hooks["gently"][flat].as_array().unwrap().len(), 1, "{flat}");
         assert!(hooks["gently"][flat][0]["command"]
@@ -953,7 +954,10 @@ fn init_and_uninstall_antigravity_roundtrip() {
             .contains("hook --harness antigravity"));
     }
     let mcp: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
-    assert_eq!(mcp["mcpServers"]["gently"]["args"], serde_json::json!(["mcp"]));
+    assert_eq!(
+        mcp["mcpServers"]["gently"]["args"],
+        serde_json::json!(["mcp"])
+    );
 
     // Uninstall removes the managed gently entries cleanly.
     Command::cargo_bin("gently")
@@ -965,7 +969,8 @@ fn init_and_uninstall_antigravity_roundtrip() {
         .env_remove("GENTLY_COLLECTOR_URL")
         .assert()
         .success();
-    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let hooks: Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
     assert!(hooks.get("gently").is_none());
     let mcp: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
     assert!(mcp["mcpServers"].get("gently").is_none());

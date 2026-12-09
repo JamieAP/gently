@@ -18,7 +18,9 @@ use crate::export_state::{self, ExportState};
 use crate::local_raw::{self, PolicyState};
 use crate::HarnessKind;
 use gently_core::{OtlpRequest, Resource, Span, SpanId, SpanKind, Status, TraceId};
-use gently_harness::{apply, Antigravity, ClaudeCode, Codex, Harness, Parsed, RequestParent, SpanOp};
+use gently_harness::{
+    apply, Antigravity, ClaudeCode, Codex, Harness, Parsed, RequestParent, SpanOp,
+};
 use gently_store::{CaptureOutcome, Store, StoreError, TranscriptCursor};
 use std::io::{Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};

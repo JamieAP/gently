@@ -1113,12 +1113,8 @@ fn write_toml_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
 }
 
 /// Antigravity non-tool events use flat handler arrays directly under the event key.
-const ANTIGRAVITY_FLAT_EVENTS: &[&str] = &[
-    "SessionStart",
-    "PreInvocation",
-    "PostInvocation",
-    "Stop",
-];
+const ANTIGRAVITY_FLAT_EVENTS: &[&str] =
+    &["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
 
 /// Antigravity tool events use matcher-grouped `{matcher, hooks}` arrays.
 const ANTIGRAVITY_TOOL_EVENTS: &[&str] = &["PreToolUse", "PostToolUse"];
@@ -1285,7 +1281,10 @@ fn uninstall_antigravity(home: &Path, exe: &Path, commands: &[String]) -> Result
     let hooks_path = home.join(".gemini").join("config").join("hooks.json");
     let mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
     // Stage and validate both files before publishing any edit.
-    let mut mcp_config = mcp_path.exists().then(|| read_json(&mcp_path)).transpose()?;
+    let mut mcp_config = mcp_path
+        .exists()
+        .then(|| read_json(&mcp_path))
+        .transpose()?;
     let mut hooks_config = hooks_path
         .exists()
         .then(|| read_json(&hooks_path))
@@ -1682,7 +1681,10 @@ mod ownership_tests {
         .unwrap();
 
         let added = install_antigravity_hooks(home, exe).unwrap();
-        assert_eq!(added, 5, "SessionStart with omitted type must not duplicate");
+        assert_eq!(
+            added, 5,
+            "SessionStart with omitted type must not duplicate"
+        );
         let hooks: Value =
             serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("hooks.json")).unwrap())
                 .unwrap();
