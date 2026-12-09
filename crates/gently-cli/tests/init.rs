@@ -799,21 +799,38 @@ fn hook_command_quotes_shell_metacharacters_in_binary_path() {
         .join("bin space's $GENTLY_QUOTE_TEST `printf unexpected`");
     std::fs::create_dir(&bin_dir).unwrap();
     let exe = bin_dir.join("gently");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("gently"), &exe).unwrap();
+    let src = assert_cmd::cargo::cargo_bin("gently");
+    if std::fs::hard_link(&src, &exe).is_err() {
+        std::fs::copy(&src, &exe).unwrap();
+    }
     for harness in ["--claude", "--codex", "--antigravity"] {
         let home = tempfile::tempdir().unwrap();
-        ProcessCommand::new(&exe)
-            .args(["init", harness])
-            .env("HOME", home.path())
-            .env("GENTLY_STATE_DIR", home.path().join(".gently"))
-            .env_remove("GENTLY_TOKEN")
-            .env_remove("GENTLY_COLLECTOR_URL")
-            .output()
-            .unwrap()
-            .status
-            .success()
-            .then_some(())
-            .expect("fixture init succeeds");
+        // On Linux, copying a fresh executable in a multi-threaded test process
+        // can transiently race with a sibling thread's fork() (ETXTBSY) until
+        // that child calls execve(). Retry briefly on ExecutableFileBusy.
+        let mut output = None;
+        for attempt in 0..20 {
+            match ProcessCommand::new(&exe)
+                .args(["init", harness])
+                .env("HOME", home.path())
+                .env("GENTLY_STATE_DIR", home.path().join(".gently"))
+                .env_remove("GENTLY_TOKEN")
+                .env_remove("GENTLY_COLLECTOR_URL")
+                .output()
+            {
+                Ok(out) => {
+                    output = Some(out);
+                    break;
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 19 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => panic!("fixture init spawn failed: {err}"),
+            }
+        }
+        assert!(output.unwrap().status.success(), "fixture init succeeds");
         let (command, payload): (String, &[u8]) = if harness == "--claude" {
             let config: Value = serde_json::from_str(
                 &std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
