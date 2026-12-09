@@ -486,7 +486,11 @@ fn hardware_reader_deadline_covers_descendant_pipes_after_parent_exits() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("age-plugin-se");
-    std::fs::write(&script, "#!/bin/sh\n/bin/sleep 2 &\nexec /usr/bin/true\n").unwrap();
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nwhile IFS= read -r line; do [ \"$line\" = '-> done' ] && break; done\n/bin/sleep 2 &\nexec /usr/bin/true\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let plugin = se_plugin::Plugin {
         program: script,
