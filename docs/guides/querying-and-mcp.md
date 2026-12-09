@@ -128,17 +128,32 @@ watchers to enable this; the bundled local launchers pass the flag.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `list_traces` | `limit?`, `harness?`, `session_id?`, `since?`, `until?`, `order?`, `jq?` | Trace summaries |
+| `list_traces` | `limit?`, `offset?`, `harness?`, `session_id?`, `device_id?`, `cwd?`, `model?`, `has_errors?`, `min_turns?`, `last?`, `since?`, `until?`, `order?`, `jq?` | Trace summaries with `cwd`, `models`, `duration_ms`, counts, and usage |
 | `sessions` | Same as `list_traces` | Alias for `list_traces` |
-| `get_trace` | `trace_id`, `raw?`, `jq?` | All rows for one trace, read in bounded pages; large sessions: use `list_turns` and `get_turn` |
-| `get_trace_page` | `trace_id`, `cursor?`, `limit?` (1-100), `raw?`, `jq?` | One page `{rows, next_cursor, complete}` |
-| `list_turns` | `trace_id`, `since?`, `until?`, `limit?` (1-1000), `order?`, `jq?` | Turns with span, tool and error counts |
-| `get_turn` | `trace_id`, `turn_id`, `cursor?`, `limit?` (1-100), `raw?`, `jq?` | One turn as a page `{rows, next_cursor, complete}` |
-| `search_spans` | `trace_id?`, `turn_id?`, `raw?`, `session_id?`, `harness?`, `tool_name?`, `name?`, `status?`, `kind?`, `since?`, `until?`, `limit?`, `order?`, `jq?` | Matching span rows |
-| `trace_stats` | `trace_id?`, `turn_id?`, `jq?` | Per-tool counts, errors, and mean duration |
-| `token_usage` | `group_by?`, `last_days?`, `since?`, `until?`, `harness?`, `session_id?`, `trace_id?`, `turn_id?`, `model?`, `agent?`, `cwd?`, `order?`, `limit?` (1-1000, default 20), `jq?` | Token usage rollup `{group_by, groups, totals, truncated, recorded, pricing?, note?}` |
+| `session_overview` | `trace_id?` / `session_id?`, `raw?`, `jq?` | Single-call digest: metadata, usage, top tools, subagents, errors, and per-turn summaries |
+| `get_waterfall` | `trace_id?` / `session_id?`, `turn_id?`, `ordinal?` | Plain ASCII execution waterfall with latencies and integrity summary |
+| `get_trace` | `trace_id?` / `session_id?`, `view?` (`otlp` \| `compact`), `raw?`, `jq?` | All rows for one trace, read in bounded pages; large sessions: use `session_overview`, `list_turns`, and `get_turn` |
+| `get_trace_page` | `trace_id?` / `session_id?`, `cursor?`, `limit?` (1-100), `view?`, `raw?`, `jq?` | One page `{rows, next_cursor, complete}` |
+| `list_turns` | `trace_id?` / `session_id?`, `last?`, `since?`, `until?`, `limit?` (1-1000), `order?`, `jq?` | Turns with span, tool and error counts |
+| `get_turn` | `trace_id?` / `session_id?`, `turn_id?` / `ordinal?`, `cursor?`, `limit?` (1-100), `view?`, `raw?`, `jq?` | One turn as a page `{rows, next_cursor, complete}` (`ordinal` accepts `1..N` or negative like `-1` for latest) |
+| `search_spans` | `trace_id?`, `turn_id?`, `session_id?`, `harness?`, `tool_name?` (exact, comma list, or `*` wildcard), `tool_category?`, `name?`, `status?`, `kind?`, `last?`, `since?`, `until?`, `limit?`, `offset?`, `order?`, `view?`, `raw?`, `jq?` | Matching span rows |
+| `list_errors` | `trace_id?`, `turn_id?`, `session_id?`, `harness?`, `tool_name?`, `tool_category?`, `last?`, `since?`, `until?`, `limit?` (1-200), `raw?`, `jq?` | Failure-first `status=2` spans with decoded fields and truncated previews when `raw=1` |
+| `get_span_context` | `trace_id?` / `session_id?`, `span_id`, `window?` (0-20, default 3), `raw?`, `jq?` | Target span with ancestor chain and neighboring spans in compact decoded form |
+| `list_subagents` | `trace_id?` / `session_id?`, `jq?` | Subagents in a trace with type, status, duration, and span/tool/error counts |
+| `files_touched` | `trace_id?` / `session_id?`, `turn_id?`, `ordinal?`, `jq?` | File paths read, written, or searched (extracted locally from decrypted tool inputs) |
+| `search_content` | `query`, `regex?`, `case_sensitive?`, `source?` (`auto` \| `live`), `trace_id?`, `session_id?`, `harness?`, `cwd?`, `tool_name?`, `tool_category?`, `status?`, `last?`, `since?`, `until?`, `limit?`, `max_spans?`, `jq?` | Local fuzzy/regex search over decrypted content with bounded snippets (uses optional `~/.gently/search.db` FTS5 index when present; collector never sees search terms or plaintext) |
+| `compare_turns` | `trace_id?` / `session_id?`, `turn_a`, `turn_b`, `jq?` | Side-by-side duration, tool, error, and token diff between two turns (by `turn_id` or ordinal) |
+| `trace_stats` | `trace_id?` / `session_id?`, `turn_id?`, `jq?` | Per-tool counts, errors, and mean duration |
+| `token_usage` | `group_by?`, `last_days?`, `last?`, `since?`, `until?`, `harness?`, `session_id?`, `trace_id?`, `turn_id?`, `model?`, `agent?`, `cwd?`, `order?`, `limit?` (1-1000, default 20), `jq?` | Token usage rollup `{group_by, groups, totals, truncated, recorded, pricing?, note?}` |
 | `response_fields` | `tool?`, `jq?` | Common response fields and filter examples |
 | `span_attr_keys` | Same filters as `search_spans`, plus `jq?` | `span_attrs`, `resource_attrs`, and `spans_scanned` |
+
+### Local content search and optional FTS5 index
+
+`gently search` and MCP `search_content` search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths **strictly locally** (requiring raw-reader permission; the cloud collector never sees search terms or plaintext).
+
+- **Live mode (default when no local index exists, or with `--live` / `--regex`):** narrows candidate spans by metadata filters and decrypts up to `max_spans` spans in memory, returning bounded snippets.
+- **Optional local FTS5 index (`gently index`):** builds an owner-only (`0600`) SQLite FTS5 index at `<state_dir>/search.db` for fast BM25-ranked cross-month lookup. It is strictly local, never synced to the collector, never created automatically, and can be inspected with `gently index --status` or removed anytime with `gently index --clear`.
 
 `response_fields` does not fetch collector data, although server startup still
 requires credentials or a local query socket. `span_attr_keys` inspects only the returned search window;

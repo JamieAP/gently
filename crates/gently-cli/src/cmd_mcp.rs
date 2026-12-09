@@ -11,7 +11,7 @@ use crate::mcp_jq;
 use crate::query_client::{
     QueryClient, RawMode, SpanFilters, StatsFilters, TraceFilters, TurnFilters,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
@@ -31,6 +31,7 @@ pub fn run() -> Result<()> {
         client: &client,
         runtime: &runtime,
         state_dir: &cfg.state_dir,
+        tenant_id: &cfg.tenant_id,
         capture_usage: cfg.capture_usage,
     };
     serve(stdin_lock(), &mut std::io::stdout(), &tools)
@@ -50,6 +51,12 @@ fn rpc_failure(code: i32, message: impl Into<String>) -> RpcError {
 enum ToolFailure {
     #[error("Local jq filter failed; correct the filter syntax or operation.")]
     Filter,
+    #[error("Local jq filter could not be parsed; check jq syntax.")]
+    FilterParse,
+    #[error("Local jq filter could not be compiled; check filter names and arity.")]
+    FilterCompile,
+    #[error("Local jq filter failed at runtime; check field types and null handling.")]
+    FilterRuntime,
     #[error(
         "tool result is {0} bytes, over the {limit}-byte limit; \
          select fields with jq (for example map({{span_id, name, tool_name, status}})) \
@@ -62,6 +69,9 @@ const COLLECTOR_FAILURE: &str =
     "Collector query failed; check collector availability, authorization and query arguments.";
 fn tool_failure(error: &anyhow::Error) -> String {
     if let Some(error) = error.downcast_ref::<ToolFailure>() {
+        return error.to_string();
+    }
+    if let Some(error) = error.downcast_ref::<crate::explore::ExploreError>() {
         return error.to_string();
     }
     if let Some(error) = error.downcast_ref::<crate::query_client::QueryFailure>() {
@@ -115,6 +125,7 @@ struct Tools<'a> {
     client: &'a QueryClient,
     runtime: &'a tokio::runtime::Runtime,
     state_dir: &'a std::path::Path,
+    tenant_id: &'a str,
     /// Whether this device reads Claude transcripts for usage.
     capture_usage: bool,
 }
@@ -353,7 +364,34 @@ fn validate_tool(params: &Value) -> std::result::Result<(), RpcError> {
         .unwrap_or(&empty)
         .as_object()
         .ok_or(rpc_failure(-32602, "Expected object arguments"))?;
-    validate_arguments(&spec["inputSchema"], args)
+    validate_arguments(&spec["inputSchema"], args)?;
+    if matches!(
+        name,
+        "get_trace"
+            | "get_trace_page"
+            | "list_turns"
+            | "get_turn"
+            | "session_overview"
+            | "get_waterfall"
+            | "get_span_context"
+            | "list_subagents"
+            | "files_touched"
+            | "compare_turns"
+    ) && !args.contains_key("trace_id")
+        && !args.contains_key("session_id")
+    {
+        return Err(rpc_failure(
+            -32602,
+            "Missing required tool argument: trace_id or session_id",
+        ));
+    }
+    if name == "get_turn" && !args.contains_key("turn_id") && !args.contains_key("ordinal") {
+        return Err(rpc_failure(
+            -32602,
+            "Missing required tool argument: turn_id or ordinal",
+        ));
+    }
+    Ok(())
 }
 
 // Messages may name schema keys and constraints; never echo caller-chosen keys.
@@ -377,6 +415,7 @@ fn validate_arguments(
             .ok_or(rpc_failure(-32602, "Unknown tool argument"))?;
         let valid = match property["type"].as_str() {
             Some("string") => value.as_str().is_some(),
+            Some("boolean") => value.is_boolean(),
             Some("integer") => value.as_f64().is_some_and(|v| {
                 v.is_finite()
                     && exact_integer(value)
@@ -414,8 +453,22 @@ fn expected(property: &Value) -> String {
             (None, Some(max)) => format!("integer of at most {max}"),
             (None, None) => "integer".into(),
         },
+        Some("boolean") => "boolean".into(),
         _ if property.get("enum").is_some() => format!("one of {}", property["enum"]),
         _ => "string".into(),
+    }
+}
+
+fn classify_jq_error(err: anyhow::Error) -> anyhow::Error {
+    let msg = err.to_string();
+    if msg.contains("jq parse failed") {
+        err.context(ToolFailure::FilterParse)
+    } else if msg.contains("jq compile failed") {
+        err.context(ToolFailure::FilterCompile)
+    } else if msg.contains("jq execution failed") {
+        err.context(ToolFailure::FilterRuntime)
+    } else {
+        err.context(ToolFailure::Filter)
     }
 }
 
@@ -427,47 +480,172 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
         .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
+    if name == "get_waterfall" {
+        let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+            client,
+            str_arg(&args, "trace_id").as_deref(),
+            str_arg(&args, "session_id").as_deref(),
+        ))?;
+        let turn_id = if str_arg(&args, "turn_id").is_some() || int_arg(&args, "ordinal").is_some()
+        {
+            Some(rt.block_on(crate::explore::resolve_turn_id(
+                client,
+                &trace_id,
+                str_arg(&args, "turn_id").as_deref(),
+                int_arg(&args, "ordinal"),
+            ))?)
+        } else {
+            None
+        };
+        let text = rt.block_on(crate::explore::get_waterfall(
+            client,
+            &trace_id,
+            turn_id.as_deref(),
+        ))?;
+        anyhow::ensure!(
+            text.len() <= MAX_TOOL_RESULT_BYTES,
+            ToolFailure::ResultTooLarge(text.len())
+        );
+        return Ok(json!({
+            "isError": false,
+            "content": [{"type": "text", "text": text}]
+        }));
+    }
+
     let jq = str_arg(&args, "jq");
+    let compact = str_arg(&args, "view").as_deref() == Some("compact");
+    let raw = raw_arg(&args);
+    if raw == RawMode::Resolve || matches!(name, "files_touched" | "search_content") {
+        client.check_raw(RawMode::Resolve)?;
+    }
     let payload: Value = match name {
         "list_traces" | "sessions" => {
+            let (since, until) = crate::explore::resolve_time_bounds(
+                str_arg(&args, "last").as_deref(),
+                str_arg(&args, "since").as_deref(),
+                str_arg(&args, "until").as_deref(),
+            )?;
             let f = TraceFilters {
                 limit: limit_arg(&args),
+                offset: u32_arg(&args, "offset"),
                 harness: str_arg(&args, "harness"),
                 session_id: str_arg(&args, "session_id"),
-                since: str_arg(&args, "since"),
-                until: str_arg(&args, "until"),
+                device_id: str_arg(&args, "device_id"),
+                cwd: str_arg(&args, "cwd"),
+                model: str_arg(&args, "model"),
+                has_errors: bool_arg(&args, "has_errors"),
+                min_turns: u32_arg(&args, "min_turns"),
+                since,
+                until,
                 order: str_arg(&args, "order"),
             };
             serde_json::to_value(rt.block_on(client.traces(&f))?)?
         }
         "get_trace" => {
-            serde_json::to_value(rt.block_on(client.trace(&trace_id_arg(&args), raw_arg(&args)))?)?
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
+            let rows = rt.block_on(client.trace(&trace_id, raw_arg(&args)))?;
+            if compact {
+                Value::Array(rows.iter().map(crate::explore::compact_span).collect())
+            } else {
+                serde_json::to_value(rows)?
+            }
         }
-        "get_trace_page" | "get_turn" => {
+        "get_trace_page" => {
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
             let page = rt.block_on(client.trace_page(
-                &trace_id_arg(&args),
-                str_arg(&args, "turn_id").as_deref(),
+                &trace_id,
+                None,
                 str_arg(&args, "cursor").as_deref(),
                 limit_arg(&args),
                 raw_arg(&args),
             ))?;
-            serde_json::to_value(page)?
+            if compact {
+                json!({
+                    "rows": page.rows.iter().map(crate::explore::compact_span).collect::<Vec<_>>(),
+                    "next_cursor": page.next_cursor,
+                    "complete": page.complete,
+                })
+            } else {
+                serde_json::to_value(page)?
+            }
+        }
+        "get_turn" => {
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
+            let turn_id = rt.block_on(crate::explore::resolve_turn_id(
+                client,
+                &trace_id,
+                str_arg(&args, "turn_id").as_deref(),
+                int_arg(&args, "ordinal"),
+            ))?;
+            let page = rt.block_on(client.trace_page(
+                &trace_id,
+                Some(&turn_id),
+                str_arg(&args, "cursor").as_deref(),
+                limit_arg(&args),
+                raw_arg(&args),
+            ))?;
+            if compact {
+                json!({
+                    "rows": page.rows.iter().map(crate::explore::compact_span).collect::<Vec<_>>(),
+                    "next_cursor": page.next_cursor,
+                    "complete": page.complete,
+                })
+            } else {
+                serde_json::to_value(page)?
+            }
         }
         "list_turns" => {
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
+            let (since, until) = crate::explore::resolve_time_bounds(
+                str_arg(&args, "last").as_deref(),
+                str_arg(&args, "since").as_deref(),
+                str_arg(&args, "until").as_deref(),
+            )?;
             let f = TurnFilters {
-                since: str_arg(&args, "since"),
-                until: str_arg(&args, "until"),
+                since,
+                until,
                 limit: limit_arg(&args),
                 order: str_arg(&args, "order"),
             };
-            serde_json::to_value(rt.block_on(client.turns(&trace_id_arg(&args), &f))?)?
+            serde_json::to_value(rt.block_on(client.turns(&trace_id, &f))?)?
         }
         "search_spans" => {
-            serde_json::to_value(rt.block_on(client.spans(&span_filters(&args), raw_arg(&args)))?)?
+            let rows = rt.block_on(client.spans(&span_filters(&args)?, raw_arg(&args)))?;
+            if compact {
+                Value::Array(rows.iter().map(crate::explore::compact_span).collect())
+            } else {
+                serde_json::to_value(rows)?
+            }
         }
         "trace_stats" => {
+            let trace_id =
+                if str_arg(&args, "trace_id").is_some() || str_arg(&args, "session_id").is_some() {
+                    Some(rt.block_on(crate::explore::resolve_trace_id(
+                        client,
+                        str_arg(&args, "trace_id").as_deref(),
+                        str_arg(&args, "session_id").as_deref(),
+                    ))?)
+                } else {
+                    None
+                };
             let f = StatsFilters {
-                trace_id: str_arg(&args, "trace_id"),
+                trace_id,
                 turn_id: str_arg(&args, "turn_id"),
             };
             serde_json::to_value(rt.block_on(client.stats(&f))?)?
@@ -481,20 +659,153 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
             ))?;
             crate::usage_report::with_capture_hint(report.to_json()?, tools.capture_usage)
         }
+        "session_overview" => {
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
+            rt.block_on(crate::explore::session_overview(
+                client,
+                tools.state_dir,
+                &trace_id,
+                raw_arg(&args),
+            ))?
+        }
+        "list_errors" => {
+            let f = span_filters(&args)?;
+            rt.block_on(crate::explore::list_errors(client, f, raw_arg(&args)))?
+        }
+        "get_span_context" => {
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
+            let span_id = str_arg(&args, "span_id").unwrap_or_default();
+            let window = u32_arg(&args, "window").unwrap_or(3) as usize;
+            rt.block_on(crate::explore::get_span_context(
+                client,
+                &trace_id,
+                &span_id,
+                window,
+                raw_arg(&args),
+            ))?
+        }
+        "list_subagents" => {
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
+            rt.block_on(crate::explore::list_subagents(client, &trace_id))?
+        }
+        "files_touched" => {
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
+            let turn_id =
+                if str_arg(&args, "turn_id").is_some() || int_arg(&args, "ordinal").is_some() {
+                    Some(rt.block_on(crate::explore::resolve_turn_id(
+                        client,
+                        &trace_id,
+                        str_arg(&args, "turn_id").as_deref(),
+                        int_arg(&args, "ordinal"),
+                    ))?)
+                } else {
+                    None
+                };
+            rt.block_on(crate::explore::files_touched(
+                client,
+                &trace_id,
+                turn_id.as_deref(),
+            ))?
+        }
+        "search_content" => {
+            let (since, until) = crate::explore::resolve_time_bounds(
+                str_arg(&args, "last").as_deref(),
+                str_arg(&args, "since").as_deref(),
+                str_arg(&args, "until").as_deref(),
+            )?;
+            let is_regex = bool_arg(&args, "regex").unwrap_or(false);
+            let case_sensitive = bool_arg(&args, "case_sensitive").unwrap_or(false);
+            let source = str_arg(&args, "source");
+            let req = crate::explore::ContentSearchRequest {
+                query: crate::explore::validate_search_query(
+                    &str_arg(&args, "query").unwrap_or_default(),
+                )?,
+                regex: is_regex,
+                case_sensitive,
+                trace_id: str_arg(&args, "trace_id"),
+                session_id: str_arg(&args, "session_id"),
+                harness: str_arg(&args, "harness"),
+                cwd: str_arg(&args, "cwd"),
+                tool_name: str_arg(&args, "tool_name"),
+                tool_category: str_arg(&args, "tool_category"),
+                status: str_arg(&args, "status"),
+                since,
+                until,
+                limit: limit_arg(&args).unwrap_or(20) as usize,
+                max_spans: u32_arg(&args, "max_spans").unwrap_or(200),
+            };
+            let use_fts = source.as_deref() != Some("live")
+                && !is_regex
+                && !case_sensitive
+                && crate::search_index::exists(tools.state_dir);
+            if use_fts {
+                crate::search_index::search_fts(tools.state_dir, tools.tenant_id, &req)?
+            } else {
+                rt.block_on(crate::explore::search_content_live(client, &req))?
+            }
+        }
+        "compare_turns" => {
+            let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+                client,
+                str_arg(&args, "trace_id").as_deref(),
+                str_arg(&args, "session_id").as_deref(),
+            ))?;
+            let turn_a = rt.block_on(resolve_turn_selector(
+                client,
+                &trace_id,
+                &str_arg(&args, "turn_a").unwrap_or_default(),
+            ))?;
+            let turn_b = rt.block_on(resolve_turn_selector(
+                client,
+                &trace_id,
+                &str_arg(&args, "turn_b").unwrap_or_default(),
+            ))?;
+            rt.block_on(crate::explore::compare_turns(
+                client, &trace_id, &turn_a, &turn_b,
+            ))?
+        }
         "response_fields" => response_fields(str_arg(&args, "tool").as_deref())?,
         "span_attr_keys" => {
-            let rows = rt.block_on(client.spans(&span_filters(&args), RawMode::Metadata))?;
+            let rows = rt.block_on(client.spans(&span_filters(&args)?, RawMode::Metadata))?;
             span_attr_keys(&rows)
         }
         other => anyhow::bail!("unknown tool: {other}"),
     };
-    let payload = mcp_jq::apply(payload, jq.as_deref()).context(ToolFailure::Filter)?;
+    let payload = mcp_jq::apply(payload, jq.as_deref()).map_err(classify_jq_error)?;
 
-    // MCP tool results return content blocks; embed the JSON as text.
+    // MCP tool results return content blocks; embed compact JSON to maximize context efficiency.
     Ok(json!({
         "isError": false,
         "content": [{"type": "text", "text": bounded_text(&payload)?}]
     }))
+}
+
+async fn resolve_turn_selector(
+    client: &QueryClient,
+    trace_id: &str,
+    selector: &str,
+) -> Result<String> {
+    if let Ok(ord) = selector.trim().parse::<i64>() {
+        crate::explore::resolve_turn_id(client, trace_id, None, Some(ord)).await
+    } else {
+        crate::explore::resolve_turn_id(client, trace_id, Some(selector), None).await
+    }
 }
 
 /// One tool result is at most this many bytes of text. `get_trace` can
@@ -502,7 +813,7 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
 const MAX_TOOL_RESULT_BYTES: usize = 8 * 1024 * 1024;
 
 fn bounded_text(payload: &Value) -> Result<String> {
-    let text = serde_json::to_string_pretty(payload)?;
+    let text = serde_json::to_string(payload)?;
     anyhow::ensure!(
         text.len() <= MAX_TOOL_RESULT_BYTES,
         ToolFailure::ResultTooLarge(text.len())
@@ -514,8 +825,16 @@ fn str_arg(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-fn trace_id_arg(args: &Value) -> String {
-    str_arg(args, "trace_id").unwrap_or_default()
+fn bool_arg(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+
+fn int_arg(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(Value::as_f64).map(|v| v as i64)
+}
+
+fn u32_arg(args: &Value, key: &str) -> Option<u32> {
+    args.get(key).and_then(Value::as_f64).map(|v| v as u32)
 }
 
 /// `raw: 1` asks for decrypted raw values; anything else is metadata only.
@@ -528,28 +847,33 @@ fn raw_arg(args: &Value) -> RawMode {
 }
 
 fn limit_arg(args: &Value) -> Option<u32> {
-    args.get("limit").and_then(Value::as_f64).map(|v| v as u32)
+    u32_arg(args, "limit")
 }
 
 /// Groups an agent can hold in context; jq or a larger limit asks for more.
 const DEFAULT_USAGE_GROUPS: u32 = 20;
 
 fn usage_filters(args: &Value) -> Result<crate::usage_report::UsageFilters> {
-    let since = match args.get("last_days").and_then(Value::as_u64) {
+    let (since, until) = match args.get("last_days").and_then(Value::as_u64) {
         Some(days) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos();
-            Some(crate::usage_report::since_last(&format!("{days}d"), now)?)
+            let now = crate::explore::now_unix_nanos();
+            let since = Some(crate::usage_report::since_last(&format!("{days}d"), now)?);
+            let (_, until) =
+                crate::explore::resolve_time_bounds(None, None, str_arg(args, "until").as_deref())?;
+            (since, until)
         }
-        None => str_arg(args, "since"),
+        None => crate::explore::resolve_time_bounds(
+            str_arg(args, "last").as_deref(),
+            str_arg(args, "since").as_deref(),
+            str_arg(args, "until").as_deref(),
+        )?,
     };
     Ok(crate::usage_report::UsageFilters {
         group_by: str_arg(args, "group_by")
             .map(|by| by.split(',').map(|d| d.trim().to_string()).collect())
             .unwrap_or_else(|| vec!["model".into()]),
         since,
-        until: str_arg(args, "until"),
+        until,
         harness: str_arg(args, "harness"),
         session_id: str_arg(args, "session_id"),
         trace_id: str_arg(args, "trace_id"),
@@ -562,21 +886,31 @@ fn usage_filters(args: &Value) -> Result<crate::usage_report::UsageFilters> {
     })
 }
 
-fn span_filters(args: &Value) -> SpanFilters {
-    SpanFilters {
+fn span_filters(args: &Value) -> Result<SpanFilters> {
+    let (since, until) = crate::explore::resolve_time_bounds(
+        str_arg(args, "last").as_deref(),
+        str_arg(args, "since").as_deref(),
+        str_arg(args, "until").as_deref(),
+    )?;
+    if let Some(cat) = str_arg(args, "tool_category").as_deref() {
+        crate::explore::validate_tool_category(cat)?;
+    }
+    Ok(SpanFilters {
         trace_id: str_arg(args, "trace_id"),
         turn_id: str_arg(args, "turn_id"),
         session_id: str_arg(args, "session_id"),
         harness: str_arg(args, "harness"),
         tool_name: str_arg(args, "tool_name"),
+        tool_category: str_arg(args, "tool_category"),
         name: str_arg(args, "name"),
         status: str_arg(args, "status"),
         kind: str_arg(args, "kind"),
-        since: str_arg(args, "since"),
-        until: str_arg(args, "until"),
+        since,
+        until,
         limit: limit_arg(args),
+        offset: u32_arg(args, "offset"),
         order: str_arg(args, "order"),
-    }
+    })
 }
 
 const USAGE_SUMMARY_NOTE: &str = "usage is null when no API usage was recorded, else {calls, input_tokens (uncached), cache_read_tokens, cache_write_tokens, output_tokens (includes reasoning_tokens), reasoning_tokens, prompt_tokens_max}";
@@ -584,26 +918,26 @@ const USAGE_SUMMARY_NOTE: &str = "usage is null when no API usage was recorded, 
 fn response_fields(tool: Option<&str>) -> Result<Value> {
     let all = json!({
         "list_traces": {
-            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count", "turn_count", "usage"],
+            "fields": ["trace_id", "session_id", "harness", "device_id", "cwd", "models", "start", "last_activity", "duration_ms", "span_count", "tool_count", "error_count", "turn_count", "subagent_count", "usage"],
             "notes": [USAGE_SUMMARY_NOTE],
             "jq_examples": [
-                "map({session_id, harness, last_activity})",
-                ".[] | {trace_id, last_activity}",
+                "map({session_id, harness, cwd, last_activity})",
+                "map(select(.error_count > 0) | {trace_id, cwd, error_count})",
                 "map(select(.usage) | {session_id, cache_read: .usage.cache_read_tokens})"
             ]
         },
         "sessions": {
-            "fields": ["trace_id", "session_id", "harness", "start", "last_activity", "span_count", "error_count", "turn_count", "usage"],
+            "fields": ["trace_id", "session_id", "harness", "device_id", "cwd", "models", "start", "last_activity", "duration_ms", "span_count", "tool_count", "error_count", "turn_count", "subagent_count", "usage"],
             "notes": [USAGE_SUMMARY_NOTE],
             "jq_examples": [
-                "map({session_id, harness, last_activity})",
-                ".[] | {trace_id, last_activity}",
+                "map({session_id, harness, cwd, last_activity})",
+                "map(select(.error_count > 0) | {trace_id, cwd, error_count})",
                 "map(select(.usage) | {session_id, cache_read: .usage.cache_read_tokens})"
             ]
         },
         "get_trace": {
             "fields": ["span_id", "trace_id", "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "status", "session_id", "harness", "tool_name", "tool_use_id", "turn_id", "resource_json", "attrs_json", "effective_start_unix_nano", "effective_end_unix_nano"],
-            "notes": ["attrs_json and resource_json are JSON-encoded OTLP key/value arrays"],
+            "notes": ["with view=\"compact\", returns flat attrs/resource maps, start_iso, duration_ms, and tool_category instead of double-encoded OTLP blobs"],
             "jq_examples": [
                 "map({name, tool_name, status})",
                 "map(select(.tool_name == \"Bash\") | {name, start_unix_nano})"
@@ -611,15 +945,15 @@ fn response_fields(tool: Option<&str>) -> Result<Value> {
         },
         "search_spans": {
             "fields": ["span_id", "trace_id", "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "status", "session_id", "harness", "tool_name", "tool_use_id", "turn_id", "resource_json", "attrs_json", "effective_start_unix_nano", "effective_end_unix_nano"],
-            "notes": ["attrs_json and resource_json are JSON-encoded OTLP key/value arrays"],
+            "notes": ["supports comma lists and * wildcards on tool_name/name, cross-harness tool_category, last/ISO-8601 time bounds, and view=\"compact\""],
             "jq_examples": [
                 "map({name, tool_name, status})",
-                "map(select(.tool_name == \"Bash\") | {name, start_unix_nano})"
+                "map(select(.tool_category == \"shell\") | {name, duration_ms})"
             ]
         },
         "get_trace_page": {
             "fields": ["rows", "next_cursor", "complete"],
-            "notes": ["rows have the get_trace fields; pass next_cursor back until complete is true"],
+            "notes": ["rows have get_trace fields (or flat compact fields when view=\"compact\"); pass next_cursor back until complete is true"],
             "jq_examples": [
                 ".rows | map({name, tool_name, status})",
                 "{next_cursor, complete}"
@@ -627,7 +961,7 @@ fn response_fields(tool: Option<&str>) -> Result<Value> {
         },
         "get_turn": {
             "fields": ["rows", "next_cursor", "complete"],
-            "notes": ["rows have the get_trace fields; most turns fit in one page"],
+            "notes": ["accepts turn_id or ordinal (1-based, or negative like -1 for latest turn) and trace_id or session_id"],
             "jq_examples": [
                 ".rows | map({name, tool_name, status})",
                 "{next_cursor, complete}"
@@ -668,6 +1002,60 @@ fn response_fields(tool: Option<&str>) -> Result<Value> {
             "fields": ["span_attrs", "resource_attrs", "spans_scanned"],
             "jq_examples": [
                 "{span_attrs, resource_attrs}"
+            ]
+        },
+        "session_overview": {
+            "fields": ["trace_id", "session_id", "harness", "cwd", "models", "start_iso", "end_iso", "duration_ms", "span_count", "turn_count", "subagent_count", "error_count", "top_tools", "usage", "subagents", "errors", "turns"],
+            "notes": ["with raw=1, each turn includes prompt_preview and response_preview when raw resolution is enabled"],
+            "jq_examples": [
+                "{cwd, harness, duration_ms, error_count, turns: (.turns | map({ordinal, tools, error_count, prompt_preview}))}"
+            ]
+        },
+        "get_waterfall": {
+            "fields": ["text"],
+            "notes": ["returns plain ASCII waterfall text directly rather than JSON"],
+            "jq_examples": []
+        },
+        "list_errors": {
+            "fields": ["count", "errors"],
+            "notes": ["each error carries span_id, trace_id, session_id, turn_id, harness, tool_name, tool_category, start_iso, duration_ms, cwd, and previews when raw=1"],
+            "jq_examples": [
+                ".errors | map({trace_id, tool_name, start_iso, tool_error_preview})"
+            ]
+        },
+        "get_span_context": {
+            "fields": ["trace_id", "ancestors", "before", "span", "after"],
+            "notes": ["returns parent chain and neighboring spans in compact decoded form"],
+            "jq_examples": [
+                "{ancestors, span: {name: .span.name, status: .span.status, attrs: .span.attrs}}"
+            ]
+        },
+        "list_subagents": {
+            "fields": ["trace_id", "count", "subagents"],
+            "notes": ["each subagent has agent_id, agent_type, span_id, turn_id, status, start_iso, end_iso, duration_ms, span_count, tool_count, error_count"],
+            "jq_examples": [
+                ".subagents | map({agent_id, agent_type, duration_ms, tool_count, error_count})"
+            ]
+        },
+        "files_touched": {
+            "fields": ["trace_id", "turn_id", "total_files", "files"],
+            "notes": ["decrypts tool inputs locally (reader must be enabled); each file entry has path, actions, tools, count"],
+            "jq_examples": [
+                ".files | map(select(.actions | index(\"write\")) | .path)"
+            ]
+        },
+        "search_content": {
+            "fields": ["source", "query", "match_count", "matches"],
+            "notes": ["runs locally against encrypted raw values or optional local FTS5 index (cloud collector never sees query text or plaintext); each match has trace_id, session_id, turn_id, span_id, tool_name, field, snippet, start_iso"],
+            "jq_examples": [
+                ".matches | map({trace_id, turn_id, tool_name, start_iso, snippet})"
+            ]
+        },
+        "compare_turns": {
+            "fields": ["trace_id", "turn_a", "turn_b", "delta", "tool_diff"],
+            "notes": ["turn_a and turn_b accept turn_id or ordinal (positive 1-based or negative like -1 for latest)"],
+            "jq_examples": [
+                "{delta, tool_diff: (.tool_diff | map(select(.delta != 0)))}"
             ]
         }
     });
@@ -714,57 +1102,97 @@ fn tool_specs() -> Value {
     json!([
         {
             "name": "list_traces",
-            "description": "List harness sessions/traces, newest first by default.",
+            "description": "List harness sessions/traces with cwd, models, duration, counts, and usage; newest first by default.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max traces"},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "skip N traces for pagination"},
                 "harness": {"type": "string", "description": "filter by harness: claude-code, codex, or antigravity"},
                 "session_id": {"type": "string", "description": "filter by exact session id"},
-                "since": {"type": "string", "description": "minimum start_unix_nano"},
-                "until": {"type": "string", "description": "maximum start_unix_nano"},
+                "device_id": {"type": "string", "description": "filter by capture device id"},
+                "cwd": {"type": "string", "description": "case-insensitive substring filter on workspace directory"},
+                "model": {"type": "string", "description": "case-insensitive substring filter on model name"},
+                "has_errors": {"type": "boolean", "description": "true for sessions with failed tools, false for error-free sessions"},
+                "min_turns": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "minimum distinct turns"},
+                "last": {"type": "string", "description": "relative time window such as 30m, 2h, 7d, 2w (overrides since)"},
+                "since": {"type": "string", "description": "minimum start time: ISO-8601 date/timestamp, duration (7d), or Unix nanoseconds"},
+                "until": {"type": "string", "description": "maximum start time: ISO-8601 date/timestamp, duration, or Unix nanoseconds"},
                 "order": {"type": "string", "enum": ["start_desc", "start_asc", "last_activity", "last_activity_desc", "last_activity_asc"], "description": "sort order"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
         {
             "name": "sessions",
-            "description": "Alias for list_traces; returns harness sessions/traces.",
+            "description": "Alias for list_traces; returns harness sessions/traces with cwd, models, duration, counts, and usage.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max sessions"},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "skip N sessions for pagination"},
                 "harness": {"type": "string", "description": "filter by harness: claude-code, codex, or antigravity"},
                 "session_id": {"type": "string", "description": "filter by exact session id"},
-                "since": {"type": "string", "description": "minimum start_unix_nano"},
-                "until": {"type": "string", "description": "maximum start_unix_nano"},
+                "device_id": {"type": "string", "description": "filter by capture device id"},
+                "cwd": {"type": "string", "description": "case-insensitive substring filter on workspace directory"},
+                "model": {"type": "string", "description": "case-insensitive substring filter on model name"},
+                "has_errors": {"type": "boolean", "description": "true for sessions with failed tools, false for error-free sessions"},
+                "min_turns": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "minimum distinct turns"},
+                "last": {"type": "string", "description": "relative time window such as 30m, 2h, 7d, 2w (overrides since)"},
+                "since": {"type": "string", "description": "minimum start time: ISO-8601 date/timestamp, duration (7d), or Unix nanoseconds"},
+                "until": {"type": "string", "description": "maximum start time: ISO-8601 date/timestamp, duration, or Unix nanoseconds"},
                 "order": {"type": "string", "enum": ["start_desc", "start_asc", "last_activity", "last_activity_desc", "last_activity_asc"], "description": "sort order"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
         {
+            "name": "session_overview",
+            "description": "High-signal digest of one session in a single call: metadata, cwd, models, duration, token usage, top tools, subagents, errors, and per-turn summary (with prompt/reply previews when raw=1).",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "trace id or unambiguous prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to include truncated prompt/response previews (reader must be enabled); default 0"},
+                "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
+            }}
+        },
+        {
+            "name": "get_waterfall",
+            "description": "Render an ASCII execution waterfall tree with latencies and integrity summary for a trace or single turn.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "trace id or unambiguous prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "turn_id": {"type": "string", "description": "optional turn id to scope waterfall to one turn"},
+                "ordinal": {"type": "integer", "minimum": -1000, "maximum": 1000, "description": "optional turn ordinal (1-based, or negative like -1 for latest turn)"}
+            }}
+        },
+        {
             "name": "get_trace",
-            "description": "Get all spans for a trace id (for tree reconstruction). Large sessions: use list_turns then get_turn instead. raw=1 decrypts raw values when this reader is enabled for them (default metadata only). Results over 8 MiB of text are refused; use jq to select fields.",
-            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["trace_id"], "properties": {
-                "trace_id": {"type": "string"},
+            "description": "Get all spans for a trace id or session id. Large sessions: use session_overview, list_turns, or get_turn instead. Pass view=\"compact\" for decoded flat attrs/duration_ms/start_iso.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "trace id or unambiguous prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "view": {"type": "string", "enum": ["otlp", "compact"], "description": "otlp (default) or compact (flat attrs, start_iso, duration_ms, tool_category)"},
                 "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw prompt/tool values (reader must be enabled); default 0"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
         {
             "name": "get_trace_page",
-            "description": "One bounded page (1-100 rows) of a trace, oldest first. Returns {rows, next_cursor, complete}; pass next_cursor back until complete is true. A 'trace changed' error means restart without a cursor.",
-            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["trace_id"], "properties": {
-                "trace_id": {"type": "string"},
+            "description": "One bounded page (1-100 rows) of a trace, oldest first. Returns {rows, next_cursor, complete}; pass next_cursor back until complete is true.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "trace id or unambiguous prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
                 "cursor": {"type": "string", "description": "next_cursor from the previous page"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "rows per page (default 100)"},
+                "view": {"type": "string", "enum": ["otlp", "compact"], "description": "otlp (default) or compact"},
                 "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw values; default 0"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
         {
             "name": "list_turns",
-            "description": "List the turns (user prompts) of one trace with span/tool/error counts and bounds, oldest first by default. Use get_turn with a turn_id to read one turn.",
-            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["trace_id"], "properties": {
-                "trace_id": {"type": "string"},
-                "since": {"type": "string", "description": "minimum turn start_unix_nano (decimal nanoseconds)"},
-                "until": {"type": "string", "description": "maximum turn start_unix_nano (decimal nanoseconds)"},
+            "description": "List the turns (user prompts) of one trace with span/tool/error counts and bounds, oldest first by default. Use get_turn with turn_id or ordinal to read one turn.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "trace id or unambiguous prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "last": {"type": "string", "description": "relative time window such as 30m, 2h, 7d (overrides since)"},
+                "since": {"type": "string", "description": "minimum turn start: ISO-8601, duration, or Unix nanoseconds"},
+                "until": {"type": "string", "description": "maximum turn start: ISO-8601, duration, or Unix nanoseconds"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max turns"},
                 "order": {"type": "string", "enum": ["start_asc", "start_desc"], "description": "sort order"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
@@ -772,41 +1200,133 @@ fn tool_specs() -> Value {
         },
         {
             "name": "get_turn",
-            "description": "Spans of one turn (its turn span, tools, marks, subagents and hook receipts) as a bounded page: {rows, next_cursor, complete}. Most turns fit in one page; pass next_cursor back while complete is false.",
-            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["trace_id", "turn_id"], "properties": {
-                "trace_id": {"type": "string"},
-                "turn_id": {"type": "string", "description": "turn_id from list_turns (the harness prompt/turn id)"},
+            "description": "Spans of one turn as a bounded page: {rows, next_cursor, complete}. Accepts turn_id or ordinal (1-based, or negative like -1 for latest turn) and trace_id or session_id.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "trace id or unambiguous prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "turn_id": {"type": "string", "description": "turn_id from list_turns (alternative to ordinal)"},
+                "ordinal": {"type": "integer", "minimum": -1000, "maximum": 1000, "description": "turn ordinal: 1-based positive or negative from end (-1 = latest)"},
                 "cursor": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "view": {"type": "string", "enum": ["otlp", "compact"], "description": "otlp (default) or compact"},
                 "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw values; default 0"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
         {
             "name": "search_spans",
-            "description": "Search spans by indexed columns; newest first by default.",
+            "description": "Search spans across harnesses with exact, comma-separated, or * wildcard matching on tool_name/name, semantic tool_category, and ISO-8601/relative time bounds; newest first by default.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "trace_id": {"type": "string"},
                 "turn_id": {"type": "string", "description": "exact turn id from list_turns"},
                 "session_id": {"type": "string"},
                 "harness": {"type": "string", "description": "filter by harness: claude-code, codex, or antigravity"},
-                "tool_name": {"type": "string"},
-                "name": {"type": "string", "description": "span name"},
+                "tool_name": {"type": "string", "description": "exact tool name, comma-separated list (Bash,run_command), or * wildcard (*edit*)"},
+                "tool_category": {"type": "string", "description": "comma-separated categories: shell, file_read, file_write, search, subagent, web, mcp"},
+                "name": {"type": "string", "description": "span name, comma-separated list, or * wildcard (turn:*)"},
                 "status": {"type": "string", "description": "OTLP status code 0/1/2"},
                 "kind": {"type": "string", "description": "OTLP span kind code"},
-                "since": {"type": "string", "description": "start_unix_nano lower bound"},
-                "until": {"type": "string", "description": "start_unix_nano upper bound"},
+                "last": {"type": "string", "description": "relative time window such as 30m, 2h, 7d (overrides since)"},
+                "since": {"type": "string", "description": "start lower bound: ISO-8601, duration, or Unix nanoseconds"},
+                "until": {"type": "string", "description": "start upper bound: ISO-8601, duration, or Unix nanoseconds"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "skip N spans for pagination"},
                 "order": {"type": "string", "enum": ["start_desc", "start_asc"], "description": "sort order"},
+                "view": {"type": "string", "enum": ["otlp", "compact"], "description": "otlp (default) or compact (flat attrs, start_iso, duration_ms, tool_category)"},
                 "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw prompt/tool values (reader must be enabled); default 0"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
         },
         {
-            "name": "trace_stats",
-            "description": "Per-tool rollups: span counts, error counts, average duration. Optionally scoped to one trace and/or turn.",
+            "name": "list_errors",
+            "description": "Failure-first view of error spans (status=2) across sessions or within one trace, with decoded fields and truncated input/error previews when raw=1.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                "trace_id": {"type": "string", "description": "limit to one trace"},
+                "trace_id": {"type": "string"},
+                "turn_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "harness": {"type": "string", "description": "claude-code, codex, or antigravity"},
+                "tool_name": {"type": "string", "description": "exact, comma list, or * wildcard"},
+                "tool_category": {"type": "string", "description": "shell, file_read, file_write, search, subagent, web, mcp"},
+                "last": {"type": "string", "description": "relative time window such as 2h, 7d"},
+                "since": {"type": "string"},
+                "until": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "max errors (default 50)"},
+                "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to include truncated tool input/error previews"},
+                "jq": {"type": "string"}
+            }}
+        },
+        {
+            "name": "get_span_context",
+            "description": "Inspect one span with its ancestor chain and neighboring spans before/after in compact decoded form.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["span_id"], "properties": {
+                "trace_id": {"type": "string", "description": "trace id or prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "span_id": {"type": "string", "description": "target span_id"},
+                "window": {"type": "integer", "minimum": 0, "maximum": 20, "description": "neighboring spans before and after (default 3)"},
+                "raw": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 to decrypt raw values; default 0"},
+                "jq": {"type": "string"}
+            }}
+        },
+        {
+            "name": "list_subagents",
+            "description": "Summarize all subagents in one trace with agent_id, agent_type, status, duration, and span/tool/error counts.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "trace id or prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "jq": {"type": "string"}
+            }}
+        },
+        {
+            "name": "files_touched",
+            "description": "Extract file paths read, written, or searched in a trace or turn by decrypting tool inputs locally (reader must be enabled).",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "trace id or prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "turn_id": {"type": "string", "description": "optional turn id"},
+                "ordinal": {"type": "integer", "minimum": -1000, "maximum": 1000, "description": "optional turn ordinal (1-based or negative from end)"},
+                "jq": {"type": "string"}
+            }}
+        },
+        {
+            "name": "search_content",
+            "description": "Search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths locally with bounded snippets. Uses the local FTS5 index (~/.gently/search.db) when present, else performs bounded live local decryption. The collector never sees search terms or plaintext.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["query"], "properties": {
+                "query": {"type": "string", "description": "keyword, phrase, or regex pattern (when regex=true)"},
+                "regex": {"type": "boolean", "description": "treat query as a regular expression (forces live local scan)"},
+                "case_sensitive": {"type": "boolean", "description": "case-sensitive match (default false)"},
+                "source": {"type": "string", "enum": ["auto", "live"], "description": "auto (use local FTS5 index if present) or live (bounded live decrypt-and-grep)"},
+                "trace_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "harness": {"type": "string"},
+                "cwd": {"type": "string", "description": "substring filter on workspace directory"},
+                "tool_name": {"type": "string", "description": "exact, comma list, or * wildcard"},
+                "tool_category": {"type": "string", "description": "shell, file_read, file_write, search, subagent, web, mcp"},
+                "status": {"type": "string", "description": "OTLP status code 0/1/2"},
+                "last": {"type": "string", "description": "relative time window such as 2h, 7d, 30d"},
+                "since": {"type": "string"},
+                "until": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "max matching snippets (default 20)"},
+                "max_spans": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max candidate spans scanned in live mode (default 200)"},
+                "jq": {"type": "string"}
+            }}
+        },
+        {
+            "name": "compare_turns",
+            "description": "Compare two turns in one trace side-by-side: duration, span/tool/error counts, per-tool diffs, and token usage deltas.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["turn_a", "turn_b"], "properties": {
+                "trace_id": {"type": "string", "description": "trace id or prefix (alternative to session_id)"},
+                "session_id": {"type": "string", "description": "session id or prefix (alternative to trace_id)"},
+                "turn_a": {"type": "string", "description": "first turn_id or ordinal (e.g. \"1\" or \"-2\")"},
+                "turn_b": {"type": "string", "description": "second turn_id or ordinal (e.g. \"2\" or \"-1\")"},
+                "jq": {"type": "string"}
+            }}
+        },
+        {
+            "name": "trace_stats",
+            "description": "Per-tool rollups: span counts, error counts, average duration. Optionally scoped to one trace/session and/or turn.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "trace_id": {"type": "string", "description": "limit to one trace (or unambiguous prefix)"},
+                "session_id": {"type": "string", "description": "limit to one session (alternative to trace_id)"},
                 "turn_id": {"type": "string", "description": "limit to one turn (exact turn id)"},
                 "jq": {"type": "string", "description": "local jq filter applied to this tool's JSON result before returning"}
             }}
@@ -817,9 +1337,10 @@ fn tool_specs() -> Value {
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "group_by": {"type": "string", "description": "comma-separated, up to 4 of harness, model, session, turn, agent_type, agent, cwd, day, week (default model)"},
                 "last_days": {"type": "integer", "minimum": 1, "maximum": 3660, "description": "only calls from the last N days (overrides since)"},
-                "since": {"type": "string", "description": "earliest call, decimal Unix nanoseconds"},
-                "until": {"type": "string", "description": "latest call, decimal Unix nanoseconds"},
-                "harness": {"type": "string", "description": "claude-code or codex"},
+                "last": {"type": "string", "description": "relative time window such as 2h, 7d, 30d (overrides since)"},
+                "since": {"type": "string", "description": "earliest call: ISO-8601, duration, or decimal Unix nanoseconds"},
+                "until": {"type": "string", "description": "latest call: ISO-8601, duration, or decimal Unix nanoseconds"},
+                "harness": {"type": "string", "description": "claude-code, codex, or antigravity"},
                 "session_id": {"type": "string"},
                 "trace_id": {"type": "string"},
                 "turn_id": {"type": "string", "description": "exact turn id from list_turns"},
@@ -835,7 +1356,13 @@ fn tool_specs() -> Value {
             "name": "response_fields",
             "description": "Describe top-level JSON response fields for gently MCP tools.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
-                "tool": {"type": "string", "enum": ["list_traces", "sessions", "get_trace", "get_trace_page", "list_turns", "get_turn", "search_spans", "trace_stats", "token_usage", "span_attr_keys"]},
+                "tool": {"type": "string", "enum": [
+                    "list_traces", "sessions", "session_overview", "get_waterfall",
+                    "get_trace", "get_trace_page", "list_turns", "get_turn",
+                    "search_spans", "list_errors", "get_span_context", "list_subagents",
+                    "files_touched", "search_content", "compare_turns",
+                    "trace_stats", "token_usage", "span_attr_keys"
+                ]},
                 "jq": {"type": "string", "description": "local jq filter applied to the schema result before returning"}
             }}
         },
@@ -847,13 +1374,16 @@ fn tool_specs() -> Value {
                 "turn_id": {"type": "string", "description": "exact turn id from list_turns"},
                 "session_id": {"type": "string"},
                 "harness": {"type": "string", "description": "filter by harness: claude-code, codex, or antigravity"},
-                "tool_name": {"type": "string"},
-                "name": {"type": "string", "description": "span name"},
+                "tool_name": {"type": "string", "description": "exact, comma list, or * wildcard"},
+                "tool_category": {"type": "string", "description": "shell, file_read, file_write, search, subagent, web, mcp"},
+                "name": {"type": "string", "description": "span name, comma list, or * wildcard"},
                 "status": {"type": "string", "description": "OTLP status code 0/1/2"},
                 "kind": {"type": "string", "description": "OTLP span kind code"},
-                "since": {"type": "string", "description": "start_unix_nano lower bound"},
-                "until": {"type": "string", "description": "start_unix_nano upper bound"},
+                "last": {"type": "string", "description": "relative time window such as 2h, 7d"},
+                "since": {"type": "string", "description": "start lower bound: ISO-8601, duration, or Unix nanoseconds"},
+                "until": {"type": "string", "description": "start upper bound: ISO-8601, duration, or Unix nanoseconds"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max spans to inspect"},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 10000},
                 "order": {"type": "string", "enum": ["start_desc", "start_asc"], "description": "sort order"},
                 "jq": {"type": "string", "description": "local jq filter applied to the discovered keys before returning"}
             }}
@@ -873,7 +1403,10 @@ mod schema_tests {
                 .values()
             {
                 assert!(
-                    matches!(property["type"].as_str(), Some("string" | "integer")),
+                    matches!(
+                        property["type"].as_str(),
+                        Some("string" | "integer" | "boolean")
+                    ),
                     "add explicit validation for new schema types"
                 );
             }

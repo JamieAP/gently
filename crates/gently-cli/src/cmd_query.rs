@@ -39,7 +39,14 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-pub fn traces(filters: TraceFilters, fmt: Format) -> Result<()> {
+pub fn traces(mut filters: TraceFilters, last: Option<String>, fmt: Format) -> Result<()> {
+    let (since, until) = crate::explore::resolve_time_bounds(
+        last.as_deref(),
+        filters.since.as_deref(),
+        filters.until.as_deref(),
+    )?;
+    filters.since = since;
+    filters.until = until;
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
     let rows = runtime()?.block_on(client.traces(&filters))?;
@@ -53,6 +60,7 @@ pub fn traces(filters: TraceFilters, fmt: Format) -> Result<()> {
         "trace_id",
         "session",
         "harness",
+        "cwd",
         "last_activity",
         "spans",
         "turns",
@@ -63,7 +71,15 @@ pub fn traces(filters: TraceFilters, fmt: Format) -> Result<()> {
             Cell::new(&r.trace_id),
             Cell::new(r.session_id.as_deref().unwrap_or("-")),
             Cell::new(r.harness.as_deref().unwrap_or("-")),
-            Cell::new(r.last_activity.as_deref().unwrap_or("-")),
+            Cell::new(r.cwd.as_deref().unwrap_or("-")),
+            Cell::new(
+                r.last_activity
+                    .as_deref()
+                    .and_then(crate::explore::format_iso_utc)
+                    .or_else(|| r.last_activity.clone())
+                    .as_deref()
+                    .unwrap_or("-"),
+            ),
             Cell::new(r.span_count),
             Cell::new(r.turn_count.map_or_else(|| "-".into(), |n| n.to_string())),
             Cell::new(r.error_count.unwrap_or(0)),
@@ -73,10 +89,28 @@ pub fn traces(filters: TraceFilters, fmt: Format) -> Result<()> {
     Ok(())
 }
 
-pub fn turns(trace_id: String, filters: TurnFilters, fmt: Format) -> Result<()> {
+pub fn turns(
+    trace_id: String,
+    mut filters: TurnFilters,
+    last: Option<String>,
+    fmt: Format,
+) -> Result<()> {
+    let (since, until) = crate::explore::resolve_time_bounds(
+        last.as_deref(),
+        filters.since.as_deref(),
+        filters.until.as_deref(),
+    )?;
+    filters.since = since;
+    filters.until = until;
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
-    let rows = runtime()?.block_on(client.turns(&trace_id, &filters))?;
+    let rt = runtime()?;
+    let resolved = rt.block_on(crate::explore::resolve_trace_id(
+        &client,
+        Some(&trace_id),
+        None,
+    ))?;
+    let rows = rt.block_on(client.turns(&resolved, &filters))?;
 
     match fmt {
         Format::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
@@ -118,13 +152,18 @@ pub fn trace(req: TraceRequest, fmt: TraceFormat) -> Result<()> {
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
     let rt = runtime()?;
+    let trace_id = rt.block_on(crate::explore::resolve_trace_id(
+        &client,
+        Some(&req.trace_id),
+        None,
+    ))?;
     let turn_id = match &req.turn {
-        Some(selector) => Some(rt.block_on(resolve_turn_id(&client, &req.trace_id, selector))?),
+        Some(selector) => Some(rt.block_on(resolve_turn_id(&client, &trace_id, selector))?),
         None => None,
     };
     if req.cursor.is_some() || req.page_limit.is_some() {
         let page = rt.block_on(client.trace_page(
-            &req.trace_id,
+            &trace_id,
             turn_id.as_deref(),
             req.cursor.as_deref(),
             req.page_limit,
@@ -134,8 +173,8 @@ pub fn trace(req: TraceRequest, fmt: TraceFormat) -> Result<()> {
         return Ok(());
     }
     let rows = match &turn_id {
-        Some(turn_id) => rt.block_on(client.turn(&req.trace_id, turn_id, req.raw))?,
-        None => rt.block_on(client.trace(&req.trace_id, req.raw))?,
+        Some(turn_id) => rt.block_on(client.turn(&trace_id, turn_id, req.raw))?,
+        None => rt.block_on(client.trace(&trace_id, req.raw))?,
     };
     match fmt {
         TraceFormat::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
@@ -145,9 +184,9 @@ pub fn trace(req: TraceRequest, fmt: TraceFormat) -> Result<()> {
     Ok(())
 }
 
-/// A decimal selector is an ordinal (harness ids are never purely numeric).
+/// A signed decimal selector is an ordinal (positive 1-based or negative from end, e.g. `-1`).
 async fn resolve_turn_id(client: &QueryClient, trace_id: &str, selector: &str) -> Result<String> {
-    if selector.parse::<u64>().is_err() {
+    if selector.parse::<i64>().is_err() {
         return Ok(selector.to_string());
     }
     select_turn(
@@ -160,15 +199,9 @@ fn select_turn(selector: &str, turns: &[TurnSummary]) -> Result<String> {
     let Ok(ordinal) = selector.parse::<i64>() else {
         return Ok(selector.into());
     };
-    // Ordinals repeat across subagent scopes; take the first match in collector
-    // order (start ascending). `--turn <turn_id>` is the unambiguous form.
-    turns
-        .iter()
-        .find(|t| t.ordinal == Some(ordinal))
-        .map(|t| t.turn_id.clone())
-        .with_context(|| {
-            format!("trace has no turn with ordinal {ordinal}; run gently turns <trace_id>")
-        })
+    crate::explore::select_turn_by_ordinal(turns, ordinal).with_context(|| {
+        format!("trace has no turn with ordinal {ordinal}; run gently turns <trace_id>")
+    })
 }
 
 pub fn waterfall() -> Result<()> {
@@ -178,27 +211,205 @@ pub fn waterfall() -> Result<()> {
     Ok(())
 }
 
-pub fn spans(filters: SpanFilters, raw: RawMode, fmt: Format) -> Result<()> {
+pub fn spans(
+    mut filters: SpanFilters,
+    last: Option<String>,
+    raw: RawMode,
+    compact: bool,
+    fmt: Format,
+) -> Result<()> {
+    let (since, until) = crate::explore::resolve_time_bounds(
+        last.as_deref(),
+        filters.since.as_deref(),
+        filters.until.as_deref(),
+    )?;
+    filters.since = since;
+    filters.until = until;
+    if let Some(cat) = filters.tool_category.as_deref() {
+        crate::explore::validate_tool_category(cat)?;
+    }
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
     let rows = runtime()?.block_on(client.spans(&filters, raw))?;
 
     if let Format::Json = fmt {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        if compact {
+            let out: Vec<_> = rows.iter().map(crate::explore::compact_span).collect();
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
         return Ok(());
     }
     let mut table = Table::new();
-    table.set_header(vec!["span_id", "name", "tool", "status", "start_unix_nano"]);
+    table.set_header(vec!["span_id", "name", "tool", "status", "start"]);
     for r in &rows {
         table.add_row(vec![
             Cell::new(&r.span_id),
             Cell::new(&r.name),
             Cell::new(r.tool_name.as_deref().unwrap_or("-")),
             Cell::new(status_label(r.status)),
-            Cell::new(&r.start_unix_nano),
+            Cell::new(
+                crate::explore::format_iso_utc(&r.start_unix_nano)
+                    .unwrap_or_else(|| r.start_unix_nano.clone()),
+            ),
         ]);
     }
     println!("{table}");
+    Ok(())
+}
+
+pub struct SearchCommand {
+    pub query: String,
+    pub regex: bool,
+    pub case_sensitive: bool,
+    pub live: bool,
+    pub trace_id: Option<String>,
+    pub session_id: Option<String>,
+    pub harness: Option<String>,
+    pub cwd: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_category: Option<String>,
+    pub status: Option<String>,
+    pub last: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: usize,
+    pub max_spans: u32,
+}
+
+pub fn search(cmd: SearchCommand, fmt: Format) -> Result<()> {
+    let cfg = Config::load()?;
+    let (since, until) = crate::explore::resolve_time_bounds(
+        cmd.last.as_deref(),
+        cmd.since.as_deref(),
+        cmd.until.as_deref(),
+    )?;
+    if let Some(cat) = cmd.tool_category.as_deref() {
+        crate::explore::validate_tool_category(cat)?;
+    }
+    let req = crate::explore::ContentSearchRequest {
+        query: crate::explore::validate_search_query(&cmd.query)?,
+        regex: cmd.regex,
+        case_sensitive: cmd.case_sensitive,
+        trace_id: cmd.trace_id,
+        session_id: cmd.session_id,
+        harness: cmd.harness,
+        cwd: cmd.cwd,
+        tool_name: cmd.tool_name,
+        tool_category: cmd.tool_category,
+        status: cmd.status,
+        since,
+        until,
+        limit: cmd.limit.clamp(1, 100),
+        max_spans: cmd.max_spans,
+    };
+    let use_fts = !cmd.live
+        && !cmd.regex
+        && !cmd.case_sensitive
+        && crate::search_index::exists(&cfg.state_dir);
+    let result = if use_fts {
+        crate::search_index::search_fts(&cfg.state_dir, &cfg.tenant_id, &req)?
+    } else {
+        let client = QueryClient::new(&cfg)?;
+        runtime()?.block_on(crate::explore::search_content_live(&client, &req))?
+    };
+    if let Format::Json = fmt {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    let mut table = Table::new();
+    table.set_header(vec!["trace_id", "turn", "tool", "start", "snippet"]);
+    if let Some(matches) = result.get("matches").and_then(|v| v.as_array()) {
+        for m in matches {
+            table.add_row(vec![
+                Cell::new(m.get("trace_id").and_then(|v| v.as_str()).unwrap_or("-")),
+                Cell::new(m.get("turn_id").and_then(|v| v.as_str()).unwrap_or("-")),
+                Cell::new(m.get("tool_name").and_then(|v| v.as_str()).unwrap_or("-")),
+                Cell::new(m.get("start_iso").and_then(|v| v.as_str()).unwrap_or("-")),
+                Cell::new(m.get("snippet").and_then(|v| v.as_str()).unwrap_or("")),
+            ]);
+        }
+    }
+    println!("{table}");
+    Ok(())
+}
+
+pub struct IndexCommand {
+    pub harness: Option<String>,
+    pub cwd: Option<String>,
+    pub last: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: u32,
+    pub rebuild: bool,
+    pub status: bool,
+    pub clear: bool,
+}
+
+pub fn index(cmd: IndexCommand, fmt: Format) -> Result<()> {
+    let cfg = Config::load()?;
+    if cmd.clear {
+        crate::search_index::clear(&cfg.state_dir)?;
+        if let Format::Json = fmt {
+            println!("{}", serde_json::json!({"cleared": true}));
+        } else {
+            println!("Cleared local search index.");
+        }
+        return Ok(());
+    }
+    if cmd.status {
+        let info = crate::search_index::status(&cfg.state_dir, &cfg.tenant_id)?;
+        println!("{}", serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    let last = cmd.last.or_else(|| {
+        if cmd.since.is_none() {
+            Some("30d".into())
+        } else {
+            None
+        }
+    });
+    let (since, until) = crate::explore::resolve_time_bounds(
+        last.as_deref(),
+        cmd.since.as_deref(),
+        cmd.until.as_deref(),
+    )?;
+    let client = QueryClient::new(&cfg)?;
+    let summary = runtime()?.block_on(crate::search_index::index_sessions(
+        &client,
+        &cfg.state_dir,
+        &cfg.tenant_id,
+        &crate::search_index::IndexOptions {
+            harness: cmd.harness,
+            cwd: cmd.cwd,
+            since,
+            until,
+            limit: cmd.limit,
+            rebuild: cmd.rebuild,
+        },
+    ))?;
+    if let Format::Json = fmt {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "traces_indexed": summary.traces_indexed,
+                "spans_indexed": summary.spans_indexed,
+                "total_spans": summary.total_spans,
+                "total_traces": summary.total_traces,
+                "path": summary.db_path.display().to_string(),
+            }))?
+        );
+    } else {
+        println!(
+            "Indexed {} spans across {} traces ({} total spans / {} traces in {}).",
+            summary.spans_indexed,
+            summary.traces_indexed,
+            summary.total_spans,
+            summary.total_traces,
+            summary.db_path.display()
+        );
+    }
     Ok(())
 }
 

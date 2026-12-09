@@ -943,6 +943,7 @@ dependencies = [
  "jaq-std",
  "libc",
  "predicates",
+ "regex",
  "reqwest",
  "rusqlite",
  "ruzstd",

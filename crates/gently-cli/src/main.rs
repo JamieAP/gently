@@ -19,6 +19,7 @@ mod cmd_state;
 mod cmd_status;
 mod collector;
 mod config;
+mod explore;
 mod export_state;
 mod json_fidelity;
 mod local_raw;
@@ -28,6 +29,7 @@ mod mcp_jq;
 mod query_broker;
 mod query_client;
 mod rollout_usage;
+mod search_index;
 #[cfg(unix)]
 mod service_reminder;
 mod transcript_usage;
@@ -181,16 +183,37 @@ enum Command {
         /// Maximum number of traces to return.
         #[arg(long)]
         limit: Option<u32>,
+        /// Skip N traces for pagination.
+        #[arg(long)]
+        offset: Option<u32>,
         /// Only traces from this harness: claude-code, codex, or antigravity.
         #[arg(long)]
         harness: Option<String>,
         /// Only the trace of this exact session id.
         #[arg(long)]
         session_id: Option<String>,
-        /// Earliest trace start, as a decimal Unix timestamp in nanoseconds.
+        /// Only traces from this capture device id.
+        #[arg(long)]
+        device_id: Option<String>,
+        /// Case-insensitive substring filter on workspace directory.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Case-insensitive substring filter on model name.
+        #[arg(long)]
+        model: Option<String>,
+        /// Only traces with failed tool calls (`--has-errors=true` or `false`).
+        #[arg(long)]
+        has_errors: Option<bool>,
+        /// Minimum distinct turns.
+        #[arg(long)]
+        min_turns: Option<u32>,
+        /// Relative time window such as 30m, 2h, 7d, 2w (overrides --since).
+        #[arg(long)]
+        last: Option<String>,
+        /// Earliest trace start: ISO-8601 date/timestamp, duration (7d), or Unix nanoseconds.
         #[arg(long)]
         since: Option<String>,
-        /// Latest trace start, as a decimal Unix timestamp in nanoseconds.
+        /// Latest trace start: ISO-8601 date/timestamp, duration, or Unix nanoseconds.
         #[arg(long)]
         until: Option<String>,
         /// Sort order: start_desc (default), start_asc, last_activity,
@@ -203,12 +226,15 @@ enum Command {
     },
     /// List the turns (user prompts) of one trace with span, tool and error counts.
     Turns {
-        /// Trace id from `gently traces`.
+        /// Trace id, session id, or unambiguous prefix from `gently traces`.
         trace_id: String,
-        /// Earliest turn start, as a decimal Unix timestamp in nanoseconds.
+        /// Relative time window such as 30m, 2h, 7d (overrides --since).
+        #[arg(long)]
+        last: Option<String>,
+        /// Earliest turn start: ISO-8601, duration, or Unix nanoseconds.
         #[arg(long)]
         since: Option<String>,
-        /// Latest turn start, as a decimal Unix timestamp in nanoseconds.
+        /// Latest turn start: ISO-8601, duration, or Unix nanoseconds.
         #[arg(long)]
         until: Option<String>,
         /// Maximum number of turns to return.
@@ -223,10 +249,10 @@ enum Command {
     },
     /// Show one trace, or one turn of it, as a span tree, JSON, or a timing waterfall.
     Trace {
-        /// Trace id from `gently traces`.
+        /// Trace id, session id, or unambiguous prefix from `gently traces`.
         trace_id: String,
-        /// Read one turn only: its ordinal from `gently turns` (e.g. `3`) or its turn id.
-        #[arg(long)]
+        /// Read one turn only: its ordinal from `gently turns` (e.g. `3` or `-1` for latest) or its turn id.
+        #[arg(long, allow_hyphen_values = true)]
         turn: Option<String>,
         /// Read a single page starting at this cursor (a previous page's
         /// next_cursor). Requires --json.
@@ -267,10 +293,13 @@ enum Command {
         /// Only spans from this harness: claude-code, codex, or antigravity.
         #[arg(long)]
         harness: Option<String>,
-        /// Only spans of this tool, e.g. Bash.
+        /// Tool name, comma-separated list (Bash,run_command), or * wildcard (*edit*).
         #[arg(long)]
         tool_name: Option<String>,
-        /// Only spans with this exact span name.
+        /// Semantic tool category (comma-separated): shell, file_read, file_write, search, subagent, web, mcp.
+        #[arg(long)]
+        tool_category: Option<String>,
+        /// Span name, comma-separated list, or * wildcard (turn:*).
         #[arg(long)]
         name: Option<String>,
         /// Only spans with this OTLP status code: 0 unset, 1 ok, 2 error.
@@ -280,22 +309,101 @@ enum Command {
         /// agent), 3 client (tool).
         #[arg(long)]
         kind: Option<String>,
-        /// Earliest span start, as a decimal Unix timestamp in nanoseconds.
+        /// Relative time window such as 30m, 2h, 7d (overrides --since).
+        #[arg(long)]
+        last: Option<String>,
+        /// Earliest span start: ISO-8601, duration, or Unix nanoseconds.
         #[arg(long)]
         since: Option<String>,
-        /// Latest span start, as a decimal Unix timestamp in nanoseconds.
+        /// Latest span start: ISO-8601, duration, or Unix nanoseconds.
         #[arg(long)]
         until: Option<String>,
         /// Maximum number of spans to return.
         #[arg(long)]
         limit: Option<u32>,
+        /// Skip N spans for pagination.
+        #[arg(long)]
+        offset: Option<u32>,
         /// Sort order: start_desc (default) or start_asc.
         #[arg(long)]
         order: Option<String>,
         /// Decrypt raw prompt/tool values into attrs_json (requires an enabled reader).
         #[arg(long)]
         raw: bool,
+        /// Decode attrs/resource blobs into flat maps (with --json).
+        #[arg(long)]
+        compact: bool,
         /// Print the collector rows as JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search decrypted prompts, tool inputs/outputs, errors, and touched file paths locally.
+    Search {
+        /// Keyword, phrase, or regex pattern (with --regex).
+        query: String,
+        /// Interpret query as a regular expression (forces bounded live scan).
+        #[arg(long)]
+        regex: bool,
+        /// Case-sensitive matching.
+        #[arg(long)]
+        case_sensitive: bool,
+        /// Bypass local FTS5 index and perform bounded live local decrypt-and-grep.
+        #[arg(long)]
+        live: bool,
+        #[arg(long)]
+        trace_id: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        tool_name: Option<String>,
+        #[arg(long)]
+        tool_category: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        last: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        /// Max matching snippets (1..=100, default 20).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Max candidate spans scanned in live mode (1..=1000, default 200).
+        #[arg(long, default_value_t = 200)]
+        max_spans: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build, inspect, or clear the optional local-only FTS5 search index (~/.gently/search.db).
+    Index {
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Relative time window to index (default 30d when --since is unset).
+        #[arg(long)]
+        last: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        /// Max recent traces to index (default 100).
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        /// Drop and rebuild the local search index from scratch.
+        #[arg(long)]
+        rebuild: bool,
+        /// Show local search index status without modifying it.
+        #[arg(long, conflicts_with = "clear")]
+        status: bool,
+        /// Remove the local search index file.
+        #[arg(long)]
+        clear: bool,
         #[arg(long)]
         json: bool,
     },
@@ -498,8 +606,15 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         }
         Command::Traces {
             limit,
+            offset,
             harness,
             session_id,
+            device_id,
+            cwd,
+            model,
+            has_errors,
+            min_turns,
+            last,
             since,
             until,
             order,
@@ -507,16 +622,24 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         } => cmd_query::traces(
             TraceFilters {
                 limit,
+                offset,
                 harness,
                 session_id,
+                device_id,
+                cwd,
+                model,
+                has_errors,
+                min_turns,
                 since,
                 until,
                 order,
             },
+            last,
             Format::from_json_flag(json),
         ),
         Command::Turns {
             trace_id,
+            last,
             since,
             until,
             limit,
@@ -530,6 +653,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 limit,
                 order,
             },
+            last,
             Format::from_json_flag(json),
         ),
         Command::Trace {
@@ -563,14 +687,18 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             session_id,
             harness,
             tool_name,
+            tool_category,
             name,
             status,
             kind,
+            last,
             since,
             until,
             limit,
+            offset,
             order,
             raw,
+            compact,
             json,
         } => cmd_query::spans(
             SpanFilters {
@@ -579,15 +707,83 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 session_id,
                 harness,
                 tool_name,
+                tool_category,
                 name,
                 status,
                 kind,
                 since,
                 until,
                 limit,
+                offset,
                 order,
             },
+            last,
             raw_mode(raw),
+            compact,
+            Format::from_json_flag(json),
+        ),
+        Command::Search {
+            query,
+            regex,
+            case_sensitive,
+            live,
+            trace_id,
+            session_id,
+            harness,
+            cwd,
+            tool_name,
+            tool_category,
+            status,
+            last,
+            since,
+            until,
+            limit,
+            max_spans,
+            json,
+        } => cmd_query::search(
+            cmd_query::SearchCommand {
+                query,
+                regex,
+                case_sensitive,
+                live,
+                trace_id,
+                session_id,
+                harness,
+                cwd,
+                tool_name,
+                tool_category,
+                status,
+                last,
+                since,
+                until,
+                limit,
+                max_spans,
+            },
+            Format::from_json_flag(json),
+        ),
+        Command::Index {
+            harness,
+            cwd,
+            last,
+            since,
+            until,
+            limit,
+            rebuild,
+            status,
+            clear,
+            json,
+        } => cmd_query::index(
+            cmd_query::IndexCommand {
+                harness,
+                cwd,
+                last,
+                since,
+                until,
+                limit,
+                rebuild,
+                status,
+                clear,
+            },
             Format::from_json_flag(json),
         ),
         Command::Stats {

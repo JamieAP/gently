@@ -46,7 +46,20 @@ fn mcp_initialize_and_tools_list() {
     assert!(names.contains(&"trace_stats"));
     assert!(names.contains(&"response_fields"));
     assert!(names.contains(&"span_attr_keys"));
-    for name in ["get_trace_page", "list_turns", "get_turn", "token_usage"] {
+    for name in [
+        "get_trace_page",
+        "list_turns",
+        "get_turn",
+        "token_usage",
+        "session_overview",
+        "get_waterfall",
+        "list_errors",
+        "get_span_context",
+        "list_subagents",
+        "files_touched",
+        "search_content",
+        "compare_turns",
+    ] {
         assert!(names.contains(&name), "{name}");
     }
     let tool = |name: &str| {
@@ -58,10 +71,10 @@ fn mcp_initialize_and_tools_list() {
             .unwrap()
             .clone()
     };
-    assert_eq!(
-        tool("get_turn")["inputSchema"]["required"],
-        serde_json::json!(["trace_id", "turn_id"])
-    );
+    let get_turn_props = &tool("get_turn")["inputSchema"]["properties"];
+    for key in ["trace_id", "session_id", "turn_id", "ordinal", "view"] {
+        assert!(get_turn_props.get(key).is_some(), "get_turn lacks {key}");
+    }
     let usage = &tool("token_usage")["inputSchema"]["properties"];
     for key in [
         "group_by",
@@ -380,4 +393,235 @@ fn mcp_response_fields_describes_unpriced_usage() {
             "response_fields notes lack {word}: {text}"
         );
     }
+}
+
+#[test]
+fn mcp_exploration_tools_end_to_end() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let trace_id = "11111111111111111111111111111111";
+    let turns_json = serde_json::json!([
+        {
+            "turn_id": "turn-1", "turn_span_id": "sp-t1", "name": "turn:1", "parent_span_id": null,
+            "ordinal": 1, "start": "1700000100000000000", "end": "1700000105000000000",
+            "span_count": 3, "tool_count": 1, "error_count": 1, "prompt_bytes": 42, "usage": null
+        },
+        {
+            "turn_id": "turn-2", "turn_span_id": "sp-t2", "name": "turn:2", "parent_span_id": null,
+            "ordinal": 2, "start": "1700000110000000000", "end": "1700000112000000000",
+            "span_count": 1, "tool_count": 0, "error_count": 0, "prompt_bytes": 18, "usage": null
+        }
+    ]);
+    let spans_json = serde_json::json!([
+        {
+            "span_id": "sp-t1", "trace_id": trace_id, "parent_span_id": null,
+            "name": "turn:1", "kind": 0, "start_unix_nano": "1700000100000000000",
+            "end_unix_nano": "1700000105000000000", "status": 0, "session_id": "sess-e2e",
+            "harness": "antigravity", "tool_name": null, "tool_use_id": null, "turn_id": "turn-1",
+            "resource_json": r#"[{"key":"gently.cwd","value":{"stringValue":"/repo/gently"}}]"#,
+            "attrs_json": r#"[{"key":"gently.model","value":{"stringValue":"gemini-3-pro"}}]"#
+        },
+        {
+            "span_id": "sp-err", "trace_id": trace_id, "parent_span_id": "sp-t1",
+            "name": "tool:run_command", "kind": 1, "start_unix_nano": "1700000101000000000",
+            "end_unix_nano": "1700000102000000000", "status": 2, "session_id": "sess-e2e",
+            "harness": "antigravity", "tool_name": "run_command", "tool_use_id": "tu-1", "turn_id": "turn-1",
+            "resource_json": r#"[{"key":"gently.cwd","value":{"stringValue":"/repo/gently"}}]"#,
+            "attrs_json": r#"[{"key":"gently.event","value":{"stringValue":"PostToolUseFailure"}}]"#
+        },
+        {
+            "span_id": "sp-ag", "trace_id": trace_id, "parent_span_id": "sp-t1",
+            "name": "agent:research", "kind": 1, "start_unix_nano": "1700000103000000000",
+            "end_unix_nano": "1700000104000000000", "status": 0, "session_id": "sess-e2e",
+            "harness": "antigravity", "tool_name": null, "tool_use_id": null, "turn_id": "turn-1",
+            "resource_json": r#"[{"key":"gently.cwd","value":{"stringValue":"/repo/gently"}}]"#,
+            "attrs_json": r#"[{"key":"gently.agent_id","value":{"stringValue":"ag-1"}},{"key":"gently.agent_type","value":{"stringValue":"research"}}]"#
+        },
+        {
+            "span_id": "sp-t2", "trace_id": trace_id, "parent_span_id": null,
+            "name": "turn:2", "kind": 0, "start_unix_nano": "1700000110000000000",
+            "end_unix_nano": "1700000112000000000", "status": 0, "session_id": "sess-e2e",
+            "harness": "antigravity", "tool_name": null, "tool_use_id": null, "turn_id": "turn-2",
+            "resource_json": r#"[{"key":"gently.cwd","value":{"stringValue":"/repo/gently"}}]"#,
+            "attrs_json": "[]"
+        }
+    ]);
+    let stats_json = serde_json::json!([
+        {"tool_name": "run_command", "span_count": 1, "error_count": 1, "avg_duration_ms": 1000.0}
+    ]);
+    let usage_json = serde_json::json!({
+        "group_by": ["model"], "groups": [], "totals": {}, "truncated": false, "recorded": false
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for _ in 0..32 {
+            listener.set_nonblocking(false).unwrap();
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            if first.contains("GET /stop") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                break;
+            }
+            let body = if first.contains("op=turns") {
+                turns_json.to_string()
+            } else if first.contains("op=stats") {
+                stats_json.to_string()
+            } else if first.contains("op=usage") {
+                usage_json.to_string()
+            } else if first.contains("op=trace") && first.contains("page=1") {
+                let rows = if first.contains("turn_id=turn-2") {
+                    serde_json::json!([spans_json[3]])
+                } else {
+                    spans_json.clone()
+                };
+                serde_json::json!({"rows": rows, "next_cursor": null, "complete": true}).to_string()
+            } else if first.contains("op=spans") {
+                serde_json::json!([spans_json[1]]).to_string()
+            } else {
+                "[]".to_string()
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    let mut input = handshake();
+    for (id, name, args) in [
+        (
+            2,
+            "session_overview",
+            serde_json::json!({"trace_id": trace_id}),
+        ),
+        (
+            3,
+            "get_waterfall",
+            serde_json::json!({"trace_id": trace_id}),
+        ),
+        (4, "list_errors", serde_json::json!({"trace_id": trace_id})),
+        (
+            5,
+            "get_span_context",
+            serde_json::json!({"trace_id": trace_id, "span_id": "sp-err", "window": 2}),
+        ),
+        (
+            6,
+            "list_subagents",
+            serde_json::json!({"trace_id": trace_id}),
+        ),
+        (
+            7,
+            "compare_turns",
+            serde_json::json!({"trace_id": trace_id, "turn_a": "1", "turn_b": "-1"}),
+        ),
+        (
+            8,
+            "get_turn",
+            serde_json::json!({"trace_id": trace_id, "ordinal": -1, "view": "compact"}),
+        ),
+        (
+            9,
+            "search_content",
+            serde_json::json!({"query": "wrangler"}),
+        ),
+    ] {
+        input += &format!(
+            "{}\n",
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let assert = Command::cargo_bin("gently")
+        .unwrap()
+        .arg("mcp")
+        .env("GENTLY_STATE_DIR", dir.path())
+        .env("GENTLY_COLLECTOR_URL", &base)
+        .env("GENTLY_TOKEN", "t")
+        .write_stdin(input)
+        .assert()
+        .success();
+
+    let _ = std::net::TcpStream::connect(base.trim_start_matches("http://")).map(|mut s| {
+        let _ = write!(s, "GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    });
+    server.join().unwrap();
+
+    let out = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let rows: Vec<serde_json::Value> = out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 9); // init + 8 calls
+
+    let parse_text = |idx: usize| -> serde_json::Value {
+        assert_eq!(
+            rows[idx]["result"]["isError"], false,
+            "row {idx}: {}",
+            rows[idx]
+        );
+        serde_json::from_str(rows[idx]["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let overview = parse_text(1);
+    assert_eq!(overview["cwd"], "/repo/gently");
+    assert_eq!(overview["models"], serde_json::json!(["gemini-3-pro"]));
+    assert_eq!(overview["turn_count"], 2);
+    assert_eq!(overview["subagent_count"], 1);
+    assert_eq!(overview["error_count"], 1);
+
+    // Waterfall returns plain ASCII text, not JSON
+    assert_eq!(rows[2]["result"]["isError"], false);
+    let wf = rows[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(wf.contains("tool:run_command"));
+    assert!(wf.contains("agent:research"));
+
+    let errors = parse_text(3);
+    assert_eq!(errors["count"], 1);
+    assert_eq!(errors["errors"][0]["tool_category"], "shell");
+
+    let ctx = parse_text(4);
+    assert_eq!(ctx["span"]["span_id"], "sp-err");
+    assert_eq!(ctx["ancestors"][0]["span_id"], "sp-t1");
+    assert_eq!(ctx["after"][0]["span_id"], "sp-ag");
+
+    let subs = parse_text(5);
+    assert_eq!(subs["count"], 1);
+    assert_eq!(subs["subagents"][0]["agent_type"], "research");
+
+    let diff = parse_text(6);
+    assert_eq!(diff["turn_a"]["turn_id"], "turn-1");
+    assert_eq!(diff["turn_b"]["turn_id"], "turn-2");
+    assert_eq!(diff["delta"]["tool_count"], -1);
+
+    let last_turn = parse_text(7);
+    assert_eq!(last_turn["rows"][0]["span_id"], "sp-t2");
+    assert_eq!(
+        last_turn["rows"][0]["resource"]["gently.cwd"],
+        "/repo/gently"
+    );
+
+    // search_content fails closed when raw resolution is not enabled
+    assert_eq!(rows[8]["result"]["isError"], true);
+    assert!(rows[8]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not enabled for raw resolution"));
 }

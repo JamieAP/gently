@@ -149,14 +149,16 @@ Supply `GENTLY_TOKEN` only via process environment from your secret launcher. Se
 Run a task in your agent, then query captured activity from the CLI:
 
 ```sh
-gently status                         # local capture, policy, and export health (no token needed)
-gently traces                         # list recent sessions
-gently turns TRACE_ID                 # list turns with span/tool/error counts
-gently trace TRACE_ID --waterfall     # render timeline + integrity checks
-gently trace TRACE_ID --turn 2        # inspect a single turn
-gently spans --tool-name Bash         # filter spans across traces
-gently stats                          # per-tool counts, errors, and average duration
-gently usage                          # token usage rollups (Claude Code & Codex)
+gently status                                # local capture, policy, and export health (no token needed)
+gently traces --cwd gently --last 7d         # filter sessions by workspace, model, errors, or time window
+gently turns TRACE_ID                        # list turns with span/tool/error counts
+gently trace TRACE_ID --waterfall            # render timeline + integrity checks
+gently trace TRACE_ID --turn -1              # inspect the latest turn (1-based or negative ordinal)
+gently spans --tool-category shell --last 2h # cross-harness semantic category & wildcard span search
+gently search "wrangler" --last 7d           # local search over decrypted prompts, tool I/O, and errors
+gently index --last 30d                      # build optional local-only FTS5 index (~/.gently/search.db)
+gently stats                                 # per-tool counts, errors, and average duration
+gently usage                                 # token usage rollups (Claude Code & Codex)
 ```
 
 For saved or piped JSON without a collector or token: `gently waterfall < trace.json`.
@@ -169,18 +171,23 @@ For saved or piped JSON without a collector or token: `gently waterfall < trace.
 
 | Category | Tool | Purpose |
 | --- | --- | --- |
-| **Discovery** | `list_traces` / `sessions` | List sessions/traces with turn and usage summaries |
-| | `list_turns` | List turns in a trace with span, tool, error, and prompt-byte counts |
-| **Trace inspection** | `get_turn` | Read one turn's spans as bounded cursor pages |
-| | `get_trace` | Read all spans of a trace (use `list_turns` + `get_turn` on large sessions) |
-| | `get_trace_page` | Read one bounded cursor page (`1–100` rows) of a trace |
-| **Search & analytics** | `search_spans` | Filter spans by trace, turn, harness, tool, status, kind, or time |
-| | `trace_stats` | Per-tool counts, error counts, and average duration |
-| | `token_usage` | Roll up recorded Claude Code and Codex token usage |
-| **Schema** | `response_fields` | Inspect JSON response fields and `jq` filter examples |
-| | `span_attr_keys` | Discover recorded span and resource attribute keys |
+| **Discovery** | `list_traces` / `sessions` | List sessions with `cwd`, `models`, duration, counts, usage, and fuzzy filters (`cwd`, `model`, `has_errors`, `min_turns`, `last`) |
+| | `session_overview` | Single-call digest: metadata, token/cost summary, top tools, subagents, errors, and per-turn summaries (with prompt/reply previews when `raw=1`) |
+| | `list_turns` | List turns in a trace/session with span, tool, error, and prompt-byte counts |
+| | `list_subagents` | Summarize subagents with type, duration, and span/tool/error counts |
+| **Trace inspection** | `get_waterfall` | Render ASCII execution waterfall tree for a trace or single turn |
+| | `get_turn` | Read one turn by `turn_id` or `ordinal` (`1..N` or `-1` for latest), with `view="compact"` option |
+| | `get_trace` / `get_trace_page` | Read a full trace or bounded cursor page (`1–100` rows), accepting `trace_id`, prefix, or `session_id` |
+| | `get_span_context` | Inspect one span with its ancestor chain and neighboring spans before/after |
+| | `compare_turns` | Side-by-side duration, tool, error, and token diff between two turns |
+| **Search & debugging** | `search_content` | Local fuzzy/regex search over decrypted prompts, replies, tool I/O, errors, and touched files (uses optional local FTS5 index or bounded live decrypt-and-grep; collector stays blind) |
+| | `list_errors` | Failure-first view of `status=2` spans with decoded fields and truncated input/error previews |
+| | `files_touched` | Extract read/written/searched file paths locally across Claude, Codex, and Antigravity tool inputs |
+| | `search_spans` | Cross-harness span search with `tool_category`, comma lists, `*` wildcards, ISO-8601/`last` bounds, and `view="compact"` |
+| **Analytics & schema** | `trace_stats` / `token_usage` | Per-tool rollups and Claude Code / Codex token & cost breakdowns |
+| | `response_fields` / `span_attr_keys` | Inspect JSON response fields, `jq` examples, and recorded attribute keys |
 
-Every query tool accepts a local `jq` filter (evaluated in-process with Rust `jaq` — no external `jq` binary). Raw decryption is disabled by default and requires both reader opt-in and an explicit per-call `raw: 1`. See [Querying and MCP](docs/guides/querying-and-mcp.md).
+Every JSON tool returns compact JSON and accepts a local `jq` filter (evaluated in-process with Rust `jaq` — no external `jq` binary). Raw decryption is disabled by default and requires both reader opt-in and an explicit per-call `raw: 1` (or reader permission for `search_content` / `files_touched`). See [Querying and MCP](docs/guides/querying-and-mcp.md).
 
 ---
 
