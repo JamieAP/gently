@@ -245,13 +245,13 @@ class ReadinessTests(unittest.TestCase):
         shipped = {name: (root / name).read_text(encoding="utf-8") for name in guard_module.FILES}
         guard_module.Guard(self.api, shipped).validate_files()
         ci, docs = shipped[".github/workflows/ci.yml"], shipped[".github/workflows/docs.yml"]
-        pin = "11d5960a326750d5838078e36cf38b85af677262"
-        checkout = f"      - uses: actions/checkout@{pin} # v4\n        with:\n          persist-credentials: false\n"
+        pin = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+        checkout = f"      - uses: actions/checkout@{pin} # v7.0.1\n        with:\n          persist-credentials: false\n"
         accept = ("      - name: Real CLI, encrypted readers, Wrangler and D1 acceptance\n"
                   "        run: python3 scripts/acceptance-local.py")
         self.assertIn(checkout, ci)
         self.assertIn(accept, ci)
-        extra_job = (f'  "bypass":\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{pin} # v4\n'
+        extra_job = (f'  "bypass":\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{pin} # v7.0.1\n'
                      "        with:\n          persist-credentials: false\n      - run: echo unguarded\n")
         # Each variant is valid YAML that skips the job, runs a later step after
         # the authorization step fails, or adds an ungated job.
@@ -292,7 +292,7 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(release.count("    if: " + guard + "\n"), 3)
         attest = "    permissions:\n      id-token: write\n      attestations: write\n"
         self.assertIn(attest, release)
-        pin = "11d5960a326750d5838078e36cf38b85af677262"
+        pin = "3d3c42e5aac5ba805825da76410c181273ba90b1"
         variants = {
             "tag push trigger": release.replace("on:\n  workflow_dispatch:\n", 'on:\n  push:\n    tags: ["v*"]\n  workflow_dispatch:\n'),
             "contents write on attest": release.replace(attest, attest + "      contents: write\n"),
@@ -304,7 +304,7 @@ class ReadinessTests(unittest.TestCase):
             "any actor": release.replace("github.actor == 'JamieAP' && ", "", 1),
             "continue on error": release.replace("    needs: attest\n", "    needs: attest\n    continue-on-error: true\n"),
             "extra job": release.rstrip("\n") + f"\n  publish:\n    if: {guard}\n    runs-on: ubuntu-latest\n    steps:\n"
-                         f"      - uses: actions/checkout@{pin} # v4\n        with:\n          persist-credentials: false\n",
+                         f"      - uses: actions/checkout@{pin} # v7.0.1\n        with:\n          persist-credentials: false\n",
             "third-party action": release.replace("actions/attest-build-provenance@", "someone/attest-build-provenance@"),
             "unpinned action": release.replace("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8", "actions/attest-build-provenance@v4"),
             "stored secret": release.replace("GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}"),
