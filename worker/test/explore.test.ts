@@ -1,6 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
-import type { Env } from "../src/d1";
+import { traces as queryTraces, type Env } from "../src/d1";
 import { resetDatabase } from "./reset";
 
 const BEARER = "Bearer test-token-secret";
@@ -256,5 +256,80 @@ describe("enriched traces & span exploration filters", () => {
 
     expect((await query("op=spans&tool_category=nonexistent")).status).toBe(400);
     expect((await query("op=spans&offset=bad")).status).toBe(400);
+  });
+
+  it("keeps op=traces cwd and model filters linear in trace size (no O(N^2) per-span scan)", async () => {
+    const e = env as unknown as Env;
+    // Seed a 200-span non-matching trace: an O(N^2) per-span EXISTS would read
+    // >40,000 rows and re-run json_each on every pair.
+    const bigTraceId = "33333333333333333333333333333333";
+    const bigSpans = Array.from({ length: 200 }, (_, i) => ({
+      traceId: bigTraceId,
+      spanId: `333333333333${i.toString(16).padStart(4, "0")}`,
+      name: "tool:Read",
+      kind: 1,
+      startTimeUnixNano: String(1700000300000000000n + BigInt(i) * 1000n),
+      endTimeUnixNano: String(1700000300000000500n + BigInt(i) * 1000n),
+      attributes: [
+        { key: "gently.tool_name", value: { stringValue: "Read" } },
+        { key: "gently.turn_id", value: { stringValue: "big-t1" } },
+      ],
+      status: { code: 0 },
+    }));
+    for (let offset = 0; offset < bigSpans.length; offset += 25) {
+      const ingestRes = await postTraces({
+        resourceSpans: [
+          {
+            resource: {
+              attributes: [
+                { key: "service.name", value: { stringValue: "gently" } },
+                { key: "gently.session_id", value: { stringValue: "sess-big" } },
+                { key: "gently.harness", value: { stringValue: "antigravity" } },
+                { key: "gently.cwd", value: { stringValue: "/workspace/unrelated-monorepo" } },
+              ],
+            },
+            scopeSpans: [{ spans: bigSpans.slice(offset, offset + 25) }],
+          },
+        ],
+      });
+      expect(ingestRes.status).toBe(200);
+    }
+
+    function counted(db: D1Database) {
+      const stats = { rowsRead: 0 };
+      const wrap = (stmt: D1PreparedStatement): D1PreparedStatement =>
+        new Proxy(stmt, {
+          get(target, prop) {
+            if (prop === "bind") return (...values: unknown[]) => wrap(target.bind(...values));
+            if (prop === "all") {
+              return async () => {
+                const res = await target.all();
+                stats.rowsRead += res.meta.rows_read;
+                return res;
+              };
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      const proxy = new Proxy(db, {
+        get(target, prop) {
+          if (prop === "prepare") return (sql: string) => wrap(target.prepare(sql));
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      return { env: { ...e, DB: proxy } as Env, stats };
+    }
+
+    const cwdCount = counted(e.DB);
+    const cwdRows = await queryTraces(cwdCount.env, "personal", { cwd: "gently-app" });
+    expect(cwdRows.map(t => t.session_id)).toEqual(["sess-gently"]);
+    expect(cwdCount.stats.rowsRead).toBeLessThan(2000);
+
+    const modelCount = counted(e.DB);
+    const modelRows = await queryTraces(modelCount.env, "personal", { model: "claude-opus" });
+    expect(modelRows.map(t => t.session_id)).toEqual(["sess-gently"]);
+    expect(modelCount.stats.rowsRead).toBeLessThan(2000);
   });
 });

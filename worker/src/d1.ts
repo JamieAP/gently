@@ -421,11 +421,15 @@ const TOOL_EXECUTION = `tool_name IS NOT NULL AND NOT EXISTS (
 
 const TRACE_CWD = (tenantBinding: string, traceCol: string) => `COALESCE(
   (SELECT json_extract(a.value, '$.value.stringValue')
-   FROM spans cs
+   FROM (
+     SELECT DISTINCT cs.resource_id, cs.source_device_id, cs.resource_json
+     FROM spans cs
+     WHERE cs.tenant_id = ${tenantBinding} AND cs.trace_id = ${traceCol}
+   ) d
    LEFT JOIN span_resources cr
-     ON cr.id = cs.resource_id AND cr.tenant_id = cs.tenant_id AND cr.device_id = cs.source_device_id
-   JOIN json_each(COALESCE(cs.resource_json, cr.resource_json)) a
-   WHERE cs.tenant_id = ${tenantBinding} AND cs.trace_id = ${traceCol}
+     ON cr.id = d.resource_id AND cr.tenant_id = ${tenantBinding} AND cr.device_id = d.source_device_id
+   JOIN json_each(COALESCE(d.resource_json, cr.resource_json)) a
+   WHERE COALESCE(d.resource_json, cr.resource_json) LIKE '%gently.cwd%'
      AND json_extract(a.value, '$.key') = 'gently.cwd'
      AND NULLIF(json_extract(a.value, '$.value.stringValue'), '') IS NOT NULL
    LIMIT 1),
@@ -496,44 +500,73 @@ export async function traces(
     conditions.push("start_unix_nano <= ?");
     bindings.push(params.until);
   }
+
+  // Evaluate cwd and model predicates once per grouped trace (never per span in
+  // the inner WHERE, which would be O(spans_per_trace^2) on large traces).
+  const ctes: string[] = [];
+  const cteBindings: (string | number)[] = [];
+  const traceConditions: string[] = [];
+  const traceBindings: (string | number)[] = [];
   if (params.cwd) {
     if (params.cwd.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid cwd");
-    conditions.push(`(
+    ctes.push(`matched_resources AS MATERIALIZED (
+      SELECT id, device_id
+      FROM span_resources
+      WHERE tenant_id = ?
+        AND INSTR(LOWER(resource_json), LOWER(?)) > 0
+        AND EXISTS (
+          SELECT 1 FROM json_each(resource_json) a
+          WHERE json_extract(a.value, '$.key') = 'gently.cwd'
+            AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+        )
+    )`);
+    cteBindings.push(tenantId, params.cwd, params.cwd);
+    traceConditions.push(`(
       EXISTS (
         SELECT 1 FROM spans cs
-        LEFT JOIN span_resources cr
-          ON cr.id = cs.resource_id AND cr.tenant_id = cs.tenant_id AND cr.device_id = cs.source_device_id
-        JOIN json_each(COALESCE(cs.resource_json, cr.resource_json)) a
-        WHERE cs.tenant_id = spans.tenant_id AND cs.trace_id = spans.trace_id
-          AND INSTR(LOWER(COALESCE(cs.resource_json, cr.resource_json, '')), LOWER(?)) > 0
-          AND json_extract(a.value, '$.key') = 'gently.cwd'
-          AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+        WHERE cs.tenant_id = ? AND cs.trace_id = grouped.trace_id
+          AND (
+            (cs.resource_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM matched_resources mr
+              WHERE mr.id = cs.resource_id AND mr.device_id = cs.source_device_id
+            ))
+            OR (cs.resource_json IS NOT NULL
+                AND INSTR(LOWER(cs.resource_json), LOWER(?)) > 0
+                AND EXISTS (
+                  SELECT 1 FROM json_each(cs.resource_json) a
+                  WHERE json_extract(a.value, '$.key') = 'gently.cwd'
+                    AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+                ))
+          )
       )
       OR EXISTS (
         SELECT 1 FROM usage_counted u
-        WHERE u.tenant_id = spans.tenant_id AND u.trace_id = spans.trace_id
+        WHERE u.tenant_id = ? AND u.trace_id = grouped.trace_id
           AND INSTR(LOWER(COALESCE(u.cwd, '')), LOWER(?)) > 0
       )
     )`);
-    bindings.push(params.cwd, params.cwd, params.cwd);
+    traceBindings.push(tenantId, params.cwd, params.cwd, tenantId, params.cwd);
   }
   if (params.model) {
     if (params.model.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid model");
-    conditions.push(`(
+    traceConditions.push(`(
       EXISTS (
         SELECT 1 FROM usage_counted u
-        WHERE u.tenant_id = spans.tenant_id AND u.trace_id = spans.trace_id
+        WHERE u.tenant_id = ? AND u.trace_id = grouped.trace_id
           AND INSTR(LOWER(COALESCE(u.model, '')), LOWER(?)) > 0
       )
       OR EXISTS (
-        SELECT 1 FROM spans ms, json_each(ms.attrs_json) a
-        WHERE ms.tenant_id = spans.tenant_id AND ms.trace_id = spans.trace_id
+        SELECT 1 FROM spans ms
+        WHERE ms.tenant_id = ? AND ms.trace_id = grouped.trace_id
           AND ms.attrs_json LIKE '%gently.model%'
-          AND json_extract(a.value, '$.key') = 'gently.model'
-          AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+          AND EXISTS (
+            SELECT 1 FROM json_each(ms.attrs_json) a
+            WHERE json_extract(a.value, '$.key') = 'gently.model'
+              AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+          )
       )
     )`);
-    bindings.push(params.model, params.model);
+    traceBindings.push(tenantId, params.model, tenantId, params.model);
   }
 
   const havingParts: string[] = [];
@@ -550,15 +583,10 @@ export async function traces(
 
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
   const having = havingParts.length > 0 ? `HAVING ${havingParts.join(" AND ")}` : "";
+  const traceWhere = traceConditions.length > 0 ? `WHERE ${traceConditions.join(" AND ")}` : "";
   const order = traceOrder(params.order);
 
-  // Usage, cwd and models are looked up per returned trace only, after the limit.
-  const stmt = env.DB.prepare(
-    `SELECT page.*,
-            ${TRACE_CWD("?", "page.trace_id")} AS cwd,
-            ${TRACE_MODELS("?", "page.trace_id")} AS models,
-            (CAST(page.last_activity AS REAL) - CAST(page.start AS REAL)) / 1e6 AS duration_ms,
-            ${usageSummary("u.tenant_id = ? AND u.trace_id = page.trace_id")} AS usage FROM (
+  ctes.push(`grouped AS MATERIALIZED (
      SELECT trace_id, session_id, harness,
             MIN(source_device_id) AS device_id,
             MIN(start_unix_nano) AS start,
@@ -577,10 +605,35 @@ export async function traces(
      ${where}
      GROUP BY trace_id
      ${having}
+  )`);
+  ctes.push(`page AS MATERIALIZED (
+     SELECT * FROM grouped
+     ${traceWhere}
      ORDER BY ${order.column} ${order.direction}
-     LIMIT ? OFFSET ?) page
+     LIMIT ? OFFSET ?
+  )`);
+
+  // Usage, cwd and models are looked up per returned trace only, after the limit.
+  const stmt = env.DB.prepare(
+    `WITH ${ctes.join(",\n")}
+     SELECT page.*,
+            ${TRACE_CWD("?", "page.trace_id")} AS cwd,
+            ${TRACE_MODELS("?", "page.trace_id")} AS models,
+            (CAST(page.last_activity AS REAL) - CAST(page.start AS REAL)) / 1e6 AS duration_ms,
+            ${usageSummary("u.tenant_id = ? AND u.trace_id = page.trace_id")} AS usage
+     FROM page
      ORDER BY ${order.column} ${order.direction}`,
-  ).bind(tenantId, tenantId, tenantId, tenantId, tenantId, ...bindings, ...havingBindings, limit, offset);
+  ).bind(
+    ...cteBindings,
+    ...bindings,
+    ...havingBindings,
+    ...traceBindings,
+    limit,
+    offset,
+    tenantId, tenantId, tenantId, // TRACE_CWD (3)
+    tenantId, tenantId,           // TRACE_MODELS (2)
+    tenantId,                     // usageSummary (1)
+  );
 
   const result = await stmt.all<TraceSummary & { models?: string | string[] }>();
   return result.results.map(row => ({
