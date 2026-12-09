@@ -39,9 +39,29 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            worker/package-lock.json
+            docs/package-lock.json
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+      - name: Cache Cargo dependencies and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+      - name: Cache pinned RustSec scanner
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gently-ci/cargo-audit-0.22.2
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-audit-0.22.2
       - name: Record exact build tool versions
         run: |
           rustc --version
@@ -54,8 +74,8 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
-      - name: Install CLI from source
-        run: cargo install --debug --locked --path crates/gently-cli --root "$RUNNER_TEMP/gently-install"
+      - name: Build CLI binary from source
+        run: cargo build --locked --bin gently
       - name: Worker dependencies, tests and type checking
         working-directory: worker
         run: |
@@ -63,20 +83,57 @@ jobs:
           npm test
           npm run typecheck
       - name: Launcher regression tests
-        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, glob, os, subprocess, sys, time
+
+          files = sorted(glob.glob("scripts/test_*.py"))
+          assert files, "no scripts/test_*.py modules discovered"
+
+          def run_module(path):
+              start = time.monotonic()
+              proc = subprocess.run(
+                  [sys.executable, "-m", "unittest", path],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              return path, proc.returncode, time.monotonic() - start, proc.stdout, proc.stderr
+
+          workers = min(len(files), max(2, os.cpu_count() or 2))
+          t0 = time.monotonic()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+              results = list(pool.map(run_module, files))
+
+          failed = False
+          for path, code, elapsed, stdout, stderr in results:
+              status = "OK" if code == 0 else f"FAIL({code})"
+              print(f"{status:8s} {elapsed:5.2f}s {path}")
+              if code != 0:
+                  failed = True
+                  if stdout:
+                      print(stdout, end="")
+                  if stderr:
+                      print(stderr, end="", file=sys.stderr)
+          print(f"Ran {len(files)} test modules in {time.monotonic() - t0:.2f}s (workers={workers})")
+          sys.exit(1 if failed else 0)
+          PY
       - name: Documentation dependency and build validation
         run: |
           npm ci --prefix docs --ignore-scripts
           npm test --prefix docs
           npm run --prefix docs build
       - name: Real CLI, encrypted readers, Wrangler and D1 acceptance
-        run: python3 scripts/acceptance-local.py --binary "$RUNNER_TEMP/gently-install/bin/gently"
+        run: python3 scripts/acceptance-local.py --binary target/debug/gently
       # Last, so a newly published advisory or an audit endpoint outage fails the
       # run without hiding functional results. Reviewed exceptions expire; see
       # CONTRIBUTING.md.
       - name: Install pinned RustSec scanner
-        run: cargo install --locked cargo-audit --version 0.22.2 --root "$RUNNER_TEMP/cargo-audit"
+        run: |
+          if [ ! -x "$HOME/.cache/gently-ci/cargo-audit-0.22.2/bin/cargo-audit" ]; then
+            cargo install --locked cargo-audit --version 0.22.2 --root "$HOME/.cache/gently-ci/cargo-audit-0.22.2"
+          fi
       - name: Locked Node dependency advisory audit
         run: python3 scripts/npm-audit.py worker docs
       - name: Locked Rust dependency advisory audit
-        run: python3 scripts/rust-audit.py --cargo-audit "$RUNNER_TEMP/cargo-audit/bin/cargo-audit"
+        run: python3 scripts/rust-audit.py --cargo-audit "$HOME/.cache/gently-ci/cargo-audit-0.22.2/bin/cargo-audit"
