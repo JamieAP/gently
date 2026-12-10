@@ -84,6 +84,7 @@ impl Store {
             private_fs::harden_existing_file(sidecar)?;
         }
         let conn = rusqlite::Connection::open(path)?;
+        harden_connection(&conn)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         let has_legacy_plaintext: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'raw_values')",
@@ -104,8 +105,10 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let has_v4_tables: bool = conn.query_row(
-            "SELECT count(*) = 15 FROM sqlite_master
+        let has_v5_schema: bool = conn.query_row(
+            "SELECT count(*) = 15
+                AND EXISTS(SELECT 1 FROM pragma_table_info('semantic_watermarks') WHERE name = 'scope')
+             FROM sqlite_master
              WHERE type = 'table'
                AND name IN (
                  'open_spans', 'outbox', 'counters', 'turn_ordinals', 'quarantine',
@@ -117,8 +120,8 @@ impl Store {
             |r| r.get(0),
         )?;
         let fresh = version == 0 && tables == 0;
-        let migrates_v2_or_v3 = (version == 2 || version == 3) && has_raw_objects;
-        if version != SCHEMA_VERSION && !fresh && !migrates_v2_or_v3 {
+        let migrates_legacy = matches!(version, 2..=4) && has_raw_objects;
+        if version != SCHEMA_VERSION && !fresh && !migrates_legacy {
             return Err(StoreError::IncompatibleSchema);
         }
         if fresh {
@@ -132,7 +135,7 @@ impl Store {
             conn.pragma_update(None, "journal_mode", "WAL")?;
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        if !(version == SCHEMA_VERSION && has_v4_tables) {
+        if !(version == SCHEMA_VERSION && has_v5_schema) {
             let tx = rusqlite::Transaction::new_unchecked(
                 &conn,
                 rusqlite::TransactionBehavior::Immediate,
@@ -158,12 +161,13 @@ impl Store {
             )?;
             if tx_ver != SCHEMA_VERSION
                 && !(tx_ver == 0 && tx_tables == 0)
-                && !((tx_ver == 2 || tx_ver == 3) && tx_raw)
+                && !(matches!(tx_ver, 2..=4) && tx_raw)
             {
                 return Err(StoreError::IncompatibleSchema);
             }
             if tx_ver == 3 {
                 // v4 replaces GSV1 truncated/header-prefixed shards with pure full-doc GSV2 shards.
+                // v4 -> v5 preserves GSV2 shards untouched.
                 let has_spans: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shard_spans')",
                     [],
@@ -179,6 +183,43 @@ impl Store {
                 )?;
                 if has_shards {
                     tx.execute("DELETE FROM semantic_shards", [])?;
+                }
+            }
+            // v5 adds `scope` to semantic_watermarks primary key while preserving v4 GSV2 shards.
+            let wm_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_watermarks')",
+                [],
+                |r| r.get(0),
+            )?;
+            if wm_exists {
+                let has_scope: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('semantic_watermarks') WHERE name = 'scope')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !has_scope {
+                    tx.execute_batch(
+                        "CREATE TABLE semantic_watermarks_v5 (
+                           tenant_id TEXT NOT NULL,
+                           model_id TEXT NOT NULL,
+                           dim INTEGER NOT NULL,
+                           scope TEXT NOT NULL DEFAULT 'canonical',
+                           last_indexed_start_unix_nano INTEGER NOT NULL,
+                           oldest_indexed_start_unix_nano INTEGER NOT NULL,
+                           indexed_docs INTEGER NOT NULL DEFAULT 0,
+                           updated_unix_nano INTEGER NOT NULL,
+                           PRIMARY KEY (tenant_id, model_id, dim, scope)
+                         );
+                         INSERT INTO semantic_watermarks_v5 (
+                           tenant_id, model_id, dim, scope, last_indexed_start_unix_nano,
+                           oldest_indexed_start_unix_nano, indexed_docs, updated_unix_nano
+                         )
+                         SELECT tenant_id, model_id, dim, 'canonical', last_indexed_start_unix_nano,
+                                oldest_indexed_start_unix_nano, indexed_docs, updated_unix_nano
+                         FROM semantic_watermarks;
+                         DROP TABLE semantic_watermarks;
+                         ALTER TABLE semantic_watermarks_v5 RENAME TO semantic_watermarks;",
+                    )?;
                 }
             }
             tx.execute_batch(SCHEMA)?;
@@ -238,7 +279,13 @@ impl Store {
     }
 }
 
-const SCHEMA_VERSION: i64 = 4;
+fn harden_connection(conn: &rusqlite::Connection) -> Result<()> {
+    conn.pragma_update(None, "trusted_schema", "OFF")?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    Ok(())
+}
+
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS open_spans (
@@ -358,11 +405,12 @@ CREATE TABLE IF NOT EXISTS semantic_watermarks (
   tenant_id TEXT NOT NULL,
   model_id TEXT NOT NULL,
   dim INTEGER NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'canonical',
   last_indexed_start_unix_nano INTEGER NOT NULL,
   oldest_indexed_start_unix_nano INTEGER NOT NULL,
   indexed_docs INTEGER NOT NULL DEFAULT 0,
   updated_unix_nano INTEGER NOT NULL,
-  PRIMARY KEY (tenant_id, model_id, dim)
+  PRIMARY KEY (tenant_id, model_id, dim, scope)
 );
 "#;
 
@@ -512,7 +560,8 @@ mod tests {
         assert_eq!(v4.raw_objects_len().unwrap(), 1);
         assert_eq!(v4.semantic_shard_stats("personal").unwrap().shards, 0);
         assert_eq!(
-            v4.semantic_watermark_get("personal", "m", 1024).unwrap(),
+            v4.semantic_watermark_get("personal", "m", 1024, "canonical")
+                .unwrap(),
             None
         );
         let ver4: i64 = v4
@@ -520,6 +569,71 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(ver4, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v4_store_migrates_to_v5_preserving_shards_and_scoping_watermarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let v4_path = dir.path().join("state-v4.db");
+        let conn = rusqlite::Connection::open(&v4_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 4;
+             CREATE TABLE raw_objects (
+               tenant_id TEXT NOT NULL, raw_ref TEXT NOT NULL, object_json TEXT NOT NULL,
+               created_unix_nano INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0,
+               rejected_status INTEGER, PRIMARY KEY (tenant_id, raw_ref)
+             );
+             CREATE TABLE semantic_shards (
+               tenant_id TEXT NOT NULL, shard_id TEXT NOT NULL, model_id TEXT NOT NULL,
+               dim INTEGER NOT NULL, key_epoch INTEGER NOT NULL, span_count INTEGER NOT NULL,
+               min_start_unix_nano INTEGER NOT NULL, max_start_unix_nano INTEGER NOT NULL,
+               sealed_blob BLOB NOT NULL, created_unix_nano INTEGER NOT NULL,
+               updated_unix_nano INTEGER NOT NULL, PRIMARY KEY (tenant_id, shard_id)
+             );
+             CREATE TABLE semantic_shard_spans (
+               tenant_id TEXT NOT NULL, model_id TEXT NOT NULL, dim INTEGER NOT NULL,
+               span_id TEXT NOT NULL, shard_id TEXT NOT NULL, raw_refs_key TEXT NOT NULL,
+               PRIMARY KEY (tenant_id, model_id, dim, span_id)
+             );
+             CREATE TABLE semantic_watermarks (
+               tenant_id TEXT NOT NULL, model_id TEXT NOT NULL, dim INTEGER NOT NULL,
+               last_indexed_start_unix_nano INTEGER NOT NULL,
+               oldest_indexed_start_unix_nano INTEGER NOT NULL,
+               indexed_docs INTEGER NOT NULL DEFAULT 0, updated_unix_nano INTEGER NOT NULL,
+               PRIMARY KEY (tenant_id, model_id, dim)
+             );
+             INSERT INTO semantic_shards VALUES ('personal', 'gsv2-sh', 'm', 1024, 1, 1, 100, 200, X'01', 100, 200);
+             INSERT INTO semantic_shard_spans VALUES ('personal', 'm', 1024, 'sp1', 'gsv2-sh', 'rk1');
+             INSERT INTO semantic_watermarks VALUES ('personal', 'm', 1024, 200, 100, 1, 300);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let v5 = Store::open(&v4_path).unwrap();
+        assert_eq!(v5.semantic_shard_stats("personal").unwrap().shards, 1);
+        assert_eq!(
+            v5.semantic_span_lookup("personal", "m", 1024, &["sp1"])
+                .unwrap()
+                .get("sp1")
+                .map(|v| v.0.as_str()),
+            Some("gsv2-sh")
+        );
+        let wm = v5
+            .semantic_watermark_get("personal", "m", 1024, "canonical")
+            .unwrap()
+            .expect("v4 watermark preserved as canonical");
+        assert_eq!(wm.scope, "canonical");
+        assert_eq!(wm.last_indexed_start_unix_nano, 200);
+        assert_eq!(
+            v5.semantic_watermark_get("personal", "m", 1024, "all")
+                .unwrap(),
+            None
+        );
+        let ver5: i64 = v5
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver5, SCHEMA_VERSION);
     }
 
     #[test]

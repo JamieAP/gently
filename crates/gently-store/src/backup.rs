@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 impl Store {
     pub fn backup(&self, destination: &Path, tenant: &str, device: &str) -> Result<()> {
-        validate_encrypted_schema(&self.conn)?;
+        validate_encrypted_schema(&self.conn, false)?;
         publish_database(destination, |temporary| {
             let copy = snapshot(&self.conn, temporary)?;
             copy.pragma_update(None, "journal_mode", "DELETE")?;
@@ -38,7 +38,8 @@ impl Store {
             private_fs::harden_existing_file(&path)?;
         }
         let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        validate_encrypted_schema(&source)?;
+        crate::harden_connection(&source)?;
+        validate_encrypted_schema(&source, true)?;
         let namespace = source
             .query_row(
                 "SELECT version, tenant_id, device_id FROM backup_metadata WHERE id=1",
@@ -74,6 +75,7 @@ impl Store {
 // when another connection commits between them. Busy locks fail for a retry.
 fn snapshot(source: &Connection, destination: &Path) -> Result<Connection> {
     let mut copy = Connection::open(destination)?;
+    crate::harden_connection(&copy)?;
     copy.busy_timeout(std::time::Duration::from_secs(2))?;
     {
         let backup = Backup::new(source, &mut copy)?;
@@ -84,7 +86,17 @@ fn snapshot(source: &Connection, destination: &Path) -> Result<Connection> {
     Ok(copy)
 }
 
-fn validate_encrypted_schema(connection: &Connection) -> Result<()> {
+fn validate_encrypted_schema(connection: &Connection, require_backup_metadata: bool) -> Result<()> {
+    let no_executable_objects: bool = connection.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type NOT IN ('table', 'index'))
+         AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE upper(COALESCE(sql, '')) LIKE 'CREATE VIRTUAL%')
+         AND (?1 = 0 OR EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backup_metadata'))",
+        [i64::from(require_backup_metadata)],
+        |row| row.get(0),
+    )?;
+    if !no_executable_objects {
+        return Err(StoreError::InvalidBackup);
+    }
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let valid: bool = match version {
         2 => connection.query_row(
@@ -101,7 +113,7 @@ fn validate_encrypted_schema(connection: &Connection) -> Result<()> {
             [],
             |row| row.get(0),
         )?,
-        SCHEMA_VERSION => connection.query_row(
+        4 | SCHEMA_VERSION => connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_objects')
             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shards')
             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shard_spans')
@@ -653,5 +665,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(raw.fields["gently.prompt"], canary);
+    }
+
+    #[test]
+    fn restore_rejects_triggers_views_and_missing_backup_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("source.db")).unwrap();
+        let backup = dir.path().join("backup.db");
+        store.backup(&backup, "synthetic", "writer").unwrap();
+
+        let with_trigger = dir.path().join("trigger.db");
+        std::fs::copy(&backup, &with_trigger).unwrap();
+        Connection::open(&with_trigger)
+            .unwrap()
+            .execute_batch("CREATE TRIGGER evil AFTER DELETE ON outbox BEGIN SELECT 1; END;")
+            .unwrap();
+        assert!(matches!(
+            Store::restore_backup(
+                &with_trigger,
+                &dir.path().join("out1.db"),
+                "synthetic",
+                "writer"
+            ),
+            Err(StoreError::InvalidBackup)
+        ));
+
+        let with_view = dir.path().join("view.db");
+        std::fs::copy(&backup, &with_view).unwrap();
+        Connection::open(&with_view)
+            .unwrap()
+            .execute_batch("CREATE VIEW sneaky AS SELECT 1;")
+            .unwrap();
+        assert!(matches!(
+            Store::restore_backup(
+                &with_view,
+                &dir.path().join("out2.db"),
+                "synthetic",
+                "writer"
+            ),
+            Err(StoreError::InvalidBackup)
+        ));
+
+        let no_meta = dir.path().join("nometa.db");
+        std::fs::copy(&backup, &no_meta).unwrap();
+        Connection::open(&no_meta)
+            .unwrap()
+            .execute_batch("DROP TABLE backup_metadata;")
+            .unwrap();
+        assert!(matches!(
+            Store::restore_backup(&no_meta, &dir.path().join("out3.db"), "synthetic", "writer"),
+            Err(StoreError::InvalidBackup)
+        ));
     }
 }

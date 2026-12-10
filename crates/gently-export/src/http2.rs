@@ -6,11 +6,12 @@
 //! [`Transport`](crate::Transport) impl behind the same trait).
 
 use crate::{ExportError, Transport};
+use zeroize::Zeroizing;
 
 /// An OTLP/JSON-over-HTTPS transport.
 pub struct Http2Transport {
     endpoint: String,
-    token: String,
+    token: Zeroizing<String>,
     client: reqwest::Client,
 }
 
@@ -26,31 +27,61 @@ impl Http2Transport {
         let endpoint = tenant_endpoint(collector_url, tenant_id)?;
         let client = client_builder(collector_url, timeout_secs)
             .build()
-            .expect("reqwest client builds with default rustls config");
+            .map_err(|_| ExportError::Unavailable("building HTTP/2 client failed".into()))?;
         Ok(Self {
             endpoint,
-            token: token.into(),
+            token: Zeroizing::new(token.into()),
             client,
         })
     }
 }
 
 pub(crate) fn tenant_endpoint(collector_url: &str, tenant_id: &str) -> Result<String, ExportError> {
-    let mut url = reqwest::Url::parse(&format!(
-        "{}/v1/traces",
-        collector_url.trim_end_matches('/')
-    ))
-    .map_err(|_| ExportError::Unavailable("invalid collector URL".into()))?;
+    if tenant_id.trim().is_empty() || tenant_id.chars().any(char::is_control) {
+        return Err(ExportError::Unavailable("invalid tenant_id".into()));
+    }
+    let mut url = reqwest::Url::parse(collector_url)
+        .map_err(|_| ExportError::Unavailable("invalid collector URL".into()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ExportError::Unavailable(
+            "collector URL must not embed credentials".into(),
+        ));
+    }
+    let allowed = match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => is_loopback(collector_url),
+        _ => false,
+    };
+    if !allowed {
+        return Err(ExportError::Unavailable(
+            "collector URL must use https:// (or http:// for loopback only)".into(),
+        ));
+    }
+    url.set_fragment(None);
+    url.set_query(None);
+    let base_path = url.path().trim_end_matches('/').to_string();
+    url.set_path(&format!("{base_path}/v1/traces"));
     url.query_pairs_mut().append_pair("tenant_id", tenant_id);
     Ok(url.into())
 }
 
+pub(crate) fn build_bearer_header(
+    token: &str,
+) -> Result<reqwest::header::HeaderValue, ExportError> {
+    let auth = Zeroizing::new(format!("Bearer {token}"));
+    let mut value = reqwest::header::HeaderValue::from_str(&auth)
+        .map_err(|_| ExportError::Unavailable("invalid collector token header".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 impl Transport for Http2Transport {
     async fn send(&self, body: Vec<u8>) -> Result<(), ExportError> {
+        let auth = build_bearer_header(self.token.as_str())?;
         let resp = self
             .client
             .post(&self.endpoint)
-            .bearer_auth(&self.token)
+            .header(reqwest::header::AUTHORIZATION, auth)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
@@ -97,7 +128,7 @@ pub(crate) fn transport_failure(error: reqwest::Error) -> ExportError {
     } else {
         "collector transport failed"
     };
-    ExportError::Unavailable(category.into())
+    ExportError::Transport(category.into())
 }
 
 /// Separate payload rejection, transient failures and credential failures.
@@ -348,5 +379,18 @@ mod tests {
         ] {
             assert!(classify(s).unwrap_err().retryable(), "{s} retryable");
         }
+    }
+
+    #[test]
+    fn rejects_plaintext_non_loopback_and_embedded_credentials() {
+        assert!(super::tenant_endpoint("http://collector.example.com", "personal").is_err());
+        assert!(
+            super::tenant_endpoint("https://user:pass@collector.example.com", "personal").is_err()
+        );
+        assert!(super::tenant_endpoint("https://collector.example.com", "").is_err());
+        assert_eq!(
+            super::tenant_endpoint("https://collector.example.com/#frag", "personal").unwrap(),
+            "https://collector.example.com/v1/traces?tenant_id=personal"
+        );
     }
 }

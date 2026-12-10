@@ -24,8 +24,47 @@ fn app_path() -> Result<PathBuf> {
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
+fn symlink_free_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "refusing to follow symlink at {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn ensure_owned_real_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "expected directory at {}",
+                dir.display()
+            );
+            ensure!(
+                meta.uid() == unsafe { libc::geteuid() },
+                "directory at {} must be owned by current user",
+                dir.display()
+            );
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            private_fs::ensure_private_dir(dir)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn executable(path: &Path, content: &str) -> Result<()> {
-    if path.exists() {
+    if symlink_free_exists(path)? {
         private_fs::harden_existing_file(path)?;
         ensure!(
             std::fs::read_to_string(path)?.contains(MARKER),
@@ -79,9 +118,15 @@ pub fn install(project: &Path, unlock: &Path, terminal: Option<&Path>) -> Result
     executable(&script, &unlock_script(&cfg, &project, &unlock, &gently))?;
     let app = app_path()?;
     let launcher = app.join("Contents/MacOS/unlock-gently");
-    if app.exists() {
+    if symlink_free_exists(&app)? {
+        let launcher_meta = std::fs::symlink_metadata(&launcher)
+            .context("refusing to replace an unmanaged application")?;
         ensure!(
-            launcher.exists() && std::fs::read_to_string(&launcher)?.contains(MARKER),
+            !launcher_meta.file_type().is_symlink() && launcher_meta.is_file(),
+            "refusing to replace an unmanaged application"
+        );
+        ensure!(
+            std::fs::read_to_string(&launcher)?.contains(MARKER),
             "refusing to replace an unmanaged application"
         );
     }
@@ -93,12 +138,17 @@ pub fn install(project: &Path, unlock: &Path, terminal: Option<&Path>) -> Result
         private_fs::ensure_private_dir(&dir)?;
     }
     executable(&launcher, &app_script(&script, terminal.as_deref()))?;
+    let info_plist = app.join("Contents/Info.plist");
+    let _ = symlink_free_exists(&info_plist)?;
     private_fs::write_private_file(
-        &app.join("Contents/Info.plist"),
+        &info_plist,
         r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.gently.unlock</string><key>CFBundleName</key><string>Unlock Gently</string><key>CFBundleExecutable</key><string>unlock-gently</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>"#,
     )?;
     let path = agent_path()?;
-    if path.exists() {
+    if let Some(launch_agents_dir) = path.parent() {
+        ensure_owned_real_dir(launch_agents_dir)?;
+    }
+    if symlink_free_exists(&path)? {
         private_fs::harden_existing_file(&path)?;
         ensure!(
             std::fs::read_to_string(&path)?.contains("<!-- Gently managed login service -->"),

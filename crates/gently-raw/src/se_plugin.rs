@@ -11,12 +11,12 @@ use age::DecryptError;
 use age_core::format::{FileKey, Stanza, FILE_KEY_BYTES};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const COLUMNS: usize = 64;
 /// Bounds everything one session may write back, including diagnostics.
@@ -324,7 +324,7 @@ fn converse(
     output: ChildStdout,
     files: usize,
 ) -> Result<Vec<UnwrappedKey>> {
-    let mut output = BufReader::new(output.take(MAX_SESSION_OUTPUT));
+    let mut output = ZeroizingLineReader::new(output.take(MAX_SESSION_OUTPUT));
     let mut keys: Vec<Option<UnwrappedKey>> = (0..files).map(|_| None).collect();
     loop {
         let (kind, args, body) = read_stanza(&mut output)?;
@@ -384,9 +384,66 @@ fn write_stanza(out: &mut Vec<u8>, kind: &str, args: &[impl AsRef<str>], body: &
 
 type PluginStanza = (String, Vec<String>, Zeroizing<Vec<u8>>);
 
-fn read_stanza(output: &mut impl BufRead) -> Result<PluginStanza> {
+const MAX_PLUGIN_LINE_BYTES: usize = 16 * 1024;
+const ZEROIZING_READER_CHUNK: usize = 4096;
+
+struct ZeroizingLineReader<R: Read> {
+    inner: R,
+    buf: Zeroizing<Vec<u8>>,
+    pos: usize,
+    filled: usize,
+}
+
+impl<R: Read> ZeroizingLineReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Zeroizing::new(vec![0u8; ZEROIZING_READER_CHUNK]),
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    fn read_line(&mut self) -> Result<Zeroizing<String>> {
+        let mut out = Zeroizing::new(Vec::new());
+        loop {
+            if self.pos >= self.filled {
+                self.pos = 0;
+                self.filled = 0;
+                match self.inner.read(&mut self.buf[..]) {
+                    Ok(0) => return Err(Error::Crypto("secure enclave reader failed")),
+                    Ok(n) => self.filled = n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(Error::Crypto("secure enclave reader failed")),
+                }
+            }
+            let avail = &self.buf[self.pos..self.filled];
+            if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                if out.len() + nl > MAX_PLUGIN_LINE_BYTES {
+                    return Err(Error::Crypto("malformed secure enclave reader response"));
+                }
+                out.extend_from_slice(&avail[..nl]);
+                self.buf[self.pos..self.pos + nl + 1].zeroize();
+                self.pos += nl + 1;
+                let text = std::str::from_utf8(&out)
+                    .map_err(|_| Error::Crypto("malformed secure enclave reader response"))?
+                    .to_owned();
+                return Ok(Zeroizing::new(text));
+            }
+            if out.len() + avail.len() > MAX_PLUGIN_LINE_BYTES {
+                return Err(Error::Crypto("malformed secure enclave reader response"));
+            }
+            out.extend_from_slice(avail);
+            self.buf[self.pos..self.filled].zeroize();
+            self.pos = 0;
+            self.filled = 0;
+        }
+    }
+}
+
+fn read_stanza<R: Read>(output: &mut ZeroizingLineReader<R>) -> Result<PluginStanza> {
     let malformed = Error::Crypto("malformed secure enclave reader response");
-    let header = read_line(output)?;
+    let header = output.read_line()?;
     let mut words = header.strip_prefix("-> ").ok_or(malformed)?.split(' ');
     let kind = words
         .next()
@@ -396,7 +453,7 @@ fn read_stanza(output: &mut impl BufRead) -> Result<PluginStanza> {
     let args = words.map(String::from).collect();
     let mut encoded = Zeroizing::new(String::new());
     loop {
-        let line = read_line(output)?;
+        let line = output.read_line()?;
         if line.len() > COLUMNS {
             return Err(Error::Crypto("malformed secure enclave reader response"));
         }
@@ -411,17 +468,6 @@ fn read_stanza(output: &mut impl BufRead) -> Result<PluginStanza> {
     Ok((kind, args, Zeroizing::new(body)))
 }
 
-fn read_line(output: &mut impl BufRead) -> Result<Zeroizing<String>> {
-    let mut line = Zeroizing::new(String::new());
-    match output.read_line(&mut line) {
-        Ok(_) if line.ends_with('\n') => {
-            line.pop();
-            Ok(line)
-        }
-        _ => Err(Error::Crypto("secure enclave reader failed")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,7 +480,8 @@ mod tests {
             write_stanza(&mut out, "file-key", &["7"], &body);
             let text = String::from_utf8(out.clone()).unwrap();
             assert_eq!(text.lines().count(), 1 + lines, "body of {len} bytes");
-            let (kind, args, decoded) = read_stanza(&mut out.as_slice()).unwrap();
+            let mut reader = ZeroizingLineReader::new(out.as_slice());
+            let (kind, args, decoded) = read_stanza(&mut reader).unwrap();
             assert_eq!(
                 (kind.as_str(), args, decoded.as_slice()),
                 ("file-key", vec!["7".to_string()], body.as_slice())
@@ -445,10 +492,22 @@ mod tests {
     #[test]
     fn truncated_or_unframed_responses_are_rejected() {
         for response in ["", "-> done", "done\n\n", "-> \n\n", "-> file-key 0\nAAAA"] {
-            assert!(
-                read_stanza(&mut response.as_bytes()).is_err(),
-                "{response:?}"
-            );
+            let mut reader = ZeroizingLineReader::new(response.as_bytes());
+            assert!(read_stanza(&mut reader).is_err(), "{response:?}");
         }
+    }
+
+    #[test]
+    fn zeroizing_line_reader_handles_multiblock_lines_and_rejects_oversized_lines() {
+        let payload = "A".repeat(ZEROIZING_READER_CHUNK * 2 + 50);
+        let input = format!("{payload}\nsecond\n");
+        let mut reader = ZeroizingLineReader::new(input.as_bytes());
+        assert_eq!(reader.read_line().unwrap().as_str(), payload);
+        assert_eq!(reader.read_line().unwrap().as_str(), "second");
+        assert!(reader.read_line().is_err());
+
+        let too_long = format!("{}\n", "B".repeat(MAX_PLUGIN_LINE_BYTES + 1));
+        let mut long_reader = ZeroizingLineReader::new(too_long.as_bytes());
+        assert!(long_reader.read_line().is_err());
     }
 }

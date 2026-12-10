@@ -16,6 +16,19 @@ pub struct OpenSpan {
     pub attrs_json: String,
 }
 
+fn open_span_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpenSpan> {
+    Ok(OpenSpan {
+        session_id: r.get(0)?,
+        logical_key: r.get(1)?,
+        span_id: r.get(2)?,
+        parent_span_id: r.get(3)?,
+        name: r.get(4)?,
+        kind: r.get(5)?,
+        start_unix_nano: r.get::<_, i64>(6)? as u64,
+        attrs_json: r.get(7)?,
+    })
+}
+
 /// Which still-open tool invocations to select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenTools<'a> {
@@ -136,18 +149,7 @@ impl Store {
         let mut statement = self.conn.prepare(&format!(
             "{COLUMNS}{filter} ORDER BY start_unix_nano, logical_key"
         ))?;
-        let rows = statement.query_map(rusqlite::params_from_iter(params), |r| {
-            Ok(OpenSpan {
-                session_id: r.get(0)?,
-                logical_key: r.get(1)?,
-                span_id: r.get(2)?,
-                parent_span_id: r.get(3)?,
-                name: r.get(4)?,
-                kind: r.get(5)?,
-                start_unix_nano: r.get::<_, i64>(6)? as u64,
-                attrs_json: r.get(7)?,
-            })
-        })?;
+        let rows = statement.query_map(rusqlite::params_from_iter(params), open_span_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -178,46 +180,54 @@ impl Store {
 
     /// Remove and return the open span for `(session, logical_key)`, if any.
     pub fn take_open(&self, session_id: &str, logical_key: &str) -> Result<Option<OpenSpan>> {
-        let row = self.peek_open(session_id, logical_key)?;
-        if row.is_some() {
-            self.conn.execute(
-                "DELETE FROM open_spans WHERE session_id = ?1 AND logical_key = ?2",
+        self.conn
+            .query_row(
+                "DELETE FROM open_spans WHERE session_id = ?1 AND logical_key = ?2
+                 RETURNING session_id, logical_key, span_id, parent_span_id, name, kind, start_unix_nano, attrs_json",
                 rusqlite::params![session_id, logical_key],
-            )?;
-        }
-        Ok(row)
+                open_span_from_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Reopen a session, turn or agent while retaining its earliest start and
     /// original parent. SQLite performs the minimum atomically across hooks.
     pub fn reopen_provisional(&self, s: &OpenSpan) -> Result<OpenSpan> {
-        self.conn.execute(
-            "INSERT INTO open_spans
-             (session_id, logical_key, span_id, parent_span_id, name, kind, start_unix_nano, attrs_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(session_id, logical_key) DO UPDATE SET
-               start_unix_nano = MIN(open_spans.start_unix_nano, excluded.start_unix_nano),
-               parent_span_id = COALESCE(open_spans.parent_span_id, excluded.parent_span_id),
-               attrs_json = excluded.attrs_json",
-            rusqlite::params![s.session_id, s.logical_key, s.span_id, s.parent_span_id,
-                s.name, s.kind, s.start_unix_nano as i64, s.attrs_json],
-        )?;
-        self.peek_open(&s.session_id, &s.logical_key)?
-            .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into())
+        self.conn
+            .query_row(
+                "INSERT INTO open_spans
+                 (session_id, logical_key, span_id, parent_span_id, name, kind, start_unix_nano, attrs_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(session_id, logical_key) DO UPDATE SET
+                   start_unix_nano = MIN(open_spans.start_unix_nano, excluded.start_unix_nano),
+                   parent_span_id = COALESCE(open_spans.parent_span_id, excluded.parent_span_id),
+                   attrs_json = excluded.attrs_json
+                 RETURNING session_id, logical_key, span_id, parent_span_id, name, kind, start_unix_nano, attrs_json",
+                rusqlite::params![
+                    s.session_id,
+                    s.logical_key,
+                    s.span_id,
+                    s.parent_span_id,
+                    s.name,
+                    s.kind,
+                    s.start_unix_nano as i64,
+                    s.attrs_json
+                ],
+                open_span_from_row,
+            )
+            .map_err(Into::into)
     }
 
     /// Increment and return the next turn index for a session, and mark it as
     /// the current turn (used to parent tool spans). Starts at 1.
     pub fn next_turn_index(&self, session_id: &str) -> Result<u64> {
-        self.conn.execute(
+        let n: i64 = self.conn.query_row(
             "INSERT INTO counters (session_id, turn_index, current_turn) VALUES (?1, 1, 1)
              ON CONFLICT(session_id) DO UPDATE SET
                turn_index = turn_index + 1,
-               current_turn = turn_index + 1",
-            rusqlite::params![session_id],
-        )?;
-        let n: i64 = self.conn.query_row(
-            "SELECT turn_index FROM counters WHERE session_id = ?1",
+               current_turn = turn_index + 1
+             RETURNING turn_index",
             rusqlite::params![session_id],
             |r| r.get(0),
         )?;

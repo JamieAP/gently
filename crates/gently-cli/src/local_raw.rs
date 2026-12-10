@@ -284,9 +284,53 @@ pub fn load_verified_manifest(cfg: &Config) -> Result<Option<VerifiedManifest>> 
     Ok(Some(verified))
 }
 
+pub(crate) fn open_regular_owned_file(path: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
+
+        let path_cstr = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("file path contains NUL"))?;
+        let fd = unsafe {
+            libc::open(
+                path_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        ensure!(meta.file_type().is_file(), "expected a regular file");
+        ensure!(
+            meta.uid() == unsafe { libc::geteuid() },
+            "file must be owned by the current user"
+        );
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (flags & libc::O_NONBLOCK) != 0
+            && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::fs::File::open(path)?)
+    }
+}
+
 fn read_public_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    open_regular_owned_file(path)?
         .take(64 * 1024 + 1)
         .read_to_end(&mut bytes)?;
     ensure!(

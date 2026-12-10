@@ -67,12 +67,14 @@ class LauncherTests(unittest.TestCase):
         if name == "gently":
             source = ('import os,sys\n'
                 'if sys.argv[1:] == ["config", "--json"]:\n'
-                '    assert "GENTLY_TOKEN" not in os.environ\n'
+                '    for v in ("GENTLY_TOKEN", "GENTLY_READ_TOKEN", "GENTLY_READER_IDENTITY", "GENTLY_BROKER_IDENTITY", "GENTLY_RAW_IDENTITY"):\n'
+                '        assert v not in os.environ, f"{v} leaked into gently config"\n'
                 '    if os.environ.get("FIXTURE_CONFIG_INVALID"): raise SystemExit(1)\n'
                 '    print(os.environ["FIXTURE_PUBLIC_SETUP"])\n'
                 '    raise SystemExit(0)\n'
                 'if sys.argv[1:] == ["config", "--check"]:\n'
-                '    assert "GENTLY_TOKEN" not in os.environ\n'
+                '    for v in ("GENTLY_TOKEN", "GENTLY_READ_TOKEN", "GENTLY_READER_IDENTITY", "GENTLY_BROKER_IDENTITY", "GENTLY_RAW_IDENTITY"):\n'
+                '        assert v not in os.environ, f"{v} leaked into gently config --check"\n'
                 '    __import__("pathlib").Path(os.environ["FIXTURE_DIR"],"checked").touch()\n'
                 '    raise SystemExit(1 if os.environ.get("FIXTURE_CHECK_INVALID") else 0)\n') + source
         if name == "node":

@@ -55,8 +55,8 @@ impl Store {
             .conn
             .pragma_query_value(None, "freelist_count", |r| r.get(0))?;
         Ok(StorageStats {
-            file_bytes: (page_size * pages) as u64,
-            free_bytes: (page_size * free) as u64,
+            file_bytes: (page_size.max(0) as u64).saturating_mul(pages.max(0) as u64),
+            free_bytes: (page_size.max(0) as u64).saturating_mul(free.max(0) as u64),
             auto_vacuum: self.auto_vacuum()?,
         })
     }

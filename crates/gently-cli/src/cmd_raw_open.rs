@@ -21,7 +21,9 @@ use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OBJECTS: usize = 20_000;
+const CHUNK_DATA_FIELD: &str = "gently.chunk_data";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,9 +45,16 @@ pub fn run(identity: &Path, pinned_trust: Option<&Path>) -> anyhow::Result<()> {
         raw.len() as u64 <= MAX_REQUEST_BYTES,
         "request exceeds limit"
     );
-    let request: Request = serde_json::from_slice(&raw).context("invalid open request")?;
+    let request: Request =
+        serde_json::from_slice(&raw).map_err(|_| anyhow::anyhow!("invalid open request"))?;
+    raw.zeroize();
+    drop(raw);
     let output = open_export(identity, pinned_trust, request)?;
     let encoded = Zeroizing::new(serde_json::to_vec(&output)?);
+    ensure!(
+        encoded.len() <= MAX_OUTPUT_BYTES,
+        "open output exceeds 128 MiB limit"
+    );
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&encoded)?;
     stdout.write_all(b"\n")?;
@@ -148,6 +157,13 @@ fn open_objects(
     reader: &gently_raw::ReaderIdentities,
     tenant: &str,
 ) -> anyhow::Result<OutputDocument> {
+    let mut seen_refs = BTreeSet::new();
+    for object in objects {
+        ensure!(
+            seen_refs.insert(object.context.raw_ref.as_str()),
+            "duplicate raw_ref in open request"
+        );
+    }
     let mut payloads: HashMap<String, RawPayload> = HashMap::new();
     let mut failed = 0usize;
     for object in objects {
@@ -197,16 +213,26 @@ fn open_objects(
             }
         }
         let Some(head) = payloads.remove(raw_ref) else {
+            failed += 1;
             continue;
         };
-        match complete.then(|| assemble_chunked(&head, &chunks)) {
-            Some(Ok(payload)) => values.push(entry(raw_ref, &payload)),
-            _ => failed += 1,
+        if complete {
+            match assemble_chunked(&head, &chunks) {
+                Ok(payload) => values.push(entry(raw_ref, &payload)),
+                Err(_) => failed += 1,
+            }
+        } else {
+            failed += 1;
         }
     }
-    for (raw_ref, payload) in &payloads {
-        if !parts.contains(raw_ref) && !manifests.contains_key(raw_ref) {
-            values.push(entry(raw_ref, payload));
+    for (raw_ref, payload) in payloads {
+        if !parts.contains(&raw_ref) && !manifests.contains_key(&raw_ref) {
+            if payload.fields.contains_key(CHUNK_DATA_FIELD) {
+                // Unreferenced/orphan raw chunk must not surface as a normal opened entry.
+                failed += 1;
+            } else {
+                values.push(entry(&raw_ref, &payload));
+            }
         }
     }
     values.sort_by(|a, b| a.raw_ref.cmp(&b.raw_ref));

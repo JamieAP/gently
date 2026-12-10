@@ -15,8 +15,6 @@ const PARTIAL_SHARD_THRESHOLD: i64 = 512;
 // so byte-full shards seal at ~2.1-2.7 MB. 2,000,000 separates full shards from partial ones.
 pub const DEFAULT_PARTIAL_SHARD_MAX_SEALED_BYTES: usize = 2_000_000;
 const SQL_PARAM_CHUNK: usize = 400;
-const AGE_HEADER_PREFIX: &[u8] = b"age-encryption.org/v1\n";
-const MIN_SEALED_BLOB_BYTES: usize = 64;
 
 fn int_col<T>(value: i64, col: usize) -> rusqlite::Result<T>
 where
@@ -67,10 +65,26 @@ pub struct SemanticWatermark {
     pub tenant_id: String,
     pub model_id: String,
     pub dim: u32,
+    pub scope: String,
     pub last_indexed_start_unix_nano: i64,
     pub oldest_indexed_start_unix_nano: i64,
     pub indexed_docs: usize,
     pub updated_unix_nano: i64,
+}
+
+fn watermark_from_row(r: &Row<'_>) -> rusqlite::Result<SemanticWatermark> {
+    let dim_val: i64 = r.get(2)?;
+    let docs_val: i64 = r.get(6)?;
+    Ok(SemanticWatermark {
+        tenant_id: r.get(0)?,
+        model_id: r.get(1)?,
+        dim: int_col(dim_val, 2)?,
+        scope: r.get(3)?,
+        last_indexed_start_unix_nano: r.get(4)?,
+        oldest_indexed_start_unix_nano: r.get(5)?,
+        indexed_docs: int_col(docs_val, 6)?,
+        updated_unix_nano: r.get(7)?,
+    })
 }
 
 fn shard_from_row(row: &Row<'_>) -> rusqlite::Result<SemanticShardRecord> {
@@ -105,8 +119,7 @@ fn insert_shard_with_spans(
         || shard.dim == 0
         || shard.key_epoch == 0
         || shard.min_start_unix_nano > shard.max_start_unix_nano
-        || shard.sealed_blob.len() < MIN_SEALED_BLOB_BYTES
-        || !shard.sealed_blob.starts_with(AGE_HEADER_PREFIX)
+        || gently_raw::validate_sealed_blob_ciphertext(&shard.sealed_blob).is_err()
         || spans.is_empty()
         || spans.len() != shard.span_count
     {
@@ -610,43 +623,56 @@ impl Store {
         Ok(out)
     }
 
-    /// Fetch the indexing watermark for `(tenant_id, model_id, dim)` if recorded.
+    /// Fetch the indexing watermark for `(tenant_id, model_id, dim, scope)` if recorded.
     pub fn semantic_watermark_get(
         &self,
         tenant_id: &str,
         model_id: &str,
         dim: u32,
+        scope: &str,
     ) -> Result<Option<SemanticWatermark>> {
         self.conn
             .query_row(
-                "SELECT tenant_id, model_id, dim, last_indexed_start_unix_nano,
+                "SELECT tenant_id, model_id, dim, scope, last_indexed_start_unix_nano,
                         oldest_indexed_start_unix_nano, indexed_docs, updated_unix_nano
                  FROM semantic_watermarks
-                 WHERE tenant_id = ?1 AND model_id = ?2 AND dim = ?3",
-                params![tenant_id, model_id, i64::from(dim)],
-                |r| {
-                    let dim_val: i64 = r.get(2)?;
-                    let docs_val: i64 = r.get(5)?;
-                    Ok(SemanticWatermark {
-                        tenant_id: r.get(0)?,
-                        model_id: r.get(1)?,
-                        dim: int_col(dim_val, 2)?,
-                        last_indexed_start_unix_nano: r.get(3)?,
-                        oldest_indexed_start_unix_nano: r.get(4)?,
-                        indexed_docs: int_col(docs_val, 5)?,
-                        updated_unix_nano: r.get(6)?,
-                    })
-                },
+                 WHERE tenant_id = ?1 AND model_id = ?2 AND dim = ?3 AND scope = ?4",
+                params![tenant_id, model_id, i64::from(dim), scope],
+                watermark_from_row,
             )
             .optional()
             .map_err(Into::into)
     }
 
-    /// Monotonically advance/widen the indexing watermark for `(tenant_id, model_id, dim)`.
+    /// List all recorded scope watermarks for `(tenant_id, model_id, dim)`.
+    pub fn semantic_watermarks_list(
+        &self,
+        tenant_id: &str,
+        model_id: &str,
+        dim: u32,
+    ) -> Result<Vec<SemanticWatermark>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tenant_id, model_id, dim, scope, last_indexed_start_unix_nano,
+                    oldest_indexed_start_unix_nano, indexed_docs, updated_unix_nano
+             FROM semantic_watermarks
+             WHERE tenant_id = ?1 AND model_id = ?2 AND dim = ?3
+             ORDER BY scope ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![tenant_id, model_id, i64::from(dim)],
+                watermark_from_row,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Monotonically advance/widen the indexing watermark for `(tenant_id, model_id, dim, scope)`.
     pub fn semantic_watermark_upsert(&self, wm: &SemanticWatermark) -> Result<()> {
         if wm.tenant_id.is_empty()
             || wm.model_id.is_empty()
             || wm.dim == 0
+            || wm.scope.is_empty()
             || wm.oldest_indexed_start_unix_nano > wm.last_indexed_start_unix_nano
         {
             return Err(StoreError::InvalidRawObject);
@@ -655,10 +681,10 @@ impl Store {
             i64::try_from(wm.indexed_docs).map_err(|_| StoreError::InvalidRawObject)?;
         self.conn.execute(
             "INSERT INTO semantic_watermarks (
-               tenant_id, model_id, dim, last_indexed_start_unix_nano,
+               tenant_id, model_id, dim, scope, last_indexed_start_unix_nano,
                oldest_indexed_start_unix_nano, indexed_docs, updated_unix_nano
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(tenant_id, model_id, dim) DO UPDATE SET
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(tenant_id, model_id, dim, scope) DO UPDATE SET
                last_indexed_start_unix_nano = MAX(semantic_watermarks.last_indexed_start_unix_nano, excluded.last_indexed_start_unix_nano),
                oldest_indexed_start_unix_nano = CASE
                  WHEN semantic_watermarks.indexed_docs = 0 THEN excluded.oldest_indexed_start_unix_nano
@@ -670,6 +696,7 @@ impl Store {
                 wm.tenant_id,
                 wm.model_id,
                 i64::from(wm.dim),
+                wm.scope,
                 wm.last_indexed_start_unix_nano,
                 wm.oldest_indexed_start_unix_nano,
                 indexed_docs,
@@ -679,12 +706,13 @@ impl Store {
         Ok(())
     }
 
-    /// Replace the watermark for `(tenant_id, model_id, dim)` with exact bounds
+    /// Replace the watermark for `(tenant_id, model_id, dim, scope)` with exact bounds
     /// (used after `--rebuild` or compaction so stale bounds are not retained).
     pub fn semantic_watermark_set(&self, wm: &SemanticWatermark) -> Result<()> {
         if wm.tenant_id.is_empty()
             || wm.model_id.is_empty()
             || wm.dim == 0
+            || wm.scope.is_empty()
             || wm.oldest_indexed_start_unix_nano > wm.last_indexed_start_unix_nano
         {
             return Err(StoreError::InvalidRawObject);
@@ -693,13 +721,14 @@ impl Store {
             i64::try_from(wm.indexed_docs).map_err(|_| StoreError::InvalidRawObject)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO semantic_watermarks (
-               tenant_id, model_id, dim, last_indexed_start_unix_nano,
+               tenant_id, model_id, dim, scope, last_indexed_start_unix_nano,
                oldest_indexed_start_unix_nano, indexed_docs, updated_unix_nano
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 wm.tenant_id,
                 wm.model_id,
                 i64::from(wm.dim),
+                wm.scope,
                 wm.last_indexed_start_unix_nano,
                 wm.oldest_indexed_start_unix_nano,
                 indexed_docs,
@@ -709,8 +738,24 @@ impl Store {
         Ok(())
     }
 
-    /// Delete the watermark row for `(tenant_id, model_id, dim)` when no shards remain.
+    /// Delete the watermark row for `(tenant_id, model_id, dim, scope)`.
     pub fn semantic_watermark_delete(
+        &self,
+        tenant_id: &str,
+        model_id: &str,
+        dim: u32,
+        scope: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM semantic_watermarks
+             WHERE tenant_id = ?1 AND model_id = ?2 AND dim = ?3 AND scope = ?4",
+            params![tenant_id, model_id, i64::from(dim), scope],
+        )?;
+        Ok(())
+    }
+
+    /// Delete all scope watermark rows for `(tenant_id, model_id, dim)`.
+    pub fn semantic_watermark_delete_all(
         &self,
         tenant_id: &str,
         model_id: &str,
@@ -796,6 +841,39 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+
+    fn test_manifest() -> &'static gently_raw::VerifiedManifest {
+        static MANIFEST: OnceLock<gently_raw::VerifiedManifest> = OnceLock::new();
+        MANIFEST.get_or_init(|| {
+            let (recipient, _) = gently_raw::generate_identity();
+            let owner = gently_raw::OwnerKey::generate();
+            let manifest = gently_raw::Manifest {
+                version: 1,
+                tenant_id: "t1".into(),
+                key_epoch: 1,
+                expires_unix_secs: 4_000_000_000,
+                readers: vec![gently_raw::Recipient {
+                    device_id: "dev".into(),
+                    key_id: "kid".into(),
+                    recipient,
+                }],
+            };
+            let digest = gently_raw::manifest_digest(&manifest).unwrap();
+            let pin = gently_raw::TrustPin {
+                tenant_id: "t1".into(),
+                owner_verify_key_b64: owner.verification_key_b64(),
+                min_epoch: 1,
+                manifest_digest: digest,
+            };
+            let signed = gently_raw::sign_manifest(manifest, &owner).unwrap();
+            gently_raw::VerifiedManifest::verify_at(&signed, &pin, 1_000).unwrap()
+        })
+    }
+
+    fn seal_test_blob(payload: &[u8]) -> Vec<u8> {
+        gently_raw::seal_blob(test_manifest(), payload).unwrap()
+    }
 
     fn sample_shard(
         tenant: &str,
@@ -810,9 +888,7 @@ mod tests {
             .iter()
             .map(|id| ((*id).to_string(), format!("refs-{id}")))
             .collect();
-        let mut sealed_blob = b"age-encryption.org/v1\n".to_vec();
-        sealed_blob.extend_from_slice(format!("opaque-blob-{shard_id}").as_bytes());
-        sealed_blob.resize(sealed_blob.len().max(MIN_SEALED_BLOB_BYTES), b'0');
+        let sealed_blob = seal_test_blob(format!("opaque-blob-{shard_id}").as_bytes());
         let shard = SemanticShardRecord {
             tenant_id: tenant.into(),
             shard_id: shard_id.into(),
@@ -971,19 +1047,21 @@ mod tests {
             .unwrap();
         assert_eq!(lk_after.get("s-d").map(|v| v.0.as_str()), Some("shard-z"));
 
-        // Invalid shards (empty spans, duplicate spans, bad timestamp range, non-age blob) are rejected.
+        // Invalid shards (empty spans, duplicate spans, bad timestamp range, forged/truncated age blobs) are rejected.
         let (mut bad_time, bad_spans) =
             sample_shard("t1", "shard-bad", "embed-a", 4, 200, 100, &["sp-bad"]);
         assert!(store.semantic_shard_put(&bad_time, &bad_spans).is_err());
         bad_time.min_start_unix_nano = 100;
         bad_time.sealed_blob = b"not-age-plaintext".to_vec();
         assert!(store.semantic_shard_put(&bad_time, &bad_spans).is_err());
+        bad_time.sealed_blob = vec![b'0'; 64];
+        bad_time.sealed_blob[..22].copy_from_slice(b"age-encryption.org/v1\n");
+        assert!(store.semantic_shard_put(&bad_time, &bad_spans).is_err());
         let dup_spans = vec![
             ("sp-d".to_string(), "k1".to_string()),
             ("sp-d".to_string(), "k2".to_string()),
         ];
-        bad_time.sealed_blob = vec![b'0'; 64];
-        bad_time.sealed_blob[..22].copy_from_slice(b"age-encryption.org/v1\n");
+        bad_time.sealed_blob = seal_test_blob(b"valid-age-blob-for-dup-span-check");
         bad_time.span_count = 2;
         assert!(store.semantic_shard_put(&bad_time, &dup_spans).is_err());
         assert_eq!(
@@ -1004,8 +1082,8 @@ mod tests {
         // A byte-full shard (>= DEFAULT_PARTIAL_SHARD_MAX_SEALED_BYTES) with < 512 spans is NOT partial.
         let (mut big_shard, big_spans) =
             sample_shard("t1", "shard-big", "embed-a", 4, 70, 80, &["s-big"]);
-        big_shard.sealed_blob = vec![b'x'; DEFAULT_PARTIAL_SHARD_MAX_SEALED_BYTES + 128];
-        big_shard.sealed_blob[..22].copy_from_slice(b"age-encryption.org/v1\n");
+        big_shard.sealed_blob =
+            seal_test_blob(&vec![b'x'; DEFAULT_PARTIAL_SHARD_MAX_SEALED_BYTES + 128]);
         store.semantic_shard_put(&big_shard, &big_spans).unwrap();
         assert_eq!(store.semantic_shard_stats("t1").unwrap().partial_shards, 2);
         assert_eq!(
@@ -1090,11 +1168,12 @@ mod tests {
             Some((1, 2, 1, 1))
         );
 
-        // Watermark upsert is monotonic and clears with clear/prune.
+        // Watermark upsert is monotonic per scope, independent across scopes, and clears cleanly.
         let wm1 = SemanticWatermark {
             tenant_id: "t1".into(),
             model_id: "embed-a".into(),
             dim: 4,
+            scope: "canonical".into(),
             oldest_indexed_start_unix_nano: 20,
             last_indexed_start_unix_nano: 50,
             indexed_docs: 3,
@@ -1105,24 +1184,44 @@ mod tests {
             tenant_id: "t1".into(),
             model_id: "embed-a".into(),
             dim: 4,
+            scope: "canonical".into(),
             oldest_indexed_start_unix_nano: 10,
             last_indexed_start_unix_nano: 40,
             indexed_docs: 4,
             updated_unix_nano: 110,
         };
         store.semantic_watermark_upsert(&wm2).unwrap();
+        let wm_all = SemanticWatermark {
+            tenant_id: "t1".into(),
+            model_id: "embed-a".into(),
+            dim: 4,
+            scope: "all".into(),
+            oldest_indexed_start_unix_nano: 5,
+            last_indexed_start_unix_nano: 60,
+            indexed_docs: 10,
+            updated_unix_nano: 115,
+        };
+        store.semantic_watermark_upsert(&wm_all).unwrap();
         let got_wm = store
-            .semantic_watermark_get("t1", "embed-a", 4)
+            .semantic_watermark_get("t1", "embed-a", 4, "canonical")
             .unwrap()
             .unwrap();
         assert_eq!(got_wm.oldest_indexed_start_unix_nano, 10);
         assert_eq!(got_wm.last_indexed_start_unix_nano, 50);
         assert_eq!(got_wm.indexed_docs, 4);
+        assert_eq!(
+            store
+                .semantic_watermarks_list("t1", "embed-a", 4)
+                .unwrap()
+                .len(),
+            2
+        );
 
         let wm_exact = SemanticWatermark {
             tenant_id: "t1".into(),
             model_id: "embed-a".into(),
             dim: 4,
+            scope: "canonical".into(),
             oldest_indexed_start_unix_nano: 25,
             last_indexed_start_unix_nano: 45,
             indexed_docs: 2,
@@ -1130,23 +1229,41 @@ mod tests {
         };
         store.semantic_watermark_set(&wm_exact).unwrap();
         let got_exact = store
-            .semantic_watermark_get("t1", "embed-a", 4)
+            .semantic_watermark_get("t1", "embed-a", 4, "canonical")
             .unwrap()
             .unwrap();
         assert_eq!(got_exact.oldest_indexed_start_unix_nano, 25);
         assert_eq!(got_exact.last_indexed_start_unix_nano, 45);
         assert_eq!(got_exact.indexed_docs, 2);
 
-        store.semantic_watermark_delete("t1", "embed-a", 4).unwrap();
+        store
+            .semantic_watermark_delete("t1", "embed-a", 4, "canonical")
+            .unwrap();
         assert_eq!(
-            store.semantic_watermark_get("t1", "embed-a", 4).unwrap(),
+            store
+                .semantic_watermark_get("t1", "embed-a", 4, "canonical")
+                .unwrap(),
             None
         );
+        // "all" scope remains intact when only "canonical" is deleted.
+        assert!(store
+            .semantic_watermark_get("t1", "embed-a", 4, "all")
+            .unwrap()
+            .is_some());
+        store
+            .semantic_watermark_delete_all("t1", "embed-a", 4)
+            .unwrap();
+        assert!(store
+            .semantic_watermarks_list("t1", "embed-a", 4)
+            .unwrap()
+            .is_empty());
 
         store.semantic_watermark_upsert(&wm_exact).unwrap();
         store.semantic_shards_clear("t1").unwrap();
         assert_eq!(
-            store.semantic_watermark_get("t1", "embed-a", 4).unwrap(),
+            store
+                .semantic_watermark_get("t1", "embed-a", 4, "canonical")
+                .unwrap(),
             None
         );
     }

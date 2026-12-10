@@ -167,3 +167,80 @@ fn refuses_an_identity_that_cannot_open_the_reader() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open the export's reader"));
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn rejects_duplicate_raw_refs_counts_orphan_chunks_as_failed_and_redacts_json_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_reader = gently_raw::generate_device_identity();
+    let owner = OwnerKey::generate();
+    let enrollment = issue_workspace(
+        &owner,
+        &[owner_reader.to_public().to_string()],
+        "tenant-a",
+        4_000_000_000,
+    )
+    .unwrap();
+    let verified = VerifiedManifest::verify_at(&enrollment.manifest, &enrollment.trust, 0).unwrap();
+    let identity = identity_file(dir.path(), "reader.txt", &owner_reader);
+
+    // 1. Malformed JSON error must not echo input content.
+    let bad_out = Command::cargo_bin("gently")
+        .unwrap()
+        .args(["raw", "open", "--identity"])
+        .arg(&identity)
+        .write_stdin(b"SENSITIVE_PLAINTEXT_MARKER {not json")
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    assert!(!String::from_utf8_lossy(&bad_out.stderr).contains("SENSITIVE_PLAINTEXT_MARKER"));
+
+    // 2. Duplicate raw_ref rejected.
+    let obj = seal(
+        &verified,
+        context("tenant-a", "UserPromptSubmit"),
+        BTreeMap::from([("gently.prompt".to_owned(), "hello".to_owned())]),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let dup_req = json!({
+        "encrypted_identity": enrollment.encrypted_identity,
+        "manifest": enrollment.manifest,
+        "trust": enrollment.trust,
+        "objects": [obj.clone(), obj.clone()],
+    });
+    let dup_out = Command::cargo_bin("gently")
+        .unwrap()
+        .args(["raw", "open", "--identity"])
+        .arg(&identity)
+        .write_stdin(serde_json::to_vec(&dup_req).unwrap())
+        .output()
+        .unwrap();
+    assert!(!dup_out.status.success());
+    assert!(String::from_utf8_lossy(&dup_out.stderr).contains("duplicate raw_ref"));
+
+    // 3. Orphan chunk (only chunk_data, missing manifest) increments failed and does not emit chunk_data.
+    let orphan_chunk = seal(
+        &verified,
+        context("tenant-a", "PostToolUse"),
+        BTreeMap::from([("gently.chunk_data".to_owned(), "YQ==".to_owned())]),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let orphan_req = json!({
+        "encrypted_identity": enrollment.encrypted_identity,
+        "manifest": enrollment.manifest,
+        "trust": enrollment.trust,
+        "objects": [orphan_chunk],
+    });
+    let orphan_out = Command::cargo_bin("gently")
+        .unwrap()
+        .args(["raw", "open", "--identity"])
+        .arg(&identity)
+        .write_stdin(serde_json::to_vec(&orphan_req).unwrap())
+        .output()
+        .unwrap();
+    assert!(orphan_out.status.success());
+    let orphan_json: Value = serde_json::from_slice(&orphan_out.stdout).unwrap();
+    assert_eq!(orphan_json["values"].as_array().unwrap().len(), 0);
+    assert_eq!(orphan_json["failed"], 1);
+}

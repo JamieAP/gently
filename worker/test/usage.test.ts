@@ -376,8 +376,10 @@ describe("op=usage", () => {
 
   it("rejects invalid arguments with 400", async () => {
     for (const params of <Array<Record<string, string>>>[
-      { group_by: "price" }, { group_by: "model,model" }, { group_by: "model,harness,day,week,cwd" },
-      { order: "cost" }, { agent: "robot" }, { since: "yesterday" }, { until: "-1" },
+      { group_by: "price" }, { group_by: "toString" }, { group_by: "constructor" },
+      { group_by: "model,model" }, { group_by: "model,harness,day,week,cwd" },
+      { order: "cost" }, { order: "toString" }, { order: "__proto__" },
+      { agent: "robot" }, { since: "yesterday" }, { until: "-1" },
       { since: "99999999999999999999" }, { limit: "lots" },
     ]) {
       const response = await query({ op: "usage", ...params });
@@ -452,5 +454,30 @@ describe("usage query cost", () => {
     const backfill = await plan(
       "UPDATE spans SET name = name WHERE tenant_id IN (SELECT DISTINCT tenant_id FROM span_resources) AND name = 'model_request'", []);
     expect(backfill).toContain("SEARCH spans USING COVERING INDEX idx_spans_name_start (tenant_id=? AND name=?)");
+  });
+
+  it("projects model_request spans with empty attrs_json via LEFT JOIN", async () => {
+    const resp = await SELF.fetch("https://x/v1/traces?tenant_id=personal", {
+      method: "POST",
+      headers: { Authorization: BEARER, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        resourceSpans: [{
+          resource: { attributes: [{ key: "service.name", value: { stringValue: "gently" } }, { key: "gently.session_id", value: { stringValue: "empty-attrs-session" } }] },
+          scopeSpans: [{ spans: [{
+            traceId: "ee".repeat(16),
+            spanId: "ee00000000000001",
+            name: "model_request",
+            kind: 3,
+            startTimeUnixNano: at(0),
+            endTimeUnixNano: at(0),
+            attributes: [],
+          }] }],
+        }],
+      }),
+    });
+    expect(resp.status).toBe(200);
+    const projected = await env.DB.prepare("SELECT span_id, input_tokens, output_tokens FROM usage_calls WHERE span_id = 'ee00000000000001'")
+      .first<{ span_id: string; input_tokens: number; output_tokens: number }>();
+    expect(projected).toEqual({ span_id: "ee00000000000001", input_tokens: 0, output_tokens: 0 });
   });
 });

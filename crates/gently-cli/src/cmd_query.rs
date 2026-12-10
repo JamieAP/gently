@@ -67,19 +67,19 @@ pub fn traces(mut filters: TraceFilters, last: Option<String>, fmt: Format) -> R
         "errors",
     ]);
     for r in &rows {
+        let s = crate::terminal::sanitize_terminal_text;
         table.add_row(vec![
-            Cell::new(&r.trace_id),
-            Cell::new(r.session_id.as_deref().unwrap_or("-")),
-            Cell::new(r.harness.as_deref().unwrap_or("-")),
-            Cell::new(r.cwd.as_deref().unwrap_or("-")),
-            Cell::new(
-                r.last_activity
-                    .as_deref()
-                    .and_then(crate::explore::format_iso_utc)
-                    .or_else(|| r.last_activity.clone())
-                    .as_deref()
-                    .unwrap_or("-"),
-            ),
+            Cell::new(s(&r.trace_id)),
+            Cell::new(s(r.session_id.as_deref().unwrap_or("-"))),
+            Cell::new(s(r.harness.as_deref().unwrap_or("-"))),
+            Cell::new(s(r.cwd.as_deref().unwrap_or("-"))),
+            Cell::new(s(r
+                .last_activity
+                .as_deref()
+                .and_then(crate::explore::format_iso_utc)
+                .or_else(|| r.last_activity.clone())
+                .as_deref()
+                .unwrap_or("-"))),
             Cell::new(r.span_count),
             Cell::new(r.turn_count.map_or_else(|| "-".into(), |n| n.to_string())),
             Cell::new(r.error_count.unwrap_or(0)),
@@ -126,10 +126,11 @@ fn render_turns(rows: &[TurnSummary]) -> Table {
     ]);
     let count = |n: Option<i64>| n.map_or_else(|| "-".to_string(), |n| n.to_string());
     for t in rows {
+        let s = crate::terminal::sanitize_terminal_text;
         table.add_row(vec![
             Cell::new(count(t.ordinal)),
-            Cell::new(&t.turn_id),
-            Cell::new(t.start.as_deref().unwrap_or("-")),
+            Cell::new(s(&t.turn_id)),
+            Cell::new(s(t.start.as_deref().unwrap_or("-"))),
             Cell::new(duration_label(t.start.as_deref(), t.end.as_deref())),
             Cell::new(t.span_count),
             Cell::new(count(t.tool_count)),
@@ -245,15 +246,14 @@ pub fn spans(
     let mut table = Table::new();
     table.set_header(vec!["span_id", "name", "tool", "status", "start"]);
     for r in &rows {
+        let s = crate::terminal::sanitize_terminal_text;
         table.add_row(vec![
-            Cell::new(&r.span_id),
-            Cell::new(&r.name),
-            Cell::new(r.tool_name.as_deref().unwrap_or("-")),
+            Cell::new(s(&r.span_id)),
+            Cell::new(s(&r.name)),
+            Cell::new(s(r.tool_name.as_deref().unwrap_or("-"))),
             Cell::new(status_label(r.status)),
-            Cell::new(
-                crate::explore::format_iso_utc(&r.start_unix_nano)
-                    .unwrap_or_else(|| r.start_unix_nano.clone()),
-            ),
+            Cell::new(s(&crate::explore::format_iso_utc(&r.start_unix_nano)
+                .unwrap_or_else(|| r.start_unix_nano.clone()))),
         ]);
     }
     println!("{table}");
@@ -284,40 +284,7 @@ pub struct SearchCommand {
 }
 
 fn sanitize_table_cell(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{07}' {
-                            break;
-                        }
-                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if c == '\n' || c == '\r' || c == '\t' {
-            out.push(' ');
-        } else if !c.is_control() {
-            out.push(c);
-        }
-    }
-    out
+    crate::terminal::sanitize_terminal_text(input)
 }
 
 pub fn search(cmd: SearchCommand, fmt: Format) -> Result<()> {
@@ -674,8 +641,9 @@ pub fn stats(filters: StatsFilters, fmt: Format) -> Result<()> {
     let mut table = Table::new();
     table.set_header(vec!["tool", "spans", "errors", "avg_ms"]);
     for r in &rows {
+        let s = crate::terminal::sanitize_terminal_text;
         table.add_row(vec![
-            Cell::new(r.tool_name.as_deref().unwrap_or("-")),
+            Cell::new(s(r.tool_name.as_deref().unwrap_or("-"))),
             Cell::new(r.span_count),
             Cell::new(r.error_count.unwrap_or(0)),
             Cell::new(
@@ -777,7 +745,7 @@ pub fn whoami(pane: String, fmt: Format) -> Result<()> {
         }
         Format::Table => {
             if let Some(sid) = best.and_then(|r| r.session_id) {
-                println!("{sid}");
+                println!("{}", crate::terminal::sanitize_terminal_text(&sid));
             }
         }
     }
@@ -788,6 +756,8 @@ pub fn whoami(pane: String, fmt: Format) -> Result<()> {
 /// Each line: indent, span-id prefix, offset from the earliest start, name,
 /// status, duration and tool.
 fn render_tree(rows: &[SpanRow]) -> String {
+    use std::fmt::Write;
+    const MAX_TREE_DEPTH: usize = 64;
     // children keyed by parent span id; roots have no (or unknown) parent.
     let ids: std::collections::HashSet<&str> = rows.iter().map(|r| r.span_id.as_str()).collect();
     let mut children: HashMap<Option<&str>, Vec<&SpanRow>> = HashMap::new();
@@ -799,36 +769,83 @@ fn render_tree(rows: &[SpanRow]) -> String {
         .iter()
         .filter_map(|r| r.start_unix_nano.parse::<u128>().ok())
         .min();
-    struct Tree<'a> {
-        children: HashMap<Option<&'a str>, Vec<&'a SpanRow>>,
-        origin: Option<u128>,
+
+    let mut out = String::new();
+    let mut visited: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(rows.len());
+    enum Frame<'a> {
+        Node(&'a SpanRow, usize),
+        DepthCap(usize),
     }
-    fn walk(tree: &Tree, parent: Option<&str>, depth: usize, out: &mut String) {
-        use std::fmt::Write;
-        for r in tree.children.get(&parent).into_iter().flatten() {
-            let offset = match (tree.origin, r.start_unix_nano.parse::<u128>()) {
-                (Some(origin), Ok(start)) => format!("{:.1}ms", (start - origin) as f64 / 1e6),
-                _ => "-".into(),
-            };
-            let prefix: String = r.span_id.chars().take(8).collect();
-            let tool = r
-                .tool_name
-                .as_deref()
-                .map(|t| format!(" ({t})"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "{}{prefix} +{offset:>9} {} [{}] {}{tool}",
-                "  ".repeat(depth),
-                r.name,
-                status_label(r.status),
-                span_duration_ms(r),
-            );
-            walk(tree, Some(&r.span_id), depth + 1, out);
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    if let Some(roots) = children.get(&None) {
+        for r in roots.iter().rev() {
+            stack.push(Frame::Node(r, 0));
+        }
+    } else if !rows.is_empty() {
+        // Pure cycle with no external root: seed from the first row so cyclic spans are still visible.
+        stack.push(Frame::Node(&rows[0], 0));
+    }
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::DepthCap(depth) => {
+                let _ = writeln!(
+                    out,
+                    "{}... (max tree depth {MAX_TREE_DEPTH} reached)",
+                    "  ".repeat(depth)
+                );
+            }
+            Frame::Node(r, depth) => {
+                if !visited.insert(r.span_id.as_str()) {
+                    continue;
+                }
+                let offset = match (origin, r.start_unix_nano.parse::<u128>()) {
+                    (Some(origin), Ok(start)) if start >= origin => {
+                        format!("{:.1}ms", (start - origin) as f64 / 1e6)
+                    }
+                    _ => "-".into(),
+                };
+                let prefix = crate::terminal::sanitize_terminal_text(
+                    &r.span_id.chars().take(8).collect::<String>(),
+                );
+                let name = crate::terminal::sanitize_terminal_text(&r.name);
+                let tool = r
+                    .tool_name
+                    .as_deref()
+                    .map(|t| format!(" ({})", crate::terminal::sanitize_terminal_text(t)))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "{}{prefix} +{offset:>9} {name} [{}] {}{tool}",
+                    "  ".repeat(depth),
+                    status_label(r.status),
+                    span_duration_ms(r),
+                );
+                if let Some(kids) = children.get(&Some(r.span_id.as_str())) {
+                    if !kids.is_empty() {
+                        if depth + 1 >= MAX_TREE_DEPTH {
+                            stack.push(Frame::DepthCap(depth + 1));
+                        } else {
+                            for k in kids.iter().rev() {
+                                if !visited.contains(k.span_id.as_str()) {
+                                    stack.push(Frame::Node(k, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if stack.is_empty() {
+            for r in rows {
+                if !visited.contains(r.span_id.as_str()) {
+                    stack.push(Frame::Node(r, 0));
+                    break;
+                }
+            }
         }
     }
-    let mut out = String::new();
-    walk(&Tree { children, origin }, None, 0, &mut out);
     out
 }
 
@@ -932,5 +949,44 @@ mod tree_tests {
         assert!(text.contains("2.5ms"));
         let receipt_only = text.lines().find(|l| l.contains("receipt-only")).unwrap();
         assert!(receipt_only.matches(" - ").count() >= 3, "{receipt_only}");
+    }
+
+    #[test]
+    fn tree_handles_cycles_depth_limits_and_terminal_controls() {
+        let cyclic = [
+            span(
+                "1111111100000001",
+                Some("2222222200000002"),
+                "a\x1b[31m",
+                "1000000",
+                None,
+            ),
+            span(
+                "2222222200000002",
+                Some("1111111100000001"),
+                "b",
+                "2000000",
+                None,
+            ),
+        ];
+        let cyclic_out = render_tree(&cyclic);
+        assert!(cyclic_out.contains("11111111"));
+        assert!(cyclic_out.contains("22222222"));
+        assert!(!cyclic_out.contains('\x1b'));
+
+        let mut deep = Vec::new();
+        for i in 0..80usize {
+            let id = format!("d{i:015x}");
+            let parent = (i > 0).then(|| format!("d{:015x}", i - 1));
+            deep.push(span(
+                &id,
+                parent.as_deref(),
+                &format!("n{i}"),
+                "1000000",
+                None,
+            ));
+        }
+        let deep_out = render_tree(&deep);
+        assert!(deep_out.contains("max tree depth 64 reached"));
     }
 }

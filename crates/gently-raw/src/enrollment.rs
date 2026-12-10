@@ -12,18 +12,27 @@ pub struct WorkspaceEnrollment {
 }
 impl WorkspaceEnrollment {
     pub fn encode_private_handoff(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let mut bytes = Zeroizing::new(Vec::new());
+        let manifest_json = serde_json::to_vec(&self.manifest)
+            .map_err(|_| Error::Invalid("cannot encode enrollment"))?;
+        let trust_json = serde_json::to_vec(&self.trust)
+            .map_err(|_| Error::Invalid("cannot encode enrollment"))?;
+        let encrypted_b64 = STANDARD.encode(self.encrypted_identity.as_bytes());
+        let cap = manifest_json
+            .len()
+            .saturating_add(trust_json.len())
+            .saturating_add(encrypted_b64.len())
+            .saturating_add(self.identity_b64.len())
+            .saturating_add(128);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(cap));
         bytes.write_all(b"{\"manifest\":")?;
-        serde_json::to_writer(&mut *bytes, &self.manifest)
-            .map_err(|_| Error::Invalid("cannot encode enrollment"))?;
+        bytes.write_all(&manifest_json)?;
         bytes.write_all(b",\"trust\":")?;
-        serde_json::to_writer(&mut *bytes, &self.trust)
-            .map_err(|_| Error::Invalid("cannot encode enrollment"))?;
+        bytes.write_all(&trust_json)?;
         writeln!(
             bytes,
-            ",\"identity_b64\":\"{}\",\"encrypted_identity_b64\":\"{}\"}}",
+            ",\"encrypted_identity_b64\":\"{}\",\"identity_b64\":\"{}\"}}",
+            encrypted_b64,
             self.identity_b64.as_str(),
-            STANDARD.encode(self.encrypted_identity.as_bytes())
         )?;
         Ok(bytes)
     }

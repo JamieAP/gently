@@ -197,6 +197,8 @@ pub struct Rollout {
     compactions: HashSet<String>,
 }
 
+const MAX_ROLLOUT_RECORDS: usize = 200_000;
+
 impl Rollout {
     /// The thread, once the first `session_meta` has been seen.
     pub fn thread(&self) -> Option<&Thread> {
@@ -208,10 +210,15 @@ impl Rollout {
             Line::Meta(thread) if self.thread.is_none() => self.thread = Some(thread),
             Line::Meta(_) | Line::Other => {}
             Line::TurnContext(turn) => {
-                self.turns.insert(turn.turn_id.clone(), turn.clone());
+                if self.turns.len() < MAX_ROLLOUT_RECORDS {
+                    self.turns.insert(turn.turn_id.clone(), turn.clone());
+                }
                 self.last_turn = Some(turn);
             }
             Line::Record(record) => {
+                if self.records.len() >= MAX_ROLLOUT_RECORDS {
+                    return;
+                }
                 let turn = record
                     .turn_id
                     .as_ref()
@@ -221,7 +228,9 @@ impl Rollout {
                 self.records.push((record, turn));
             }
             Line::Compacted { response_id } => {
-                self.compactions.insert(response_id);
+                if self.compactions.len() < MAX_ROLLOUT_RECORDS {
+                    self.compactions.insert(response_id);
+                }
             }
         }
     }

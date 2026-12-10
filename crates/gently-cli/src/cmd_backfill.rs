@@ -140,7 +140,13 @@ pub fn run(options: Options) -> anyhow::Result<Outcome> {
         reports.push(Report::new(harness, stats, &plan));
     }
     let unreadable: usize = reports.iter().map(|r| r.files.unreadable).sum();
-    let queued: usize = reports.iter().map(|r| r.responses.to_record).sum();
+    let queued: usize = reports
+        .iter()
+        .map(|r| match options.dry_run {
+            true => r.responses.to_record,
+            false => r.responses.queued,
+        })
+        .sum();
     let outcome = match (unreadable, queued) {
         (0, 0) => Outcome::NothingToDo,
         (0, _) => Outcome::Done,
@@ -287,7 +293,16 @@ fn is_id(text: &str) -> bool {
 /// A subagent's type from the `.meta.json` beside its transcript.
 fn agent_type(transcript: &Path) -> Option<String> {
     let meta = transcript.with_extension("meta.json");
-    let text = std::fs::read(meta).ok()?;
+    let file = crate::local_raw::open_regular_owned_file(&meta).ok()?;
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_META_JSON_BYTES + 1),
+        &mut text,
+    )
+    .ok()?;
+    if text.len() as u64 > MAX_META_JSON_BYTES {
+        return None;
+    }
     let value: serde_json::Value = serde_json::from_slice(&text).ok()?;
     value
         .get("agentType")
@@ -333,6 +348,10 @@ impl Window {
 /// The longest line read: a transcript or rollout line beyond it (a pasted
 /// blob, a corrupt file without newlines) is skipped and counted, never held.
 const MAX_LINE: usize = 16 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES_PER_FILE: u64 = 512 * 1024 * 1024;
+const MAX_ZSTD_FRAMES_PER_FILE: usize = 4_096;
+const MAX_RECORDS_PER_FILE: usize = 200_000;
+const MAX_META_JSON_BYTES: u64 = 64 * 1024;
 
 /// Call `each` with every complete line of a plain or zstd file and the byte
 /// offset after it (in the decompressed stream). A last line without its
@@ -342,13 +361,33 @@ const MAX_LINE: usize = 16 * 1024 * 1024;
 fn for_each_line(
     path: &Path,
     max_line: usize,
+    each: impl FnMut(&[u8], u64) -> ControlFlow<()>,
+) -> std::io::Result<usize> {
+    for_each_line_bounded(
+        path,
+        max_line,
+        MAX_DECOMPRESSED_BYTES_PER_FILE,
+        MAX_ZSTD_FRAMES_PER_FILE,
+        MAX_RECORDS_PER_FILE,
+        each,
+    )
+}
+
+fn for_each_line_bounded(
+    path: &Path,
+    max_line: usize,
+    max_bytes: u64,
+    max_frames: usize,
+    max_records: usize,
     mut each: impl FnMut(&[u8], u64) -> ControlFlow<()>,
 ) -> std::io::Result<usize> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::local_raw::open_regular_owned_file(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let mut offset = 0u64;
     let mut line = Vec::new();
     let mut skipping = false;
     let mut skipped = 0;
+    let mut records = 0usize;
     let mut feed = |reader: &mut dyn BufRead| -> std::io::Result<ControlFlow<()>> {
         loop {
             let buf = reader.fill_buf()?;
@@ -359,15 +398,34 @@ fn for_each_line(
                 Some(at) => (at + 1, true),
                 None => (buf.len(), false),
             };
+            let next_offset = offset.checked_add(take as u64).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed stream offset overflow",
+                )
+            })?;
+            if next_offset > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "transcript or rollout exceeds decompressed size limit",
+                ));
+            }
             skipping = skipping || line.len() + take > max_line;
             match skipping {
                 true => line.clear(),
                 false => line.extend_from_slice(&buf[..take]),
             }
             reader.consume(take);
-            offset += take as u64;
+            offset = next_offset;
             if !complete {
                 continue;
+            }
+            records += 1;
+            if records > max_records {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "transcript or rollout exceeds record limit",
+                ));
             }
             let flow = match std::mem::replace(&mut skipping, false) {
                 true => {
@@ -384,8 +442,16 @@ fn for_each_line(
     };
     if path.extension().is_some_and(|ext| ext == "zst") {
         let mut source = BufReader::new(file);
+        let mut frames = 0usize;
         // A file may hold several frames; a line may span two.
         while !source.fill_buf()?.is_empty() {
+            frames += 1;
+            if frames > max_frames {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "zstd rollout exceeds maximum frame count",
+                ));
+            }
             let decoder = ruzstd::decoding::StreamingDecoder::new(&mut source)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
             if feed(&mut BufReader::new(decoder))?.is_break() {
@@ -475,7 +541,9 @@ fn read_transcript(
 ) -> std::io::Result<Vec<Candidate>> {
     let path_text = path.to_string_lossy().into_owned();
     let live = store.transcript_cursor(&path_text).ok().flatten();
-    let file_id = transcript_usage::file_id(&mut std::fs::File::open(path)?)?;
+    let file = crate::local_raw::open_regular_owned_file(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let file_id = transcript_usage::file_id(&mut { file })?;
     let live_offset = match &live {
         Some(c) if c.file_id.as_deref() == Some(file_id.as_str()) => c.offset,
         _ => 0,
@@ -1359,6 +1427,48 @@ mod tests {
         assert!(
             err.to_string().contains("Antigravity"),
             "expected clear Antigravity error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn meta_json_and_decompressed_stream_caps_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("agent-1.jsonl");
+        let meta = dir.path().join("agent-1.meta.json");
+        std::fs::write(&transcript, b"").unwrap();
+        std::fs::write(&meta, vec![b'a'; (MAX_META_JSON_BYTES as usize) + 1]).unwrap();
+        assert!(agent_type(&transcript).is_none());
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&meta).unwrap();
+            let target = dir.path().join("target.json");
+            std::fs::write(&target, br#"{"agentType":"Explore"}"#).unwrap();
+            std::os::unix::fs::symlink(&target, &meta).unwrap();
+            assert!(agent_type(&transcript).is_none());
+        }
+
+        let big = dir.path().join("big.jsonl");
+        std::fs::write(&big, "{\"a\":1}\n{\"b\":2}\n").unwrap();
+        assert!(for_each_line_bounded(
+            &big,
+            MAX_LINE,
+            10,
+            10,
+            10,
+            |_, _| ControlFlow::Continue(())
+        )
+        .is_err());
+        assert!(
+            for_each_line_bounded(
+                &big,
+                MAX_LINE,
+                1024,
+                10,
+                1,
+                |_, _| ControlFlow::Continue(())
+            )
+            .is_err()
         );
     }
 }

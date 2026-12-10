@@ -106,23 +106,22 @@ function buildPatternFilter(column: "tool_name" | "name", raw: string, bindings:
   return `(${parts.join(" OR ")})`;
 }
 
-function buildToolCategoryFilter(raw: string, bindings: (string | number)[]): string {
-  const categories = raw.split(",").map(c => c.trim().toLowerCase()).filter(Boolean);
+function buildToolCategoryFilter(raw: string): string {
+  const categories = [...new Set(raw.split(",").map(c => c.trim().toLowerCase()).filter(Boolean))];
   if (categories.length === 0 || categories.length > 8) {
     throw new ClientError(400, "Invalid tool_category");
   }
   const parts: string[] = [];
   for (const category of categories) {
-    const names = TOOL_CATEGORIES[category];
-    if (!names) {
+    if (!Object.hasOwn(TOOL_CATEGORIES, category)) {
       throw new ClientError(400, `Invalid tool_category: expected one of ${Object.keys(TOOL_CATEGORIES).join(", ")}`);
     }
+    const names = TOOL_CATEGORIES[category];
     if (category === "mcp") {
       parts.push("(LOWER(tool_name) LIKE 'mcp\\_%' ESCAPE '\\' OR LOWER(tool_name) = 'call_mcp_tool')");
     } else {
-      const placeholders = names.map(() => "?").join(", ");
-      parts.push(`LOWER(tool_name) IN (${placeholders})`);
-      for (const name of names) bindings.push(name.toLowerCase());
+      const literals = names.map(name => `'${name.toLowerCase()}'`).join(", ");
+      parts.push(`LOWER(tool_name) IN (${literals})`);
     }
   }
   return `(${parts.join(" OR ")})`;
@@ -325,7 +324,7 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
          ${pick("harness")},
          ${pick("tool_name")},
          ${pick("tool_use_id")},
-         turn_id = CASE WHEN ${newer} THEN COALESCE(excluded.turn_id, turn_id) ELSE turn_id END,
+         turn_id = CASE WHEN ${newer} THEN COALESCE(excluded.turn_id, turn_id) ELSE COALESCE(turn_id, excluded.turn_id) END,
          attrs_json = ${mergedAttrs},
          ${pick("resource_json")},
          ${pick("resource_id")},
@@ -601,7 +600,7 @@ export async function traces(
   const order = traceOrder(params.order);
 
   ctes.push(`grouped AS MATERIALIZED (
-     SELECT trace_id, session_id, harness,
+     SELECT trace_id, MAX(session_id) AS session_id, MAX(harness) AS harness,
             MIN(source_device_id) AS device_id,
             MIN(start_unix_nano) AS start,
             MAX(COALESCE(end_unix_nano, start_unix_nano)) AS last_activity,
@@ -922,8 +921,8 @@ interface TraceSlice { rows: SpanRow[]; more: boolean; generation: string }
 async function traceSlice(env: Env, tenantId: string, traceId: string, cursor: TraceCursor | null, budget: Budget, turnId: string | null): Promise<TraceSlice> {
   const state = env.DB.prepare(
     `SELECT CAST(COALESCE((SELECT generation FROM trace_generations WHERE tenant_id = ?1 AND trace_id = ?2), 0) AS TEXT) AS generation,
-            (SELECT start_unix_nano FROM spans WHERE tenant_id = ?1 AND trace_id = ?2 AND span_id = ?3) AS cursor_start`,
-  ).bind(tenantId, traceId, cursor?.span ?? null);
+            (SELECT start_unix_nano FROM spans WHERE tenant_id = ?1 AND trace_id = ?2 AND span_id = ?3 AND (?4 IS NULL OR turn_id = ?4)) AS cursor_start`,
+  ).bind(tenantId, traceId, cursor?.span ?? null, turnId);
   // ?7 exists only in the turn-scoped statement; D1 checks the binding count.
   const page = env.DB.prepare(tracePageSql(cursor !== null, turnId !== null))
     .bind(tenantId, traceId, cursor?.start ?? null, cursor?.span ?? null, budget.rows, budget.bytes, ...(turnId === null ? [] : [turnId]));
@@ -995,7 +994,7 @@ export async function spans(
     conditions.push(buildPatternFilter("tool_name", params.tool_name, bindings));
   }
   if (params.tool_category) {
-    conditions.push(buildToolCategoryFilter(params.tool_category, bindings));
+    conditions.push(buildToolCategoryFilter(params.tool_category));
   }
   if (params.turn_id) {
     conditions.push("turn_id = ?");
@@ -1236,9 +1235,7 @@ export async function searchMetadata(
     conditions.push(renumber(expr, sub));
   }
   if (params.tool_category) {
-    const sub: (string | number)[] = [];
-    const expr = buildToolCategoryFilter(params.tool_category, sub).replace(/\btool_name\b/g, "spans.tool_name");
-    conditions.push(renumber(expr, sub));
+    conditions.push(buildToolCategoryFilter(params.tool_category).replace(/\btool_name\b/g, "spans.tool_name"));
   }
   if (params.name) {
     const sub: (string | number)[] = [];

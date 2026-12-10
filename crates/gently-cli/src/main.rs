@@ -35,6 +35,7 @@ mod semantic;
 mod semantic_client;
 #[cfg(unix)]
 mod service_reminder;
+mod terminal;
 mod transcript_usage;
 mod usage_report;
 mod waterfall;

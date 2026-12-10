@@ -171,24 +171,27 @@ struct FileConfig {
     semantic_url: Option<String>,
 }
 
+fn resolve_state_dir_from(env_val: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    let state_dir = match env_val.filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => dirs::home_dir()
+            .context("cannot determine home directory")?
+            .join(".gently"),
+    };
+    if state_dir.is_absolute() {
+        Ok(state_dir)
+    } else {
+        Ok(std::env::current_dir()
+            .context("cannot resolve relative GENTLY_STATE_DIR")?
+            .join(state_dir))
+    }
+}
+
 impl Config {
     /// Load config from `<state_dir>/config.toml`, then apply env overrides for
     /// the essentials. `state_dir` is `$GENTLY_STATE_DIR` or `~/.gently`.
     pub fn load() -> Result<Self> {
-        let state_dir = match std::env::var_os("GENTLY_STATE_DIR") {
-            Some(d) => PathBuf::from(d),
-            None => dirs::home_dir()
-                .context("cannot determine home directory")?
-                .join(".gently"),
-        };
-
-        let state_dir = if state_dir.is_absolute() {
-            state_dir
-        } else {
-            std::env::current_dir()
-                .context("cannot resolve relative GENTLY_STATE_DIR")?
-                .join(state_dir)
-        };
+        let state_dir = resolve_state_dir_from(std::env::var_os("GENTLY_STATE_DIR"))?;
         gently_store::private_fs::ensure_private_dir(&state_dir)?;
         let file: FileConfig = {
             let path = state_dir.join("config.toml");
@@ -292,6 +295,10 @@ impl Config {
         anyhow::ensure!(
             (1..=3600).contains(&self.query_timeout_secs),
             "query_timeout_secs (or GENTLY_QUERY_TIMEOUT_SECS) must be between 1 and 3600"
+        );
+        anyhow::ensure!(
+            !(self.semantic_socket.is_some() && self.semantic_url.is_some()),
+            "set either semantic_socket or semantic_url, not both"
         );
         for (name, path) in [
             ("raw_manifest", self.raw_manifest.as_deref()),
@@ -477,5 +484,36 @@ mod tests {
             cfg.stale_export_warning_hours,
             DEFAULT_STALE_EXPORT_WARNING_HOURS
         );
+    }
+
+    #[test]
+    fn empty_state_dir_falls_back_to_home_and_semantic_transports_are_exclusive() {
+        let resolved = resolve_state_dir_from(Some(std::ffi::OsString::from(""))).unwrap();
+        assert_eq!(resolved, dirs::home_dir().unwrap().join(".gently"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            collector_url: String::new(),
+            token: String::new(),
+            read_token: String::new(),
+            state_dir: dir.path().to_path_buf(),
+            prefer_quic: false,
+            export_batch: 64,
+            export_timeout_secs: 5,
+            query_timeout_secs: 5,
+            stale_export_warning_hours: 0,
+            capture_raw_values: false,
+            capture_usage: false,
+            tenant_id: "personal".into(),
+            device_id: "local".into(),
+            sync_raw_values: false,
+            resolve_raw_values: false,
+            raw_manifest: None,
+            raw_trust: None,
+            raw_identity: None,
+            semantic_socket: Some(dir.path().join("semantic.sock")),
+            semantic_url: Some("http://127.0.0.1:8000".into()),
+        };
+        assert!(cfg.validate().is_err());
     }
 }

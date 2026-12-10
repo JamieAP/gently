@@ -1078,6 +1078,7 @@ impl QueryClient {
                 result => break result?,
             }
         };
+        validate_rows_public_attributes(&rows)?;
         self.resolve_raw_values(&mut rows, raw).await?;
         Ok(rows)
     }
@@ -1116,6 +1117,7 @@ impl QueryClient {
             page.rows.iter().all(|row| row.trace_id == trace_id),
             "collector returned a different trace"
         );
+        validate_rows_public_attributes(&page.rows)?;
         self.resolve_raw_values(&mut page.rows, raw).await?;
         Ok(page)
     }
@@ -1171,6 +1173,7 @@ impl QueryClient {
             p.push(("order", v.clone()));
         }
         let mut rows: Vec<SpanRow> = self.get(&p).await?;
+        validate_rows_public_attributes(&rows)?;
         self.resolve_raw_values(&mut rows, raw).await?;
         Ok(rows)
     }
@@ -1325,7 +1328,7 @@ impl QueryClient {
             }
         }
         let mut hydrated_bytes = 0usize;
-        let mut references = BTreeSet::new();
+        let mut references: BTreeMap<String, Option<(String, String, String)>> = BTreeMap::new();
         for row in rows.iter() {
             account_raw_query_bytes(
                 &mut hydrated_bytes,
@@ -1337,17 +1340,33 @@ impl QueryClient {
             )?;
             let row_refs = local_raw::row_references_for_fields(row, allowed_fields)?;
             if !row_refs.is_empty() {
+                let tenant_ok = row.resource_attr("gently.tenant_id").as_deref()
+                    == Some(self.tenant_id.as_str());
+                let device_id = row
+                    .resource_attr("gently.device_id")
+                    .filter(|s| !s.is_empty());
+                let session_id = row.session_id.as_deref().filter(|s| !s.is_empty());
+                let harness = row.harness.as_deref().filter(|s| !s.is_empty());
                 anyhow::ensure!(
-                    row.resource_attr("gently.tenant_id").as_deref()
-                        == Some(self.tenant_id.as_str())
-                        && row
-                            .resource_attr("gently.device_id")
-                            .is_some_and(|s| !s.is_empty())
-                        && row.session_id.as_deref().is_some_and(|s| !s.is_empty())
-                        && row.harness.as_deref().is_some_and(|s| !s.is_empty()),
+                    tenant_ok && device_id.is_some() && session_id.is_some() && harness.is_some(),
                     "row public context is incomplete or mismatched for raw resolution"
                 );
-                references.extend(row_refs);
+                let scope = (
+                    device_id.unwrap().to_string(),
+                    session_id.unwrap().to_string(),
+                    harness.unwrap().to_string(),
+                );
+                for reference in row_refs {
+                    match references.get_mut(&reference) {
+                        None => {
+                            references.insert(reference, Some(scope.clone()));
+                        }
+                        Some(existing) if existing.as_ref() != Some(&scope) => {
+                            *existing = None;
+                        }
+                        Some(_) => {}
+                    }
+                }
             }
         }
         anyhow::ensure!(
@@ -1357,12 +1376,18 @@ impl QueryClient {
         let mut fetched_bytes = hydrated_bytes;
         let mut payloads = BTreeMap::new();
         let rpc_timeout = self.timeout.max(Duration::from_secs(120));
-        for reference in references {
-            let payload_opt: Option<gently_raw::RawPayload> = crate::query_broker::query(
+        for (reference, scope) in references {
+            let mut params = vec![("op", "raw_resolve".into()), ("raw_ref", reference.clone())];
+            if let Some((device_id, session_id, harness)) = &scope {
+                params.push(("device_id", device_id.clone()));
+                params.push(("session_id", session_id.clone()));
+                params.push(("harness", harness.clone()));
+            }
+            let payload_opt = crate::query_broker::query_raw_payload(
                 path,
                 &self.broker_base,
                 &self.tenant_id,
-                &[("op", "raw_resolve".into()), ("raw_ref", reference.clone())],
+                &params,
                 rpc_timeout,
             )
             .await?;
@@ -1370,7 +1395,13 @@ impl QueryClient {
                 continue;
             };
             anyhow::ensure!(
-                payload.context.tenant_id == self.tenant_id && payload.context.raw_ref == reference,
+                payload.context.tenant_id == self.tenant_id
+                    && payload.context.raw_ref == reference
+                    && scope.as_ref().is_none_or(|(d, s, h)| {
+                        payload.context.device_id == *d
+                            && payload.context.session_id == *s
+                            && payload.context.harness == *h
+                    }),
                 "raw resolver returned a different namespace or reference"
             );
             if let Some(allowed) = allowed_fields {
@@ -1647,15 +1678,25 @@ impl QueryClient {
         }
         // Only cache remotely fetched ciphertext objects once every chunk
         // checksum, manifest context, and span binding has authenticated.
-        for entry in objects.values().flatten() {
-            if !entry.1 {
-                store.raw_object_cache(&entry.0)?;
+        let cache_res: Result<()> = (|| {
+            for entry in objects.values().flatten() {
+                if !entry.1 {
+                    store.raw_object_cache(&entry.0)?;
+                }
             }
-        }
-        for (object, from_store) in chunk_objects.values() {
-            if !from_store {
-                store.raw_object_cache(object)?;
+            for (object, from_store) in chunk_objects.values() {
+                if !from_store {
+                    store.raw_object_cache(object)?;
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = cache_res {
+            crate::explore::zeroize_rows(rows);
+            for (r, orig) in rows.iter_mut().zip(originals) {
+                r.attrs_json = orig;
+            }
+            return Err(err);
         }
         Ok(blob_plaintexts)
     }
@@ -1696,6 +1737,18 @@ const SAFE_REASONS: &[&str] = &[
     "exit",
     "shutdown",
 ];
+
+pub(crate) fn validate_rows_public_attributes(rows: &[SpanRow]) -> Result<()> {
+    for row in rows {
+        for blob in [row.attrs_json.as_deref(), row.resource_json.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            validate_public_attributes(blob)?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_public_attributes(blob: &str) -> Result<()> {
     use serde_json::Value;
@@ -2737,5 +2790,14 @@ mod raw_guard_tests {
             &**gently_raw::decrypt_bytes(&cipher2, &loaded2, 100).unwrap(),
             b"rotated"
         );
+    }
+
+    #[test]
+    fn validate_rows_public_attributes_rejects_raw_fields_in_metadata_rows() {
+        let mut r = row();
+        assert!(validate_rows_public_attributes(std::slice::from_ref(&r)).is_ok());
+        r.attrs_json =
+            Some(json!([{"key":"gently.prompt","value":{"stringValue":"leaked"}}]).to_string());
+        assert!(validate_rows_public_attributes(&[r]).is_err());
     }
 }

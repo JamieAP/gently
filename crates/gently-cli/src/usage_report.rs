@@ -272,7 +272,18 @@ pub enum UsageFailure {
 /// Validate dimensions and order before asking the collector.
 pub fn validate(filters: &UsageFilters, priced: bool) -> Result<(), UsageFailure> {
     let known = |d: &String| DIMENSIONS.iter().any(|(name, _)| name == d);
-    if filters.group_by.len() > 4 || !filters.group_by.iter().all(known) {
+    let has_duplicate = filters
+        .group_by
+        .iter()
+        .enumerate()
+        .any(|(i, dim)| filters.group_by[i + 1..].contains(dim));
+    let effective_dims = filters.group_by.len()
+        + usize::from(priced && !filters.group_by.iter().any(|d| d == "model"));
+    if has_duplicate
+        || filters.group_by.len() > 4
+        || effective_dims > 4
+        || !filters.group_by.iter().all(known)
+    {
         return Err(UsageFailure::Dimension);
     }
     match filters.order.as_deref() {
@@ -304,10 +315,21 @@ pub struct PriceTable {
 
 impl PriceTable {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
+        use std::io::Read;
+        const MAX_PRICE_TABLE_BYTES: usize = 256 * 1024;
+        let file = crate::local_raw::open_regular_owned_file(path)
             .with_context(|| format!("cannot read price table {}", path.display()))
             .context(UsageFailure::Prices)?;
-        Self::parse(&text)
+        let mut bytes = Vec::new();
+        file.take((MAX_PRICE_TABLE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("cannot read price table {}", path.display()))
+            .context(UsageFailure::Prices)?;
+        anyhow::ensure!(bytes.len() <= MAX_PRICE_TABLE_BYTES, UsageFailure::Prices);
+        let text = std::str::from_utf8(&bytes)
+            .with_context(|| format!("invalid UTF-8 in price table {}", path.display()))
+            .context(UsageFailure::Prices)?;
+        Self::parse(text)
             .with_context(|| format!("invalid price table {}", path.display()))
             .context(UsageFailure::Prices)
     }
@@ -348,14 +370,15 @@ impl PriceTable {
 /// The weighted cost of a set of calls of one model. Cache writes beyond
 /// the 5m/1h split (Codex reports no TTL) take the 5m rate.
 pub fn cost(metrics: &UsageMetrics, rates: &Rates) -> f64 {
-    let unsplit = metrics
-        .cache_write_tokens
-        .saturating_sub(metrics.cache_write_5m_tokens + metrics.cache_write_1h_tokens);
+    let split = metrics
+        .cache_write_5m_tokens
+        .saturating_add(metrics.cache_write_1h_tokens);
+    let unsplit = metrics.cache_write_tokens.saturating_sub(split);
     let weighted = [
         (metrics.input_tokens, rates.input),
         (metrics.cache_read_tokens, rates.cache_read),
         (
-            metrics.cache_write_5m_tokens + unsplit,
+            metrics.cache_write_5m_tokens.saturating_add(unsplit),
             rates.cache_write_5m,
         ),
         (metrics.cache_write_1h_tokens, rates.cache_write_1h),
@@ -363,9 +386,8 @@ pub fn cost(metrics: &UsageMetrics, rates: &Rates) -> f64 {
     ];
     weighted
         .iter()
-        .map(|(tokens, rate)| *tokens as f64 * rate)
-        .sum::<f64>()
-        / 1_000_000.0
+        .map(|(tokens, rate)| (*tokens as f64 / 1_000_000.0) * rate)
+        .sum()
 }
 
 /// The collector request a priced report needs: every row, split by model.
@@ -392,7 +414,7 @@ fn priced(metrics: UsageMetrics, rates: Option<&Rates>) -> UsageMetrics {
         None => UsageMetrics {
             estimated_usd: None,
             unpriced_calls: Some(metrics.calls),
-            unpriced_tokens: Some(metrics.prompt_tokens + metrics.output_tokens),
+            unpriced_tokens: Some(metrics.prompt_tokens.saturating_add(metrics.output_tokens)),
             ..metrics
         },
     }
@@ -608,21 +630,27 @@ pub fn key_columns(dimensions: &[String]) -> Vec<&'static str> {
 
 /// `7d`, `24h` or `90m` before `now`, as decimal Unix nanoseconds.
 pub fn since_last(window: &str, now_unix_nanos: u128) -> Result<String> {
-    let (count, unit) = window.split_at(window.len().saturating_sub(1));
+    anyhow::ensure!(
+        window.is_ascii() && window.len() >= 2,
+        "invalid window {window}; use e.g. 7d, 24h or 90m"
+    );
+    let (count, unit) = window.split_at(window.len() - 1);
     let count: u128 = count
         .parse()
         .ok()
         .filter(|n| *n > 0)
         .with_context(|| format!("invalid window {window}; use e.g. 7d, 24h or 90m"))?;
-    let seconds = match unit {
+    let seconds: u128 = match unit {
         "d" => 86_400,
         "h" => 3_600,
         "m" => 60,
         _ => anyhow::bail!("invalid window {window}; use e.g. 7d, 24h or 90m"),
     };
-    Ok(now_unix_nanos
-        .saturating_sub(count * seconds * 1_000_000_000)
-        .to_string())
+    let nanos = count
+        .checked_mul(seconds)
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .with_context(|| format!("invalid window {window}; use e.g. 7d, 24h or 90m"))?;
+    Ok(now_unix_nanos.saturating_sub(nanos).to_string())
 }
 
 /// A token count for a table cell: exact below 10k, then k / M / B.
@@ -669,8 +697,8 @@ pub fn render(report: &UsageReport) -> String {
             .iter()
             .map(|c| match group.keys.get(*c) {
                 None | Some(Value::Null) => "-".into(),
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => other.to_string(),
+                Some(Value::String(s)) => crate::terminal::sanitize_terminal_text(s),
+                Some(other) => crate::terminal::sanitize_terminal_text(&other.to_string()),
             })
             .collect();
         row.extend([
@@ -699,11 +727,16 @@ pub fn render(report: &UsageReport) -> String {
         let total = report.totals.estimated_usd.map_or("-".into(), usd);
         out.push_str(&format!("\nEstimated USD (configured prices): {total}"));
         if pricing.unpriced_calls > 0 {
+            let clean_models: Vec<String> = pricing
+                .unpriced_models
+                .iter()
+                .map(|m| crate::terminal::sanitize_terminal_text(m))
+                .collect();
             out.push_str(&format!(
                 "\n{} calls ({} tokens) of models without a configured price ({}): a group or total that includes them shows - instead of a partial figure.",
                 pricing.unpriced_calls,
                 compact(report.totals.unpriced_tokens.unwrap_or(0)),
-                pricing.unpriced_models.join(", ")
+                clean_models.join(", ")
             ));
         }
     }
@@ -1069,7 +1102,15 @@ mod tests {
             since_last("90m", 6_000_000_000_000).unwrap(),
             "600000000000"
         );
-        for bad in ["", "d", "0d", "7w", "-1d"] {
+        for bad in [
+            "",
+            "d",
+            "0d",
+            "7w",
+            "-1d",
+            "7é",
+            "9999999999999999999999999999999d",
+        ] {
             assert!(since_last(bad, 1).is_err(), "{bad}");
         }
         assert_eq!(
@@ -1081,5 +1122,70 @@ mod tests {
             ],
             ["9999", "12.3k", "4.56M", "1.23B"]
         );
+    }
+
+    #[test]
+    fn validate_rejects_duplicates_and_priced_dimension_overflow_and_price_table_enforces_bounds() {
+        let dup = UsageFilters {
+            group_by: vec!["day".into(), "day".into()],
+            ..Default::default()
+        };
+        assert_eq!(validate(&dup, false).unwrap_err(), UsageFailure::Dimension);
+
+        let four_no_model = UsageFilters {
+            group_by: vec![
+                "day".into(),
+                "harness".into(),
+                "session".into(),
+                "turn".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(validate(&four_no_model, false).is_ok());
+        assert_eq!(
+            validate(&four_no_model, true).unwrap_err(),
+            UsageFailure::Dimension
+        );
+
+        let four_with_model = UsageFilters {
+            group_by: vec![
+                "day".into(),
+                "model".into(),
+                "session".into(),
+                "turn".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(validate(&four_with_model, true).is_ok());
+
+        let m = UsageMetrics {
+            input_tokens: u64::MAX,
+            cache_write_5m_tokens: u64::MAX,
+            cache_write_1h_tokens: u64::MAX,
+            cache_write_tokens: 10,
+            ..Default::default()
+        };
+        let r = Rates {
+            input: 1.0,
+            cache_read: 0.0,
+            cache_write_5m: 1.0,
+            cache_write_1h: 0.0,
+            output: 0.0,
+        };
+        assert!(cost(&m, &r).is_finite());
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big-prices.json");
+        std::fs::write(&big, vec![b' '; 256 * 1024 + 1]).unwrap();
+        assert!(PriceTable::load(&big).is_err());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real-prices.json");
+            std::fs::write(&target, r#"{"usd_per_million_tokens":{}}"#).unwrap();
+            let link = dir.path().join("link-prices.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(PriceTable::load(&link).is_err());
+        }
     }
 }

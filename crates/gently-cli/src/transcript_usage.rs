@@ -80,7 +80,8 @@ pub fn read(
     limits: Limits,
     parent: &RequestParent,
 ) -> std::io::Result<Batch> {
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::local_raw::open_regular_owned_file(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let file_id = file_id(&mut file)?;
     let len = file.metadata()?.len();
     let start = match known_file {
@@ -240,6 +241,22 @@ fn token(value: &Value) -> Option<String> {
     ok.then(|| value.to_string())
 }
 
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// `YYYY-MM-DDTHH:MM:SS[.fraction]Z` as Unix nanoseconds.
 pub fn parse_utc_timestamp(text: &str) -> Option<u64> {
     let text = text.strip_suffix('Z')?;
@@ -249,19 +266,26 @@ pub fn parse_utc_timestamp(text: &str) -> Option<u64> {
     let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
     let mut clock = clock.splitn(3, ':').map(|part| part.parse::<i64>().ok());
     let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
+    if !(1970..=2554).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
         || fraction.len() > 9
         || !fraction.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
     let nanos: i64 = format!("{fraction:0<9}").parse().ok()?;
-    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
-    u64::try_from(seconds.checked_mul(1_000_000_000)? + nanos).ok()
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
+    let total_nanos = seconds.checked_mul(1_000_000_000)?.checked_add(nanos)?;
+    u64::try_from(total_nanos).ok()
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
@@ -421,6 +445,23 @@ mod tests {
             third + 1,
             "stops before the third distinct message"
         );
+    }
+
+    #[test]
+    fn timestamp_parser_rejects_out_of_range_and_negative_components() {
+        for bad in [
+            "1969-12-31T23:59:59Z",
+            "2600-01-01T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-01-01T-1:00:00Z",
+            "2026-01-01T00:-1:00Z",
+            "2026-01-01T00:00:-1Z",
+            "2026-01-01T24:00:00Z",
+        ] {
+            assert_eq!(parse_utc_timestamp(bad), None, "{bad}");
+        }
+        assert!(parse_utc_timestamp("2024-02-29T12:00:00Z").is_some());
     }
 
     #[test]

@@ -50,8 +50,14 @@ def private_collector_state(repo):
 def public_setup(gently, check=False):
     """Resolve public CLI configuration without supplying the credential."""
     config_env = dict(os.environ)
-    config_env.pop("GENTLY_TOKEN", None)
-    config_env.pop("GENTLY_READ_TOKEN", None)
+    for var in (
+        "GENTLY_TOKEN",
+        "GENTLY_READ_TOKEN",
+        "GENTLY_READER_IDENTITY",
+        "GENTLY_BROKER_IDENTITY",
+        "GENTLY_RAW_IDENTITY",
+    ):
+        config_env.pop(var, None)
     try:
         result = subprocess.run([gently, "config", "--json"], env=config_env,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10)
@@ -319,23 +325,24 @@ def main():
     node, gently, repo = args
     repo = Path(repo)
     private_collector_state(repo)
-    setup = public_setup(gently)
-    lock_fd = acquire_supervisor_lock(setup, replace=replace)
+    identity_fd = None
+    lock_fd = None
     children = []
     stopping = False
-
-    def stop(_signal, _frame):
-        nonlocal stopping
-        stopping = True
-
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-    if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, stop)
-    identity_fd = None
     try:
-        # Resolve the identity before any child inherits this environment.
+        # Resolve the identity before any child (including `gently config`) runs.
         identity_fd = identity_descriptor()
+        setup = public_setup(gently)
+        lock_fd = acquire_supervisor_lock(setup, replace=replace)
+
+        def stop(_signal, _frame):
+            nonlocal stopping
+            stopping = True
+
+        signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGTERM, stop)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, stop)
         environment = local_environment(setup)
         environment.pop("GENTLY_BROKER_IDENTITY", None)
         apply_schema(node, repo, environment, should_stop=lambda: stopping)
@@ -388,11 +395,12 @@ def main():
             except OSError:
                 pass
         stop_children(children)
-        try:
-            os.ftruncate(lock_fd, 0)
-        except OSError:
-            pass
-        os.close(lock_fd)
+        if lock_fd is not None:
+            try:
+                os.ftruncate(lock_fd, 0)
+            except OSError:
+                pass
+            os.close(lock_fd)
 
 
 if __name__ == "__main__":

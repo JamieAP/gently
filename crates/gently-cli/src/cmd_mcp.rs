@@ -651,12 +651,14 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                 str_arg(&args, "trace_id").as_deref(),
                 str_arg(&args, "session_id").as_deref(),
             ))?;
-            let rows = rt.block_on(client.trace(&trace_id, raw_arg(&args)))?;
-            if compact {
+            let mut rows = rt.block_on(client.trace(&trace_id, raw_arg(&args)))?;
+            let val = if compact {
                 Value::Array(rows.iter().map(crate::explore::compact_span).collect())
             } else {
-                serde_json::to_value(rows)?
-            }
+                serde_json::to_value(&rows)?
+            };
+            crate::explore::zeroize_rows(&mut rows);
+            val
         }
         "get_trace_page" => {
             let trace_id = rt.block_on(crate::explore::resolve_trace_id(
@@ -664,22 +666,24 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                 str_arg(&args, "trace_id").as_deref(),
                 str_arg(&args, "session_id").as_deref(),
             ))?;
-            let page = rt.block_on(client.trace_page(
+            let mut page = rt.block_on(client.trace_page(
                 &trace_id,
                 None,
                 str_arg(&args, "cursor").as_deref(),
                 limit_arg(&args),
                 raw_arg(&args),
             ))?;
-            if compact {
+            let val = if compact {
                 json!({
                     "rows": page.rows.iter().map(crate::explore::compact_span).collect::<Vec<_>>(),
                     "next_cursor": page.next_cursor,
                     "complete": page.complete,
                 })
             } else {
-                serde_json::to_value(page)?
-            }
+                serde_json::to_value(&page)?
+            };
+            crate::explore::zeroize_rows(&mut page.rows);
+            val
         }
         "get_turn" => {
             let trace_id = rt.block_on(crate::explore::resolve_trace_id(
@@ -693,22 +697,24 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                 str_arg(&args, "turn_id").as_deref(),
                 int_arg(&args, "ordinal"),
             ))?;
-            let page = rt.block_on(client.trace_page(
+            let mut page = rt.block_on(client.trace_page(
                 &trace_id,
                 Some(&turn_id),
                 str_arg(&args, "cursor").as_deref(),
                 limit_arg(&args),
                 raw_arg(&args),
             ))?;
-            if compact {
+            let val = if compact {
                 json!({
                     "rows": page.rows.iter().map(crate::explore::compact_span).collect::<Vec<_>>(),
                     "next_cursor": page.next_cursor,
                     "complete": page.complete,
                 })
             } else {
-                serde_json::to_value(page)?
-            }
+                serde_json::to_value(&page)?
+            };
+            crate::explore::zeroize_rows(&mut page.rows);
+            val
         }
         "list_turns" => {
             let trace_id = rt.block_on(crate::explore::resolve_trace_id(
@@ -779,11 +785,13 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                         keep
                     });
                 }
-                if compact {
+                let val = if compact {
                     Value::Array(rows.iter().map(crate::explore::compact_span).collect())
                 } else {
-                    serde_json::to_value(rows)?
-                }
+                    serde_json::to_value(&rows)?
+                };
+                crate::explore::zeroize_rows(&mut rows);
+                val
             }
         }
         "trace_stats" => {
@@ -1083,12 +1091,15 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
         }
         other => anyhow::bail!("unknown tool: {other}"),
     };
-    let payload = mcp_jq::apply(payload, jq.as_deref()).map_err(classify_jq_error)?;
+    let mut payload = mcp_jq::apply(payload, jq.as_deref()).map_err(classify_jq_error)?;
+    let text = bounded_text(&payload);
+    crate::local_raw::zeroize_json_value(&mut payload);
+    let text = text?;
 
     // MCP tool results return content blocks; embed compact JSON to maximize context efficiency.
     Ok(json!({
         "isError": false,
-        "content": [{"type": "text", "text": bounded_text(&payload)?}]
+        "content": [{"type": "text", "text": text}]
     }))
 }
 
@@ -1109,12 +1120,12 @@ async fn resolve_turn_selector(
 const MAX_TOOL_RESULT_BYTES: usize = 8 * 1024 * 1024;
 
 fn bounded_text(payload: &Value) -> Result<String> {
-    let text = serde_json::to_string(payload)?;
+    let mut text = zeroize::Zeroizing::new(serde_json::to_string(payload)?);
     anyhow::ensure!(
         text.len() <= MAX_TOOL_RESULT_BYTES,
         ToolFailure::ResultTooLarge(text.len())
     );
-    Ok(text)
+    Ok(std::mem::take(&mut *text))
 }
 
 fn str_arg(args: &Value, key: &str) -> Option<String> {
@@ -1150,7 +1161,7 @@ fn limit_arg(args: &Value) -> Option<u32> {
 const DEFAULT_USAGE_GROUPS: u32 = 20;
 
 fn usage_filters(args: &Value) -> Result<crate::usage_report::UsageFilters> {
-    let (since, until) = match args.get("last_days").and_then(Value::as_u64) {
+    let (since, until) = match u32_arg(args, "last_days") {
         Some(days) => {
             let now = crate::explore::now_unix_nanos();
             let since = Some(crate::usage_report::since_last(&format!("{days}d"), now)?);

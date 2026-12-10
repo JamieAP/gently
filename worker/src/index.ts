@@ -31,7 +31,7 @@ export default {
       if (!secureTransport(url)) return jsonResponse({ error: "HTTPS is required" }, 403);
       if (env.REQUIRE_RATE_LIMITS === "true" && (!env.AUTH_RATE_LIMITER || !env.INGEST_RATE_LIMITER || !env.READ_RATE_LIMITER))
         return jsonResponse({ error: "Admission service unavailable" }, 503);
-      const principal = authenticate(req, env.GENTLY_HOSTS, env.REQUIRE_CREDENTIAL_EXPIRY === "true");
+      const principal = await authenticate(req, env.GENTLY_HOSTS, env.REQUIRE_CREDENTIAL_EXPIRY === "true");
       if (!principal) {
         // Invalid credentials share an IP bucket; valid traffic bypasses this
         // bucket so an attacker behind the same NAT cannot block authentication.

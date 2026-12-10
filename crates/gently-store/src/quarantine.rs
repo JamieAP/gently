@@ -80,7 +80,10 @@ impl Store {
         )?;
         let rows = query
             .query_map(
-                rusqlite::params![after_id.max(0), limit.clamp(1, 1000) as i64],
+                rusqlite::params![
+                    after_id.max(0),
+                    i64::try_from(limit.clamp(1, 1000)).unwrap_or(1000)
+                ],
                 |r| {
                     Ok(QuarantineSummary {
                         id: r.get(0)?,

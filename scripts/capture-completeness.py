@@ -53,6 +53,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+import urllib.parse
 
 MARKER_EVENTS = {"PermissionRequest", "PermissionDenied"}
 ERROR_TYPES = ("permission_denied", "not_executed", "no_result")
@@ -291,7 +292,7 @@ def open_read_only(path):
     """Open path read-only, retrying immutable when a read-only open is refused."""
     if not Path(path).is_file():
         raise ReadFailure(f"{path} is not a readable file")
-    quoted = Path(path).resolve().as_posix()
+    quoted = urllib.parse.quote(Path(path).resolve().as_posix(), safe="/:")
     for mode, warning in (("mode=ro", None),
                           ("immutable=1", "warning: read-only open failed (WAL or locking); "
                                           "reading as immutable, so recent writes may be missed")):

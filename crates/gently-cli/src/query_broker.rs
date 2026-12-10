@@ -37,6 +37,7 @@ struct Request {
 /// Validate without following a symlink. A socket and its directory must be
 /// private and owned by the same user. Same-user processes share query access.
 pub fn validate_socket(path: &Path) -> Result<()> {
+    anyhow::ensure!(path.is_absolute(), "query socket path must be absolute");
     let metadata = std::fs::symlink_metadata(path)?;
     let parent = std::fs::symlink_metadata(path.parent().context("socket has no parent")?)?;
     anyhow::ensure!(
@@ -296,19 +297,40 @@ async fn forward(
             .iter()
             .filter(|(key, value)| key == "op" && matches!(value.as_str(), "raw" | "raw_resolve"))
             .count();
-        anyhow::ensure!(
-            request.params.len() == 2 && raw_ops == 1,
-            "unsupported raw query parameters"
-        );
-        let reference = request
-            .params
-            .iter()
-            .find(|(key, _)| key == "raw_ref")
-            .context("ciphertext query requires raw_ref")?;
-        if ops_raw_resolve(&request.params) {
+        anyhow::ensure!(raw_ops == 1, "unsupported raw query parameters");
+        let is_resolve = ops_raw_resolve(&request.params);
+        let mut reference: Option<&str> = None;
+        let mut expected_device: Option<&str> = None;
+        let mut expected_session: Option<&str> = None;
+        let mut expected_harness: Option<&str> = None;
+        for (key, value) in &request.params {
+            match key.as_str() {
+                "op" => {}
+                "raw_ref" if reference.is_none() => reference = Some(value.as_str()),
+                "device_id" if is_resolve && expected_device.is_none() => {
+                    expected_device = Some(value.as_str());
+                }
+                "session_id" if is_resolve && expected_session.is_none() => {
+                    expected_session = Some(value.as_str());
+                }
+                "harness" if is_resolve && expected_harness.is_none() => {
+                    expected_harness = Some(value.as_str());
+                }
+                _ => anyhow::bail!("unsupported raw query parameters"),
+            }
+        }
+        let reference = reference.context("ciphertext query requires raw_ref")?;
+        if is_resolve {
             let result = async {
-                let object = client.fetch_raw(&reference.1).await?;
-                resolve_raw(client, object, tenant, &reference.1, raw_identities).await
+                let object = client.fetch_raw(reference).await?;
+                let scope = ExpectedRawScope {
+                    tenant,
+                    raw_ref: reference,
+                    device: expected_device,
+                    session: expected_session,
+                    harness: expected_harness,
+                };
+                resolve_raw(client, object, scope, raw_identities).await
             }
             .await;
             // Audit every broker-mediated decryption attempt with the calling
@@ -320,7 +342,7 @@ async fn forward(
             );
             return result;
         }
-        let object = client.fetch_raw(&reference.1).await?;
+        let object = client.fetch_raw(reference).await?;
         return serde_json::to_value(object)
             .context("invalid ciphertext response")
             .map(ForwardReply::Json);
@@ -334,15 +356,27 @@ async fn forward(
     client.query(&params).await.map(ForwardReply::Json)
 }
 
+#[derive(Clone, Copy)]
+struct ExpectedRawScope<'a> {
+    tenant: &'a str,
+    raw_ref: &'a str,
+    device: Option<&'a str>,
+    session: Option<&'a str>,
+    harness: Option<&'a str>,
+}
+
 async fn resolve_raw_payload(
     client: &crate::collector::CollectorClient,
     object: gently_raw::RawObject,
-    expected_tenant: &str,
-    expected_ref: &str,
+    scope: ExpectedRawScope<'_>,
     raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
 ) -> Result<gently_raw::RawPayload> {
     anyhow::ensure!(
-        object.context.tenant_id == expected_tenant && object.context.raw_ref == expected_ref,
+        object.context.tenant_id == scope.tenant
+            && object.context.raw_ref == scope.raw_ref
+            && scope.device.is_none_or(|d| object.context.device_id == d)
+            && scope.session.is_none_or(|s| object.context.session_id == s)
+            && scope.harness.is_none_or(|h| object.context.harness == h),
         "ciphertext object namespace or reference mismatch"
     );
     let identities = raw_identities.context("raw reader is unavailable")?;
@@ -395,21 +429,13 @@ async fn resolve_raw_payload(
 async fn resolve_raw(
     client: &crate::collector::CollectorClient,
     object: Option<gently_raw::RawObject>,
-    expected_tenant: &str,
-    expected_ref: &str,
+    scope: ExpectedRawScope<'_>,
     raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
 ) -> Result<ForwardReply> {
     let Some(object) = object else {
         return Ok(ForwardReply::Json(Value::Null));
     };
-    let payload = resolve_raw_payload(
-        client,
-        object,
-        expected_tenant,
-        expected_ref,
-        raw_identities,
-    )
-    .await?;
+    let payload = resolve_raw_payload(client, object, scope, raw_identities).await?;
     #[derive(Serialize)]
     struct RawResultEnvelope<'a> {
         result: &'a gently_raw::RawPayload,
@@ -420,7 +446,7 @@ async fn resolve_raw(
     );
     drop(payload);
     anyhow::ensure!(
-        encoded.len() <= gently_raw::MAX_CHUNKED_BYTES,
+        encoded.len() <= gently_raw::MAX_CHUNKED_BYTES + 64,
         "raw resolution exceeds the 8 MiB response limit"
     );
     encoded.push(b'\n');
@@ -514,13 +540,45 @@ pub async fn query<T: for<'de> Deserialize<'de>>(
     relayed(response)
 }
 
-async fn exchange(
+/// Ask the watcher to decrypt a raw object, decoding directly from the
+/// zeroized response line without allocating an intermediate `Value`.
+pub async fn query_raw_payload(
     path: &Path,
     base: &str,
     tenant: &str,
     params: &[(&str, String)],
     timeout: Duration,
-) -> Result<Reply> {
+) -> Result<Option<gently_raw::RawPayload>> {
+    #[derive(Deserialize)]
+    struct RawReply {
+        #[serde(default)]
+        result: Option<Option<gently_raw::RawPayload>>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    let raw_line = exchange_raw(path, base, tenant, params, timeout)
+        .await
+        .context(QueryFailure::WatcherUnavailable)?;
+    let parsed: RawReply = serde_json::from_slice(&raw_line)
+        .map_err(|_| anyhow::anyhow!("invalid local query response"))
+        .context(QueryFailure::WatcherRelayed)?;
+    if let Some(error) = parsed.error {
+        return Err(relayed_error(&error));
+    }
+    match parsed.result {
+        Some(opt) => Ok(opt),
+        None => Err(anyhow::anyhow!("query response missing result"))
+            .context(QueryFailure::WatcherRelayed),
+    }
+}
+
+async fn exchange_raw(
+    path: &Path,
+    base: &str,
+    tenant: &str,
+    params: &[(&str, String)],
+    timeout: Duration,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     validate_socket(path)?;
     tokio::time::timeout(timeout, async {
         let mut stream = UnixStream::connect(path)
@@ -549,12 +607,22 @@ async fn exchange(
         );
         bytes.push(b'\n');
         stream.write_all(&bytes).await?;
-        let response =
-            crate::json_fidelity::parse_bytes(&read_line(&mut stream, MAX_RESPONSE).await?)?;
-        Reply::decode(response)
+        read_line(&mut stream, MAX_RESPONSE).await
     })
     .await
     .context("local query watcher timed out")?
+}
+
+async fn exchange(
+    path: &Path,
+    base: &str,
+    tenant: &str,
+    params: &[(&str, String)],
+    timeout: Duration,
+) -> Result<Reply> {
+    let raw_line = exchange_raw(path, base, tenant, params, timeout).await?;
+    let response = crate::json_fidelity::parse_bytes(&raw_line)?;
+    Reply::decode(response)
 }
 
 /// A well-formed watcher reply: the collector's result, or a relayed error.
@@ -576,18 +644,21 @@ impl Reply {
     }
 }
 
+fn relayed_error(error: &str) -> anyhow::Error {
+    match error {
+        "raw reader is unavailable" => QueryFailure::ReaderUnavailable.into(),
+        "raw reader could not resolve this object" | "raw reader could not resolve every chunk" => {
+            QueryFailure::RawDecrypt.into()
+        }
+        "raw event exceeds the 8 MiB resolution limit"
+        | "raw resolution exceeds the 8 MiB response limit" => QueryFailure::RawBudget.into(),
+        other => restored(other).context(QueryFailure::WatcherRelayed),
+    }
+}
+
 fn relayed<T: for<'de> Deserialize<'de>>(reply: Reply) -> Result<T> {
     match reply {
-        Reply::Error(error) => match error.as_str() {
-            "raw reader is unavailable" => Err(QueryFailure::ReaderUnavailable.into()),
-            "raw reader could not resolve this object"
-            | "raw reader could not resolve every chunk" => Err(QueryFailure::RawDecrypt.into()),
-            "raw event exceeds the 8 MiB resolution limit"
-            | "raw resolution exceeds the 8 MiB response limit" => {
-                Err(QueryFailure::RawBudget.into())
-            }
-            other => Err(restored(other).context(QueryFailure::WatcherRelayed)),
-        },
+        Reply::Error(error) => Err(relayed_error(&error)),
         Reply::Result(result) => serde_json::from_value(result)
             .map_err(|_| anyhow::anyhow!("invalid local query response"))
             .context(QueryFailure::WatcherRelayed),
@@ -780,6 +851,12 @@ mod relay_tests {
         let (_client, (server, _)) = tokio::try_join!(connect, accept).unwrap();
         let pid = server.peer_cred().unwrap().pid();
         assert_eq!(pid, Some(std::process::id() as libc::pid_t));
+    }
+
+    #[test]
+    fn validate_socket_rejects_relative_paths() {
+        assert!(validate_socket(Path::new("query.sock")).is_err());
+        assert!(validate_socket(Path::new("./tenants/personal/query.sock")).is_err());
     }
 }
 

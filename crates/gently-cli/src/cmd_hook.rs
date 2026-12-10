@@ -80,8 +80,8 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
         }
         return Err(error.into());
     }
-    if strict_capture && raw.len() as u64 > MAX_CAPTURE_ENVELOPE_BYTES {
-        store.capture_record(CaptureOutcome::Oversized, now_nanos())?;
+    if raw.len() as u64 > MAX_CAPTURE_ENVELOPE_BYTES {
+        let _ = store.capture_record(CaptureOutcome::Oversized, now_nanos());
         anyhow::bail!("capture envelope exceeds the 8 MiB limit");
     }
     let value = match crate::json_fidelity::parse(&raw) {

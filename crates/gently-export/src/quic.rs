@@ -13,6 +13,7 @@
 
 use crate::{ExportError, Transport};
 use std::sync::Once;
+use zeroize::Zeroizing;
 
 /// reqwest's HTTP/3 path uses rustls' no-bundled-provider variant, so a
 /// process-default [`CryptoProvider`](rustls::crypto::CryptoProvider) must exist
@@ -30,7 +31,7 @@ fn ensure_crypto_provider() {
 /// In-process HTTP/3 transport to the collector's `/v1/traces`.
 pub struct QuicTransport {
     endpoint: String,
-    token: String,
+    token: Zeroizing<String>,
     client: reqwest::Client,
 }
 
@@ -51,7 +52,7 @@ impl QuicTransport {
             .map_err(|_| ExportError::Unavailable("building HTTP/3 client failed".into()))?;
         Ok(Self {
             endpoint,
-            token: token.into(),
+            token: Zeroizing::new(token.into()),
             client,
         })
     }
@@ -59,11 +60,12 @@ impl QuicTransport {
 
 impl Transport for QuicTransport {
     async fn send(&self, body: Vec<u8>) -> Result<(), ExportError> {
+        let auth = crate::http2::build_bearer_header(self.token.as_str())?;
         let resp = self
             .client
             .post(&self.endpoint)
             .version(reqwest::Version::HTTP_3)
-            .bearer_auth(&self.token)
+            .header(reqwest::header::AUTHORIZATION, auth)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()

@@ -8,6 +8,7 @@
 //! reads health and quarantine counts without requiring a daemon.
 
 use crate::{QuarantineReason, Result, Store};
+use rusqlite::OptionalExtension;
 
 /// A snapshot of the exporter's last-known health.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -195,6 +196,7 @@ impl Store {
                     })
                 },
             )
+            .optional()?
             .unwrap_or_default();
         Ok(snap)
     }

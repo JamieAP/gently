@@ -38,7 +38,10 @@ struct PendingEnvelope {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
-    /// Collector unreachable, timed out, returned 5xx, or throttled the request.
+    /// Network, DNS, TLS, connect, or timeout failure before an HTTP response.
+    #[error("{0}")]
+    Transport(String),
+    /// Collector reached and returned 5xx, 408/429, or client build failure.
     /// Rows stay queued and retrying may succeed without changing credentials.
     #[error("{0}")]
     Unavailable(String),
@@ -88,6 +91,7 @@ pub async fn drain<T: Transport>(
     transport: &T,
     batch_size: usize,
 ) -> Result<usize, ExportError> {
+    let batch_size = batch_size.max(1);
     let mut delivered = 0usize;
     loop {
         let stored = store.outbox_take_batch(batch_size)?;
@@ -127,15 +131,15 @@ pub async fn drain<T: Transport>(
                 && slice.iter().map(|row| row.encoded_len).sum::<usize>() > MAX_BATCH_BYTES
             {
                 let mid = lo + (hi - lo) / 2;
-                stack.push((lo, mid));
                 stack.push((mid, hi));
+                stack.push((lo, mid));
                 continue;
             }
-            let (body, span_count) = coalesce(slice);
+            let (body, span_count) = coalesce(slice)?;
             if slice.len() > 1 && body.len() > MAX_BATCH_BYTES {
                 let mid = lo + (hi - lo) / 2;
-                stack.push((lo, mid));
                 stack.push((mid, hi));
+                stack.push((lo, mid));
                 continue;
             }
             match transport.send(body).await {
@@ -158,8 +162,8 @@ pub async fn drain<T: Transport>(
                 }
                 Err(ExportError::Rejected(_)) => {
                     let mid = lo + (hi - lo) / 2;
-                    stack.push((lo, mid));
                     stack.push((mid, hi));
+                    stack.push((lo, mid));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, pending = slice.len(), "export paused; rows remain queued");
@@ -183,13 +187,12 @@ pub async fn drain<T: Transport>(
 const VACUUM_PAGES_PER_DRAIN: u32 = 256;
 
 /// Merge parsed envelopes and count the actual spans in the serialized request.
-fn coalesce(batch: &[PendingEnvelope]) -> (Vec<u8>, usize) {
+fn coalesce(batch: &[PendingEnvelope]) -> Result<(Vec<u8>, usize), ExportError> {
     let merged = OtlpRequest::merge(batch.iter().map(|row| row.request.clone()).collect());
     let count = merged.span_count();
-    (
-        serde_json::to_vec(&merged).expect("OTLP request serializes"),
-        count,
-    )
+    let bytes = serde_json::to_vec(&merged)
+        .map_err(|_| ExportError::Unavailable("serializing OTLP request failed".into()))?;
+    Ok((bytes, count))
 }
 
 #[cfg(test)]
@@ -444,5 +447,50 @@ mod tests {
             Err(ExportError::Authentication(401))
         ));
         assert_eq!(store.outbox_len().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn drain_clamps_zero_batch_size_and_bisects_in_fifo_order() {
+        let (_directory, store) = store();
+        for key in ["k1", "k2", "poison", "k3"] {
+            enqueue_span(&store, key);
+        }
+
+        struct FifoRecorder {
+            delivered_names: std::sync::Mutex<Vec<String>>,
+        }
+        impl Transport for FifoRecorder {
+            async fn send(&self, body: Vec<u8>) -> Result<(), ExportError> {
+                let text = String::from_utf8_lossy(&body);
+                if text.contains("poison") {
+                    return Err(ExportError::Rejected(400));
+                }
+                let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let mut guard = self.delivered_names.lock().unwrap();
+                for rs in parsed["resourceSpans"].as_array().into_iter().flatten() {
+                    for ss in rs["scopeSpans"].as_array().into_iter().flatten() {
+                        for sp in ss["spans"].as_array().into_iter().flatten() {
+                            if let Some(name) = sp["name"].as_str() {
+                                guard.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let rec = FifoRecorder {
+            delivered_names: std::sync::Mutex::new(Vec::new()),
+        };
+        let delivered = drain(&store, &rec, 10).await.unwrap();
+        assert_eq!(delivered, 3);
+        assert_eq!(
+            rec.delivered_names.lock().unwrap().as_slice(),
+            ["k1", "k2", "k3"]
+        );
+
+        enqueue_span(&store, "zero-batch");
+        assert_eq!(drain(&store, &rec, 0).await.unwrap(), 1);
     }
 }

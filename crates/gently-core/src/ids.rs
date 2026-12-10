@@ -47,9 +47,9 @@ impl SpanId {
         hex(&self.0)
     }
 
-    /// Parse an 8-byte (16 hex char) span id. Returns `None` on malformed input.
+    /// Parse an 8-byte (16 ASCII hex char) span id. Returns `None` on malformed input.
     pub fn from_hex(s: &str) -> Option<Self> {
-        if s.len() != 16 {
+        if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let mut b = [0u8; 8];
@@ -90,5 +90,13 @@ mod tests {
         assert_eq!(tool.to_hex().len(), 16);
         assert_ne!(turn, tool);
         assert_eq!(SpanId::derive("sess", "turn:3"), turn);
+    }
+
+    #[test]
+    fn span_id_from_hex_rejects_multibyte_utf8_of_len_16_without_panic() {
+        let utf8_16_bytes = "é".repeat(8);
+        assert_eq!(utf8_16_bytes.len(), 16);
+        assert!(SpanId::from_hex(&utf8_16_bytes).is_none());
+        assert!(SpanId::from_hex("0123456789abcdef").is_some());
     }
 }

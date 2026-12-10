@@ -57,8 +57,10 @@ impl Store {
                (path, session_id, agent_id, agent_type, file_id, offset, updated_unix_nano)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET offset = excluded.offset,
+               session_id = COALESCE(NULLIF(excluded.session_id, ''), transcript_cursors.session_id),
+               agent_id = COALESCE(transcript_cursors.agent_id, excluded.agent_id),
                file_id = excluded.file_id, updated_unix_nano = excluded.updated_unix_nano,
-               agent_type = COALESCE(agent_type, excluded.agent_type)
+               agent_type = COALESCE(transcript_cursors.agent_type, excluded.agent_type)
              WHERE file_id IS NOT excluded.file_id OR offset < excluded.offset",
             rusqlite::params![
                 cursor.path,

@@ -7,33 +7,59 @@
 //! which protocol a particular deployment successfully uses.
 
 use crate::{ExportError, Transport};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const DEFAULT_QUIC_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Sends over `preferred` (QUIC) when present. An absent preferred transport or
-/// a retryable failure uses `fallback` (HTTP/2); non-retryable errors return
-/// directly. Generic over both transports so the logic is testable with mocks.
+/// a transport-layer QUIC failure falls back to `fallback` (HTTP/2) and cools
+/// down QUIC for a bounded window; HTTP-level errors (5xx/429/401/403/4xx) do
+/// not fall back across protocols.
 pub struct PreferQuic<P: Transport, F: Transport> {
     preferred: Option<P>,
     fallback: F,
+    cooldown: Duration,
+    blocked_until: Mutex<Option<Instant>>,
 }
 
 impl<P: Transport, F: Transport> PreferQuic<P, F> {
     /// `preferred` is `None` when no QUIC transport could be constructed.
     pub fn new(preferred: Option<P>, fallback: F) -> Self {
+        Self::with_cooldown(preferred, fallback, DEFAULT_QUIC_COOLDOWN)
+    }
+
+    fn with_cooldown(preferred: Option<P>, fallback: F, cooldown: Duration) -> Self {
         Self {
             preferred,
             fallback,
+            cooldown,
+            blocked_until: Mutex::new(None),
         }
+    }
+
+    fn quic_in_cooldown(&self) -> bool {
+        let guard = self.blocked_until.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn trip_cooldown(&self) {
+        let mut guard = self.blocked_until.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Instant::now() + self.cooldown);
     }
 }
 
 impl<P: Transport + Sync, F: Transport + Sync> Transport for PreferQuic<P, F> {
     async fn send(&self, body: Vec<u8>) -> Result<(), ExportError> {
         if let Some(preferred) = &self.preferred {
-            match preferred.send(body.clone()).await {
-                Ok(()) => return Ok(()),
-                Err(e) if !e.retryable() => return Err(e),
-                Err(e) => {
-                    tracing::warn!(error = %e, "QUIC send failed; falling back to HTTP/2");
+            if !self.quic_in_cooldown() {
+                match preferred.send(body.clone()).await {
+                    Ok(()) => return Ok(()),
+                    Err(ExportError::Transport(e)) => {
+                        self.trip_cooldown();
+                        tracing::warn!(error = %e, "QUIC transport failed; falling back to HTTP/2");
+                    }
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -48,13 +74,19 @@ mod tests {
 
     struct Recorder {
         calls: AtomicUsize,
-        ok: bool,
+        mode: ResultMode,
+    }
+    #[derive(Clone, Copy)]
+    enum ResultMode {
+        Ok,
+        TransportErr,
+        HttpUnavailable,
     }
     impl Recorder {
-        fn new(ok: bool) -> Self {
+        fn new(mode: ResultMode) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
-                ok,
+                mode,
             }
         }
         fn calls(&self) -> usize {
@@ -64,10 +96,10 @@ mod tests {
     impl Transport for Recorder {
         async fn send(&self, _body: Vec<u8>) -> Result<(), ExportError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.ok {
-                Ok(())
-            } else {
-                Err(ExportError::Unavailable("nope".into()))
+            match self.mode {
+                ResultMode::Ok => Ok(()),
+                ResultMode::TransportErr => Err(ExportError::Transport("quic unreachable".into())),
+                ResultMode::HttpUnavailable => Err(ExportError::Unavailable("HTTP 503".into())),
             }
         }
     }
@@ -83,43 +115,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authentication_failure_does_not_retry_over_fallback() {
-        let t = PreferQuic::new(
+    async fn authentication_and_http_unavailable_do_not_fall_back_to_http2() {
+        let auth = PreferQuic::new(
             Some(AuthFailure {
                 calls: AtomicUsize::new(0),
             }),
-            Recorder::new(true),
+            Recorder::new(ResultMode::Ok),
         );
         assert!(matches!(
-            t.send(vec![1, 2, 3]).await,
+            auth.send(vec![1, 2, 3]).await,
             Err(ExportError::Authentication(403))
         ));
-        assert_eq!(
-            t.preferred.as_ref().unwrap().calls.load(Ordering::SeqCst),
-            1
+        assert_eq!(auth.fallback.calls(), 0);
+
+        let unavail = PreferQuic::new(
+            Some(Recorder::new(ResultMode::HttpUnavailable)),
+            Recorder::new(ResultMode::Ok),
         );
-        assert_eq!(t.fallback.calls(), 0);
+        assert!(matches!(
+            unavail.send(vec![1, 2, 3]).await,
+            Err(ExportError::Unavailable(_))
+        ));
+        assert_eq!(unavail.preferred.as_ref().unwrap().calls(), 1);
+        assert_eq!(unavail.fallback.calls(), 0);
     }
 
     #[tokio::test]
     async fn prefers_quic_when_it_succeeds() {
-        let t = PreferQuic::new(Some(Recorder::new(true)), Recorder::new(true));
+        let t = PreferQuic::new(
+            Some(Recorder::new(ResultMode::Ok)),
+            Recorder::new(ResultMode::Ok),
+        );
         t.send(vec![1, 2, 3]).await.unwrap();
         assert_eq!(t.preferred.as_ref().unwrap().calls(), 1);
         assert_eq!(t.fallback.calls(), 0, "fallback untouched when QUIC works");
     }
 
     #[tokio::test]
-    async fn falls_back_to_http2_when_quic_fails() {
-        let t = PreferQuic::new(Some(Recorder::new(false)), Recorder::new(true));
+    async fn falls_back_to_http2_on_transport_error_with_cooldown() {
+        let t = PreferQuic::with_cooldown(
+            Some(Recorder::new(ResultMode::TransportErr)),
+            Recorder::new(ResultMode::Ok),
+            Duration::from_secs(60),
+        );
         t.send(vec![1, 2, 3]).await.unwrap();
-        assert_eq!(t.preferred.as_ref().unwrap().calls(), 1);
-        assert_eq!(t.fallback.calls(), 1, "fallback used after QUIC failure");
+        t.send(vec![4, 5, 6]).await.unwrap();
+        assert_eq!(
+            t.preferred.as_ref().unwrap().calls(),
+            1,
+            "second send skips QUIC during sticky cooldown"
+        );
+        assert_eq!(t.fallback.calls(), 2);
+
+        // Once cooldown has elapsed, QUIC is probed again.
+        let zero_cd = PreferQuic::with_cooldown(
+            Some(Recorder::new(ResultMode::TransportErr)),
+            Recorder::new(ResultMode::Ok),
+            Duration::ZERO,
+        );
+        zero_cd.send(vec![1]).await.unwrap();
+        zero_cd.send(vec![2]).await.unwrap();
+        assert_eq!(zero_cd.preferred.as_ref().unwrap().calls(), 2);
     }
 
     #[tokio::test]
     async fn uses_http2_directly_when_no_quic() {
-        let t: PreferQuic<Recorder, Recorder> = PreferQuic::new(None, Recorder::new(true));
+        let t: PreferQuic<Recorder, Recorder> =
+            PreferQuic::new(None, Recorder::new(ResultMode::Ok));
         t.send(vec![1, 2, 3]).await.unwrap();
         assert_eq!(t.fallback.calls(), 1);
     }

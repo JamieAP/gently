@@ -43,6 +43,8 @@ pub const MAX_BULK_INDEX_OBJECTS: usize = 25_000;
 pub const MAX_BULK_SESSION_REQUEST_BYTES: usize = se_plugin::MAX_BULK_SESSION_REQUEST_BYTES;
 /// Maximum complete raw event envelope accepted by chunked capture.
 pub const MAX_CHUNKED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_AGE_HEADER_BYTES: usize = 128 * 1024;
+const MAX_AGE_STANZAS: usize = 128;
 const RAW_CHUNK_BYTES: usize = 128 * 1024;
 const CHUNK_DATA_FIELD: &str = "gently.chunk_data";
 const CHUNK_MANIFEST_FIELD: &str = "gently.chunk_manifest";
@@ -300,13 +302,7 @@ impl RawObject {
         }
         validate_context(&self.context)?;
         let bytes = decode_ciphertext(&self.ciphertext_b64)?;
-        let decryptor = age::Decryptor::new(bytes.as_slice())
-            .map_err(|_| Error::Invalid("invalid age ciphertext header"))?;
-        if decryptor.is_scrypt() {
-            return Err(Error::Invalid(
-                "raw objects require enrolled public recipients",
-            ));
-        }
+        let _ = decryptor(&bytes)?;
         Ok(())
     }
 }
@@ -380,10 +376,7 @@ pub fn seal(
         ));
     }
     validate_payload(&payload)?;
-    let bytes = Zeroizing::new(
-        serde_json::to_vec(&payload)
-            .map_err(|_| Error::Invalid("raw payload cannot be encoded"))?,
-    );
+    let bytes = encode_payload_zeroizing(&payload)?;
     let recipients: Vec<String> = manifest
         .0
         .readers
@@ -421,10 +414,7 @@ pub fn seal_chunked(
         ));
     }
     validate_payload(&payload)?;
-    let serialized = Zeroizing::new(
-        serde_json::to_vec(&payload)
-            .map_err(|_| Error::Invalid("raw payload cannot be encoded"))?,
-    );
+    let serialized = encode_payload_zeroizing(&payload)?;
     if serialized.len() <= MAX_PLAINTEXT_BYTES {
         return Ok(vec![seal_payload(manifest, context, payload)?]);
     }
@@ -455,7 +445,11 @@ pub fn seal_chunked(
             ..context.clone()
         };
         let chunk_fields = BTreeMap::from([(CHUNK_DATA_FIELD.to_owned(), STANDARD.encode(bytes))]);
-        let chunk_bindings = BTreeMap::from([(CHUNK_DATA_FIELD.to_owned(), span_ids.clone())]);
+        let chunk_bindings = if span_ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(CHUNK_DATA_FIELD.to_owned(), span_ids.clone())])
+        };
         objects.push(seal(manifest, chunk_context, chunk_fields, chunk_bindings)?);
         descriptors.push(RawChunkDescriptor {
             index,
@@ -475,7 +469,11 @@ pub fn seal_chunked(
         serde_json::to_string(&chunk_manifest)
             .map_err(|_| Error::Invalid("raw chunk manifest cannot be encoded"))?,
     )]);
-    let manifest_bindings = BTreeMap::from([(CHUNK_MANIFEST_FIELD.to_owned(), span_ids)]);
+    let manifest_bindings = if span_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(CHUNK_MANIFEST_FIELD.to_owned(), span_ids)])
+    };
     objects.push(seal(manifest, context, manifest_fields, manifest_bindings)?);
     Ok(objects)
 }
@@ -496,10 +494,7 @@ fn seal_payload(
             "recipient manifest expired; enroll refreshed policy locally",
         ));
     }
-    let bytes = Zeroizing::new(
-        serde_json::to_vec(&payload)
-            .map_err(|_| Error::Invalid("raw payload cannot be encoded"))?,
-    );
+    let bytes = encode_payload_zeroizing(&payload)?;
     let recipients: Vec<String> = manifest
         .0
         .readers
@@ -513,6 +508,60 @@ fn seal_payload(
     };
     object.validate()?;
     Ok(object)
+}
+
+fn json_escaped_extra(s: &str) -> usize {
+    s.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
+            0..=0x1f => 5,
+            _ => 0,
+        })
+        .sum()
+}
+
+fn encode_payload_zeroizing(payload: &RawPayload) -> Result<Zeroizing<Vec<u8>>> {
+    let field_bytes: usize = payload
+        .fields
+        .iter()
+        .map(|(k, v)| {
+            k.len()
+                .saturating_add(v.len())
+                .saturating_add(json_escaped_extra(v))
+                .saturating_add(16)
+        })
+        .sum();
+    let binding_bytes: usize = payload
+        .bindings
+        .iter()
+        .map(|(k, spans)| {
+            k.len()
+                .saturating_add(
+                    spans
+                        .iter()
+                        .map(|s| s.len().saturating_add(4))
+                        .sum::<usize>(),
+                )
+                .saturating_add(16)
+        })
+        .sum();
+    let context_bytes = payload
+        .context
+        .tenant_id
+        .len()
+        .saturating_add(payload.context.device_id.len())
+        .saturating_add(payload.context.session_id.len())
+        .saturating_add(payload.context.harness.len())
+        .saturating_add(payload.context.event.len())
+        .saturating_add(256);
+    let cap = field_bytes
+        .saturating_add(binding_bytes)
+        .saturating_add(context_bytes)
+        .saturating_add(512);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(cap));
+    serde_json::to_writer(&mut *bytes, payload)
+        .map_err(|_| Error::Invalid("raw payload cannot be encoded"))?;
+    Ok(bytes)
 }
 
 /// Return the authenticated chunk descriptors from a decrypted manifest
@@ -534,6 +583,9 @@ pub fn assemble_chunked(
     manifest_payload: &RawPayload,
     chunks: &[RawPayload],
 ) -> Result<RawPayload> {
+    if manifest_payload.fields.len() != 1 {
+        return Err(Error::Invalid("raw chunk manifest has unexpected fields"));
+    }
     let manifest =
         chunk_manifest(manifest_payload)?.ok_or(Error::Invalid("raw chunk manifest is missing"))?;
     if chunks.len() != manifest.chunks.len() {
@@ -541,7 +593,8 @@ pub fn assemble_chunked(
     }
     let mut output = Zeroizing::new(Vec::with_capacity(manifest.total_bytes));
     for (descriptor, payload) in manifest.chunks.iter().zip(chunks) {
-        if payload.context.tenant_id != manifest_payload.context.tenant_id
+        if payload.fields.len() != 1
+            || payload.context.tenant_id != manifest_payload.context.tenant_id
             || payload.context.device_id != manifest_payload.context.device_id
             || payload.context.key_epoch != manifest_payload.context.key_epoch
             || payload.context.session_id != manifest_payload.context.session_id
@@ -716,17 +769,13 @@ pub fn open_all_with_extra_blobs(
     if total > MAX_BATCH_OBJECTS {
         return Err(Error::Oversized("raw decryption batch"));
     }
-    for object in objects {
-        object.validate()?;
-        validate_context(&object.context)?;
-    }
+    let decoded_objects: Vec<Vec<u8>> = objects
+        .iter()
+        .map(|object| validate_and_decode_object(object))
+        .collect::<Result<Vec<_>>>()?;
     for blob in extra_blobs {
         validate_sealed_blob_ciphertext(blob)?;
     }
-    let decoded_objects: Vec<Vec<u8>> = objects
-        .iter()
-        .map(|object| decode_ciphertext(&object.ciphertext_b64))
-        .collect::<Result<Vec<_>>>()?;
     let mut items: Vec<(&[u8], usize)> = Vec::with_capacity(total);
     for bytes in &decoded_objects {
         items.push((bytes.as_slice(), MAX_PLAINTEXT_BYTES));
@@ -1004,9 +1053,42 @@ pub fn open_with_bulk_key(
     authenticated_payload(&plaintext, &object.context)
 }
 
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Fast linear pre-check for binary age headers before invoking `age::Decryptor`.
+/// Bounds total header length to `MAX_AGE_HEADER_BYTES` (128 KiB) and stanza
+/// count to `MAX_AGE_STANZAS` (128) so maliciously long headers cannot trigger
+/// `Header::read`'s quadratic rescan.
+pub fn validate_age_header_bounds(bytes: &[u8]) -> Result<()> {
+    const V1_PREFIX: &[u8] = b"age-encryption.org/v1\n";
+    if !bytes.starts_with(V1_PREFIX) {
+        return Err(Error::Invalid("invalid age ciphertext header"));
+    }
+    let header_window = &bytes[..bytes.len().min(MAX_AGE_HEADER_BYTES)];
+    // V1_PREFIX ends in `\n` at index `V1_PREFIX.len() - 1`.
+    let start = V1_PREFIX.len() - 1;
+    let footer_rel = find_subslice(&header_window[start..], b"\n--- ")
+        .ok_or(Error::Invalid("invalid or oversized age ciphertext header"))?;
+    let footer_line_start = start + footer_rel + 1;
+    let footer_end_rel = header_window[footer_line_start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or(Error::Invalid("invalid or oversized age ciphertext header"))?;
+    let _footer_line_end = footer_line_start + footer_end_rel;
+    let stanzas_region = &header_window[start..footer_line_start];
+    let stanza_count = stanzas_region.windows(4).filter(|w| *w == b"\n-> ").count();
+    if stanza_count == 0 || stanza_count > MAX_AGE_STANZAS {
+        return Err(Error::Invalid("invalid age recipient stanza count"));
+    }
+    Ok(())
+}
+
 fn decryptor(bytes: &[u8]) -> Result<age::Decryptor<&[u8]>> {
+    validate_age_header_bounds(bytes)?;
     let decryptor =
-        age::Decryptor::new(bytes).map_err(|_| Error::Crypto("invalid age ciphertext"))?;
+        age::Decryptor::new_buffered(bytes).map_err(|_| Error::Crypto("invalid age ciphertext"))?;
     if decryptor.is_scrypt() {
         return Err(Error::Invalid(
             "encrypted data requires enrolled public recipients",
@@ -1128,12 +1210,65 @@ pub fn generate_encrypted_identity(passphrase: &str) -> Result<(String, Vec<u8>)
     Ok((recipient, encrypted))
 }
 
+fn open_regular_identity_file(path: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
+
+        let path_cstr = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| Error::Invalid("reader identity path is invalid"))?;
+        let fd = unsafe {
+            libc::open(
+                path_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(Error::Invalid("reader identity must be a regular file"));
+        }
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(Error::Invalid(
+                "reader identity must be owned by the current user",
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(Error::Invalid(
+                "reader identity permissions must not allow group or other access",
+            ));
+        }
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        if (flags & libc::O_NONBLOCK) != 0
+            && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path).map_err(Into::into)
+    }
+}
+
 fn load_identities_with_callbacks<C: age::Callbacks>(
     path: &Path,
     callbacks: C,
 ) -> Result<ReaderIdentities> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    std::fs::File::open(path)?
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_IDENTITY_BYTES + 1));
+    open_regular_identity_file(path)?
         .take(MAX_IDENTITY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     load_identities_bytes(bytes, callbacks, path.to_str())
@@ -1143,7 +1278,7 @@ fn load_identities_from_reader_with_callbacks<C: age::Callbacks>(
     reader: impl Read,
     callbacks: C,
 ) -> Result<ReaderIdentities> {
-    let mut bytes = Zeroizing::new(Vec::new());
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_IDENTITY_BYTES + 1));
     reader
         .take(MAX_IDENTITY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -1158,11 +1293,20 @@ fn load_identities_bytes<C: age::Callbacks>(
     if bytes.len() > MAX_IDENTITY_BYTES {
         return Err(Error::Oversized("reader identity"));
     }
-    let file = if bytes.starts_with(b"age-encryption.org/v1\n")
-        || bytes.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
-    {
+    let file = if bytes.starts_with(b"age-encryption.org/v1\n") {
+        validate_age_header_bounds(&bytes)?;
+        let decryptor = age::Decryptor::new_buffered(bytes.as_slice())
+            .map_err(|_| Error::Crypto("invalid encrypted reader identity"))?;
+        let encrypted = age::encrypted::EncryptedIdentity::new(decryptor, callbacks, Some(22))
+            .ok_or(Error::Invalid(
+                "encrypted reader identity must use a passphrase",
+            ))?;
+        encrypted
+            .decrypt(label)
+            .map_err(|_| Error::Crypto("could not unlock reader identity"))?
+    } else if bytes.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----") {
         let reader = age::armor::ArmoredReader::new(bytes.as_slice());
-        let decryptor = age::Decryptor::new(reader)
+        let decryptor = age::Decryptor::new_buffered(reader)
             .map_err(|_| Error::Crypto("invalid encrypted reader identity"))?;
         let encrypted = age::encrypted::EncryptedIdentity::new(decryptor, callbacks, Some(22))
             .ok_or(Error::Invalid(
@@ -1429,11 +1573,13 @@ fn decode_ciphertext(ciphertext_b64: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn validate_sealed_blob_ciphertext(bytes: &[u8]) -> Result<()> {
+/// Validate that `bytes` is a bounded binary age ciphertext sealed to native
+/// public recipients (not scrypt), without triggering quadratic header rescans.
+pub fn validate_sealed_blob_ciphertext(bytes: &[u8]) -> Result<()> {
     if bytes.len() > MAX_SEALED_BLOB_CIPHERTEXT_BYTES {
         return Err(Error::Oversized("sealed blob ciphertext"));
     }
-    if bytes.len() < 64 || !bytes.starts_with(b"age-encryption.org/v1\n") {
+    if bytes.len() < 64 {
         return Err(Error::Invalid("invalid bounded age ciphertext"));
     }
     decryptor(bytes)?;

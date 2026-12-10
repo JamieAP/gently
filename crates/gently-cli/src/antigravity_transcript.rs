@@ -7,7 +7,6 @@
 
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
@@ -41,7 +40,7 @@ fn read_tail_records(path: &Path, max_bytes: u64) -> Option<Vec<TranscriptRecord
     if !validate_jsonl_path(path) {
         return None;
     }
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::local_raw::open_regular_owned_file(path).ok()?;
     let len = file.metadata().ok()?.len();
     let seek_pos = len.saturating_sub(max_bytes);
     file.seek(SeekFrom::Start(seek_pos)).ok()?;
@@ -63,10 +62,11 @@ fn read_tail_records(path: &Path, max_bytes: u64) -> Option<Vec<TranscriptRecord
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(mut val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let Some(typ) = val.get("type").and_then(Value::as_str) else {
+        let Some(typ) = val.get("type").and_then(Value::as_str).map(str::to_owned) else {
+            crate::local_raw::zeroize_json_value(&mut val);
             continue;
         };
         let step_index = val.get("step_index").and_then(Value::as_u64);
@@ -79,8 +79,9 @@ fn read_tail_records(path: &Path, max_bytes: u64) -> Option<Vec<TranscriptRecord
             .get("truncated_fields")
             .and_then(Value::as_array)
             .is_some_and(|arr| arr.iter().any(|f| f.as_str() == Some("content")));
+        crate::local_raw::zeroize_json_value(&mut val);
         out.push(TranscriptRecord {
-            typ: typ.to_string(),
+            typ,
             step_index,
             content: Zeroizing::new(content),
             truncated_content,

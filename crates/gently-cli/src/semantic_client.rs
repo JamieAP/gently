@@ -381,55 +381,55 @@ impl SemanticClient {
                 if !status.is_success() {
                     return Err(map_http_status_err(status, &raw_bytes));
                 }
-                let json_resp: Value = serde_json::from_slice(&raw_bytes)
+                #[derive(Deserialize)]
+                struct HttpEmbedItem {
+                    index: usize,
+                    embedding: Vec<f32>,
+                }
+                impl Drop for HttpEmbedItem {
+                    fn drop(&mut self) {
+                        self.embedding.zeroize();
+                    }
+                }
+                #[derive(Deserialize)]
+                struct HttpEmbedResp {
+                    #[serde(default)]
+                    model: Option<String>,
+                    data: Vec<HttpEmbedItem>,
+                }
+                let mut parsed: HttpEmbedResp = serde_json::from_slice(&raw_bytes)
                     .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
                 let model_id = normalize_http_embed_model(
-                    json_resp
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("qwen3-embed-0.6b"),
+                    parsed.model.as_deref().unwrap_or("qwen3-embed-0.6b"),
                 );
-                let data = json_resp
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .context("missing embeddings data array")?;
-                ensure!(data.len() == texts.len(), "embed batch size mismatch");
-                let mut vectors = vec![Vec::new(); texts.len()];
+                ensure!(
+                    parsed.data.len() == texts.len(),
+                    "embed batch size mismatch"
+                );
+                let mut vectors_guard = EmbeddingVecsGuard(vec![Vec::new(); texts.len()]);
                 let mut seen = vec![false; texts.len()];
-                for item in data {
-                    let idx_u64 = item
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .context("missing embedding index")?;
-                    let idx = usize::try_from(idx_u64).context("embedding index overflow")?;
+                for item in &mut parsed.data {
+                    let idx = item.index;
                     ensure!(
                         idx < texts.len() && !seen[idx],
                         "invalid or duplicate embedding index"
                     );
                     seen[idx] = true;
-                    let raw = item
-                        .get("embedding")
-                        .and_then(Value::as_array)
-                        .context("missing embedding array")?;
-                    let vec: Vec<f32> = raw
-                        .iter()
-                        .map(|v| {
-                            let f = v.as_f64().context("invalid float")? as f32;
-                            ensure!(f.is_finite(), "non-finite embedding element");
-                            Ok(f)
-                        })
-                        .collect::<Result<_>>()?;
-                    vectors[idx] = vec;
+                    ensure!(
+                        item.embedding.iter().all(|f| f.is_finite()),
+                        "non-finite embedding element"
+                    );
+                    vectors_guard.0[idx] = std::mem::take(&mut item.embedding);
                 }
-                let dim = vectors[0].len();
+                let dim = vectors_guard.0[0].len();
                 ensure!(
-                    dim > 0 && vectors.iter().all(|v| v.len() == dim),
+                    dim > 0 && vectors_guard.0.iter().all(|v| v.len() == dim),
                     "inconsistent embedding dimensions"
                 );
                 Ok(EmbedResponse {
                     model_id,
                     dim,
-                    vectors,
+                    vectors: std::mem::take(&mut vectors_guard.0),
                 })
             }
         }
@@ -581,15 +581,31 @@ impl SemanticClient {
         .await
         .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerUnavailable))?
         .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerUnavailable))?;
+        let cred = stream
+            .peer_cred()
+            .map_err(|_| anyhow::Error::new(SemanticFailure::UnsafeSocket))?;
+        if cred.uid() != unsafe { libc::geteuid() } {
+            return Err(anyhow::Error::new(SemanticFailure::UnsafeSocket));
+        }
 
         tokio::time::timeout(SEMANTIC_TIMEOUT, async {
-            stream.write_all(&encoded).await?;
-            stream.flush().await?;
-            stream.shutdown().await?;
+            stream
+                .write_all(&encoded)
+                .await
+                .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
+            stream
+                .flush()
+                .await
+                .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
+            stream
+                .shutdown()
+                .await
+                .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
             let mut line = Zeroizing::new(Vec::new());
             BufReader::new(stream.take(MAX_RESPONSE_BYTES as u64 + 1))
                 .read_until(b'\n', &mut line)
-                .await?;
+                .await
+                .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
             ensure!(
                 line.len() <= MAX_RESPONSE_BYTES && line.last() == Some(&b'\n'),
                 anyhow::Error::new(SemanticFailure::WorkerFailed)
@@ -643,5 +659,43 @@ mod tests {
         ] {
             assert!(validate_semantic_url(bad).is_err(), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn embedding_vecs_guard_zeroizes_vectors_on_drop() {
+        let mut guard = EmbeddingVecsGuard(vec![vec![1.25_f32, -3.5_f32], vec![42.0_f32]]);
+        assert_eq!(guard.0[0][0], 1.25);
+        for v in &mut guard.0 {
+            v.zeroize();
+        }
+        assert!(guard.0.iter().all(|v| v.iter().all(|&x| x == 0.0)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_call_maps_truncated_response_to_worker_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("semantic.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = s.write_all(b"{broken-no-newline").await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let client = SemanticClient {
+            transport: Transport::Unix(sock),
+        };
+        let err = client.health().await.unwrap_err();
+        assert!(
+            err.downcast_ref::<SemanticFailure>()
+                .is_some_and(|e| matches!(e, SemanticFailure::WorkerFailed)),
+            "unexpected error: {err:?}"
+        );
+        let _ = srv.await;
     }
 }

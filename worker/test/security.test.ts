@@ -81,6 +81,8 @@ describe("test database reset", () => {
       "trace_generation_on_delete",
       "trace_generation_on_insert",
       "trace_generation_on_start",
+      // migrations/0005: turn_id updates invalidate trace_page cursors.
+      "trace_generation_on_turn_id",
       // migrations/0004: usage_calls maintenance.
       "usage_calls_on_delete",
       "usage_calls_on_insert",
@@ -324,5 +326,37 @@ describe("metadata ingest plaintext guards", () => {
   });
   it("rejects unsupported top-level plaintext properties", async () => {
     expect((await postSpans({ ...otlp(), prompt: "synthetic-private-plaintext" })).status).toBe(400);
+  });
+  it("rejects case-varied raw keys, prototype keys, malformed OTLP containers, short tokens and overflowing usage tokens", async () => {
+    for (const key of ["GENTLY.PROMPT", "Prompt", "foo.SHA256", "gently.file_path", "gently.delta", "gently.toolcall"]) {
+      const attrs = [{ key, value: { stringValue: "synthetic-private-plaintext" } }];
+      expect((await postSpans(otlp(attrs))).status).toBe(400);
+    }
+    expect((await postSpans({ resourceSpans: [null] })).status).toBe(400);
+    const badSpan = otlp();
+    (badSpan.resourceSpans[0].scopeSpans[0].spans[0] as unknown as Record<string, unknown>).name = "";
+    expect((await postSpans(badSpan)).status).toBe(400);
+    const overflow = otlp([{ key: "gently.usage.input_tokens", value: { stringValue: "9223372036854775807" } }]);
+    expect((await postSpans(overflow)).status).toBe(400);
+
+    for (const badCat of ["toString", "constructor", "__proto__"]) {
+      expect((await SELF.fetch(`https://x/v1/query?tenant_id=personal&op=spans&tool_category=${badCat}`, { headers: headers() })).status).toBe(400);
+      expect((await SELF.fetch(`https://x/v1/query?tenant_id=personal&op=search_metadata&query=foo&tool_category=${badCat}`, { headers: headers() })).status).toBe(400);
+    }
+    // Repeated tool_category values + 8 search terms must not exceed D1 parameter cap.
+    const multiCat = "shell,file_read,file_write,search,subagent,web,mcp,shell";
+    const searchRes = await SELF.fetch(
+      `https://x/v1/query?tenant_id=personal&op=search_metadata&query=${encodeURIComponent("t1 t2 t3 t4 t5 t6 t7 t8")}&tool_category=${multiCat}`,
+      { headers: headers() },
+    );
+    expect(searchRes.status).toBe(200);
+
+    const shortHosts = JSON.stringify([{ token: "short", tenant_id: "personal", device_id: "d1", capabilities: ["read"] }]);
+    expect((await worker.fetch(new Request("https://x/v1/whoami?tenant_id=personal", {
+      headers: { Authorization: "Bearer short" },
+    }), { DB: env.DB, GENTLY_HOSTS: shortHosts } as Env)).status).toBe(401);
+    expect((await worker.fetch(new Request("https://x/v1/whoami?tenant_id=personal", {
+      headers: { Authorization: `Bearer ${"x".repeat(4097)}` },
+    }), { DB: env.DB, GENTLY_HOSTS: JSON.stringify([]) } as Env)).status).toBe(401);
   });
 });

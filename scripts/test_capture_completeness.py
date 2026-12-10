@@ -202,6 +202,20 @@ class CaptureCompletenessTests(unittest.TestCase):
                                "--until", "2026-11-01"], capture_output=True, text=True)
         self.assertEqual(done.returncode, 2)
 
+    def test_percent_encodes_uri_metacharacters_in_db_path(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            tricky = Path(tmp) / "col?x=1#frag.sqlite"
+            shutil.copy2(self.db, tricky)
+            done = subprocess.run(
+                [sys.executable, str(SCRIPT), str(tricky), "--json"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            report = json.loads(done.stdout)
+            self.assertIn("claude-code", report["harnesses"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,7 +106,7 @@ function nanos(name: string, raw: string | null | undefined): string | null {
 
 export function parseUsageQuery(tenantId: string, params: UsageParams): UsageQuery {
   const dimensions = (filterValue("group_by", params.group_by) ?? "model").split(",").map(d => d.trim());
-  if (dimensions.length > MAX_DIMENSIONS || dimensions.some(d => !(d in DIMENSIONS)) || new Set(dimensions).size !== dimensions.length)
+  if (dimensions.length > MAX_DIMENSIONS || dimensions.some(d => !Object.hasOwn(DIMENSIONS, d)) || new Set(dimensions).size !== dimensions.length)
     throw new ClientError(400, `Invalid group_by: up to ${MAX_DIMENSIONS} of ${Object.keys(DIMENSIONS).join(", ")}`);
   const where = ["tenant_id = ?"];
   const bindings: Array<string | number> = [tenantId];
@@ -127,7 +127,7 @@ export function parseUsageQuery(tenantId: string, params: UsageParams): UsageQue
   }
   const orderName = filterValue("order", params.order) ?? "tokens";
   const keyOrder = dimensions.flatMap(d => DIMENSIONS[d].columns.map(([name]) => `${name} ASC`)).join(", ");
-  const order = orderName === "key" ? keyOrder : ORDERS[orderName] && `${ORDERS[orderName]}, ${keyOrder}`;
+  const order = orderName === "key" ? keyOrder : (Object.hasOwn(ORDERS, orderName) ? `${ORDERS[orderName]}, ${keyOrder}` : "");
   if (!order) throw new ClientError(400, `Invalid order: key or one of ${Object.keys(ORDERS).join(", ")}`);
   const limitRaw = filterValue("limit", params.limit);
   if (limitRaw !== null && !/^[0-9]{1,4}$/.test(limitRaw)) throw new ClientError(400, "Invalid limit");

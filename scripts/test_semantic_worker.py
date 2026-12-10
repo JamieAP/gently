@@ -284,6 +284,28 @@ class SemanticWorkerTests(unittest.TestCase):
         self.assertAlmostEqual(scores[4], 0.91, places=4)
         self.assertAlmostEqual(scores[5], 0.04, places=4)
 
+    def test_replace_lock_refuses_to_signal_unrelated_pid(self):
+        import fcntl
+        import subprocess
+        from unittest import mock
+
+        lock_path = self.root / "worker.lock"
+        # Hold flock with an unrelated child PID (current parent/dummy sleep) and ensure os.kill is not called.
+        proc = subprocess.Popen(["sleep", "5"])
+        try:
+            with open(lock_path, "w+") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                f.write(f"{proc.pid}\n")
+                f.flush()
+                with mock.patch("os.kill") as mocked_kill:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        worker.acquire_worker_lock(lock_path, replace=True)
+                    self.assertIn("refusing --replace", str(ctx.exception))
+                    mocked_kill.assert_not_called()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

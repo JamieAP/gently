@@ -1499,6 +1499,7 @@ fn compute_watermark_from_shards(
     tenant: &str,
     model_id: &str,
     dim: u32,
+    scope: &str,
 ) -> Result<Option<SemanticWatermark>> {
     let Some((min_start, max_start, total_docs, _)) =
         store.semantic_shards_bounds_and_count(tenant, model_id, dim)?
@@ -1509,6 +1510,7 @@ fn compute_watermark_from_shards(
         tenant_id: tenant.to_string(),
         model_id: model_id.to_string(),
         dim,
+        scope: scope.to_string(),
         oldest_indexed_start_unix_nano: min_start,
         last_indexed_start_unix_nano: max_start,
         indexed_docs: total_docs,
@@ -1521,9 +1523,10 @@ fn refresh_global_watermark(
     tenant: &str,
     model_id: &str,
     dim: u32,
+    scope: &str,
     replace_exact: bool,
 ) -> Result<Option<SemanticWatermark>> {
-    match compute_watermark_from_shards(store, tenant, model_id, dim)? {
+    match compute_watermark_from_shards(store, tenant, model_id, dim, scope)? {
         Some(wm) => {
             if replace_exact {
                 store.semantic_watermark_set(&wm)?;
@@ -1534,7 +1537,7 @@ fn refresh_global_watermark(
         }
         None => {
             if replace_exact {
-                store.semantic_watermark_delete(tenant, model_id, dim)?;
+                store.semantic_watermark_delete(tenant, model_id, dim, scope)?;
             }
             Ok(None)
         }
@@ -1941,8 +1944,22 @@ async fn load_corpus_single_batch(
         }
         None => 0,
     };
+    let wm_scope = if live_scope == SemanticIndexScope::All
+        || tool_name.is_some()
+        || tool_category.is_some()
+    {
+        "all"
+    } else {
+        "canonical"
+    };
     let mut watermark = match store {
-        Some(s) => s.semantic_watermark_get(tenant, model_id, dim)?,
+        Some(s) => match s.semantic_watermark_get(tenant, model_id, dim, wm_scope)? {
+            Some(wm) => Some(wm),
+            None if wm_scope == "canonical" => {
+                s.semantic_watermark_get(tenant, model_id, dim, "all")?
+            }
+            None => None,
+        },
         None => None,
     };
 
@@ -2292,6 +2309,7 @@ async fn load_corpus_single_batch(
                                     tenant_id: tenant.to_string(),
                                     model_id: model_id.to_string(),
                                     dim,
+                                    scope: wm_scope.to_string(),
                                     oldest_indexed_start_unix_nano: prev_wm
                                         .oldest_indexed_start_unix_nano,
                                     last_indexed_start_unix_nano: prev_wm
@@ -2307,8 +2325,9 @@ async fn load_corpus_single_batch(
                                 store.semantic_watermark_upsert(&updated)?;
                                 watermark = Some(updated);
                             } else if prior_total_shards == 0 {
-                                watermark =
-                                    refresh_global_watermark(store, tenant, model_id, dim, false)?;
+                                watermark = refresh_global_watermark(
+                                    store, tenant, model_id, dim, wm_scope, false,
+                                )?;
                             }
                             corpus.watermark_oldest_iso = watermark.as_ref().and_then(|w| {
                                 format_iso_utc(&w.oldest_indexed_start_unix_nano.to_string())
@@ -2843,6 +2862,15 @@ pub async fn evaluate_semantic_suite(
     let limit = req.limit.clamp(1, 100);
     let empty_filter = EntryFilter::default();
 
+    let any_tool_filter = req
+        .queries
+        .iter()
+        .any(|q| q.tool_name.is_some() || q.tool_category.is_some());
+    let live_scope = if any_tool_filter {
+        SemanticIndexScope::All
+    } else {
+        SemanticIndexScope::Canonical
+    };
     let mut corpus = load_corpus_single_batch(
         cfg,
         client,
@@ -2859,7 +2887,7 @@ pub async fn evaluate_semantic_suite(
         None,
         None,
         1000,
-        SemanticIndexScope::Canonical,
+        live_scope,
         req.shards_only,
         false,
         &empty_filter,
@@ -3509,8 +3537,15 @@ pub async fn index_semantic(
         && req.until.is_none()
         && req.max_spans.is_none();
 
+    let target_scope = req.scope.as_str();
     let incremental_watermark = if !req.rebuild && is_global_eligible {
-        store.semantic_watermark_get(tenant, &model_id, dim)?
+        match store.semantic_watermark_get(tenant, &model_id, dim, target_scope)? {
+            Some(wm) => Some(wm),
+            None if req.scope == SemanticIndexScope::Canonical => {
+                store.semantic_watermark_get(tenant, &model_id, dim, "all")?
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -4154,16 +4189,20 @@ pub async fn index_semantic(
     }
 
     let updated_wm = if is_global_eligible && !fetch_truncated {
-        refresh_global_watermark(
-            store,
-            tenant,
-            &model_id,
-            dim,
-            req.rebuild || compacted_inline,
-        )?
+        let exact = req.rebuild || compacted_inline;
+        if req.scope == SemanticIndexScope::All {
+            let all_wm = refresh_global_watermark(store, tenant, &model_id, dim, "all", exact)?;
+            let _ = refresh_global_watermark(store, tenant, &model_id, dim, "canonical", exact)?;
+            all_wm
+        } else {
+            if req.rebuild {
+                store.semantic_watermark_delete(tenant, &model_id, dim, "all")?;
+            }
+            refresh_global_watermark(store, tenant, &model_id, dim, target_scope, exact)?
+        }
     } else if req.rebuild {
-        // Filtered or partial rebuild invalidates any prior global watermark.
-        store.semantic_watermark_delete(tenant, &model_id, dim)?;
+        // Filtered or partial rebuild invalidates all prior global watermarks for this model.
+        store.semantic_watermark_delete_all(tenant, &model_id, dim)?;
         None
     } else {
         None
@@ -4207,10 +4246,26 @@ pub async fn semantic_status(cfg: &Config, semantic_opt: Option<&SemanticClient>
     };
     let mut models: Vec<Value> = Vec::with_capacity(stats.models.len());
     for m in stats.models {
-        let wm = match &store_opt {
-            Some(s) => s.semantic_watermark_get(&cfg.tenant_id, &m.model_id, m.dim)?,
-            None => None,
+        let watermarks = match &store_opt {
+            Some(s) => s.semantic_watermarks_list(&cfg.tenant_id, &m.model_id, m.dim)?,
+            None => Vec::new(),
         };
+        let wm = watermarks
+            .iter()
+            .find(|w| w.scope == "canonical")
+            .or_else(|| watermarks.iter().find(|w| w.scope == "all"))
+            .or_else(|| watermarks.first());
+        let scopes_json: Vec<Value> = watermarks
+            .iter()
+            .map(|w| {
+                json!({
+                    "scope": w.scope,
+                    "oldest_iso": format_iso_utc(&w.oldest_indexed_start_unix_nano.to_string()),
+                    "newest_iso": format_iso_utc(&w.last_indexed_start_unix_nano.to_string()),
+                    "indexed_docs": w.indexed_docs,
+                })
+            })
+            .collect();
         models.push(json!({
             "model_id": m.model_id,
             "dim": m.dim,
@@ -4218,9 +4273,10 @@ pub async fn semantic_status(cfg: &Config, semantic_opt: Option<&SemanticClient>
             "partial_shards": m.partial_shards,
             "spans": m.spans,
             "sealed_bytes": m.bytes,
-            "watermark_oldest_iso": wm.as_ref().and_then(|w| format_iso_utc(&w.oldest_indexed_start_unix_nano.to_string())),
-            "watermark_newest_iso": wm.as_ref().and_then(|w| format_iso_utc(&w.last_indexed_start_unix_nano.to_string())),
-            "watermark_indexed_docs": wm.as_ref().map(|w| w.indexed_docs),
+            "watermark_oldest_iso": wm.and_then(|w| format_iso_utc(&w.oldest_indexed_start_unix_nano.to_string())),
+            "watermark_newest_iso": wm.and_then(|w| format_iso_utc(&w.last_indexed_start_unix_nano.to_string())),
+            "watermark_indexed_docs": wm.map(|w| w.indexed_docs),
+            "watermark_scopes": scopes_json,
         }));
     }
     Ok(json!({
@@ -4357,11 +4413,9 @@ pub async fn semantic_compact(
             force_update_span_ids: &empty_updates,
         },
     )?;
-    if store
-        .semantic_watermark_get(tenant, &model_id, dim)?
-        .is_some()
-    {
-        refresh_global_watermark(store, tenant, &model_id, dim, true)?;
+    let existing_scopes = store.semantic_watermarks_list(tenant, &model_id, dim)?;
+    for wm in existing_scopes {
+        refresh_global_watermark(store, tenant, &model_id, dim, &wm.scope, true)?;
     }
 
     Ok(json!({
@@ -4986,5 +5040,58 @@ mod tests {
         assert_eq!(out["results"][0]["matches"][0]["span_id"], "sp-read");
         assert_eq!(out["results"][1]["match_count"], 1);
         assert_eq!(out["results"][1]["matches"][0]["span_id"], "sp-bash");
+
+        // Regression: a recorded "canonical" watermark ahead of an unindexed tool span must NOT
+        // cause a tool-filtered or `All`-scope search (or eval suite) to skip older live tool spans.
+        let canonical_only_store = Store::open(&cfg.state_db()).unwrap();
+        canonical_only_store
+            .semantic_watermark_set(&SemanticWatermark {
+                tenant_id: "personal".into(),
+                model_id: "qwen3-embed-0.6b".into(),
+                dim: 4,
+                scope: "canonical".into(),
+                oldest_indexed_start_unix_nano: 2_000_000_000_000_000_000,
+                last_indexed_start_unix_nano: 2_000_000_000_000_000_000,
+                indexed_docs: 1,
+                updated_unix_nano: 2_000_000_000_000_000_000,
+            })
+            .unwrap();
+        drop(canonical_only_store);
+
+        let tool_req = SemanticBatchRequest {
+            queries: vec![SemanticBatchQuery {
+                id: Some("q-tool-old".into()),
+                query: "alpha".into(),
+                expected_trace_id: None,
+                expected_cwd: None,
+                expected_terms: Vec::new(),
+                harness: None,
+                cwd: None,
+                tool_name: Some("Read".into()),
+                tool_category: None,
+                status: None,
+                since: None,
+                until: None,
+            }],
+            trace_id: None,
+            session_id: None,
+            harness: None,
+            cwd: None,
+            tool_name: Some("Read".into()),
+            tool_category: None,
+            status: None,
+            since: None,
+            until: None,
+            limit: 5,
+            max_spans: 100,
+            rerank: false,
+            shards_only: false,
+            index_new: false,
+        };
+        let tool_out = rt
+            .block_on(search_semantic_batch(&cfg, &qclient, &sclient, &tool_req))
+            .unwrap();
+        assert_eq!(tool_out["results"][0]["match_count"], 1);
+        assert_eq!(tool_out["results"][0]["matches"][0]["span_id"], "sp-read");
     }
 }

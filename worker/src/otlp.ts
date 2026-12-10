@@ -76,8 +76,8 @@ function attrString(attrs: OtlpKeyValue[] | undefined, key: string): string | nu
 const nonEmpty = (s: string | null) => (s === null || s === "" ? null : s);
 
 const RAW_FIELDS = new Set([
-  "prompt", "user", "user_prompt", "lastUserInput", "last_user_input", "assistant", "assistant_message", "assistantMessage", "last_assistant_message", "lastAssistantMessage",
-  "tool_input", "tool_response", "input", "output", "tool_output", "tool_result", "response", "result", "raw",
+  "prompt", "user", "user_prompt", "lastuserinput", "last_user_input", "assistant", "assistant_message", "assistantmessage", "last_assistant_message", "lastassistantmessage",
+  "tool_input", "tool_response", "input", "output", "tool_output", "tool_result", "response", "result", "raw", "delta", "file_path", "toolcall",
   "compact_instructions", "compact_summary", "custom_instructions", "tool_calls", "error", "error_details", "hook_payload", "message.delta", "instruction_file",
 ]);
 
@@ -85,11 +85,39 @@ const SAFE_REASONS = new Set(["clear", "logout", "prompt_input_exit", "bypass_pe
 // At most 32 upserts, one resource insert and two ownership reads fit the Free
 // plan's 50-query budget.
 const MAX_INGEST_SPANS = 32;
+const MAX_USAGE_TOKEN_COUNT = 1_000_000_000_000;
 
 function forbiddenRawKey(key: string): boolean {
-  if (key.endsWith(".sha256")) return true;
-  const unprefixed = key.startsWith("gently.") ? key.slice("gently.".length) : key;
+  const lower = key.toLowerCase();
+  if (lower.endsWith(".sha256")) return true;
+  const unprefixed = lower.startsWith("gently.") ? lower.slice("gently.".length) : lower;
   return RAW_FIELDS.has(unprefixed);
+}
+
+function validSpanIdString(value: unknown, maxLen = 256): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= maxLen && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+}
+
+function validateAttrsArray(attrs: unknown, context: string): OtlpKeyValue[] {
+  if (attrs === undefined) return [];
+  if (!Array.isArray(attrs)) throw new ClientError(400, `Invalid ${context} attributes`);
+  for (const kv of attrs) {
+    if (!kv || typeof kv !== "object" || Array.isArray(kv) || typeof (kv as OtlpKeyValue).key !== "string" ||
+        !(kv as OtlpKeyValue).value || typeof (kv as OtlpKeyValue).value !== "object" || Array.isArray((kv as OtlpKeyValue).value)) {
+      throw new ClientError(400, `Invalid ${context} attribute entry`);
+    }
+    const { key, value } = kv as OtlpKeyValue;
+    if (key.startsWith("gently.usage.") && key.endsWith("_tokens")) {
+      const rawVal = value.intValue ?? value.stringValue;
+      if (rawVal !== undefined) {
+        const parsed = typeof rawVal === "number" ? rawVal : (typeof rawVal === "string" && /^[0-9]{1,15}$/.test(rawVal) ? Number(rawVal) : NaN);
+        if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_USAGE_TOKEN_COUNT) {
+          throw new ClientError(400, "Invalid usage token count");
+        }
+      }
+    }
+  }
+  return attrs as OtlpKeyValue[];
 }
 
 /** Guard against accidentally uploading the raw aliases captured by Gently.
@@ -107,17 +135,19 @@ function validateMetadata(req: OtlpRequest): void {
       for (const child of value) visit(child, depth + 1);
     } else if (value && typeof value === "object") {
       const attribute = value as { key?: unknown; value?: { stringValue?: unknown } };
-      if (attribute.key === "gently.reason" || attribute.key === "reason") {
+      const lowerAttrKey = typeof attribute.key === "string" ? attribute.key.toLowerCase() : "";
+      if (lowerAttrKey === "gently.reason" || lowerAttrKey === "reason") {
         const reason = attribute.value?.stringValue;
         if (typeof reason !== "string" || !SAFE_REASONS.has(reason)) {
           throw new ClientError(400, "Raw content cannot be uploaded as metadata");
         }
       }
       for (const [key, child] of Object.entries(value)) {
-        if ((key === "reason" || key === "gently.reason") && (typeof child !== "string" || !SAFE_REASONS.has(child))) {
+        const lowerKey = key.toLowerCase();
+        if ((lowerKey === "reason" || lowerKey === "gently.reason") && (typeof child !== "string" || !SAFE_REASONS.has(child))) {
           throw new ClientError(400, "Raw content cannot be uploaded as metadata");
         }
-        if (forbiddenRawKey(key) || (key === "key" && typeof child === "string" && forbiddenRawKey(child))) {
+        if (forbiddenRawKey(key) || (lowerKey === "key" && typeof child === "string" && forbiddenRawKey(child))) {
           throw new ClientError(400, "Raw content cannot be uploaded as metadata");
         }
         visit(child, depth + 1);
@@ -142,7 +172,14 @@ export function flatten(req: OtlpRequest, principal: Principal): Row[] {
   const ingested_unix_nano = String(Date.now() * 1_000_000);
 
   for (const rs of req.resourceSpans ?? []) {
-    const resourceAttrs = rs.resource?.attributes ?? [];
+    if (!rs || typeof rs !== "object" || Array.isArray(rs)) throw new ClientError(400, "Invalid resourceSpans entry");
+    if (rs.resource !== undefined && (!rs.resource || typeof rs.resource !== "object" || Array.isArray(rs.resource))) {
+      throw new ClientError(400, "Invalid resource object");
+    }
+    if (rs.scopeSpans !== undefined && !Array.isArray(rs.scopeSpans)) {
+      throw new ClientError(400, "Invalid scopeSpans array");
+    }
+    const resourceAttrs = validateAttrsArray(rs.resource?.attributes, "resource");
     verifyHostClaims(resourceAttrs, principal);
     const trustedResourceAttrs = [...resourceAttrs];
     for (const [key, value] of [["gently.tenant_id", principal.tenant_id], ["gently.device_id", principal.device_id]]) {
@@ -156,11 +193,40 @@ export function flatten(req: OtlpRequest, principal: Principal): Row[] {
     const resHarness = attrString(resourceAttrs, "gently.harness");
 
     for (const ss of rs.scopeSpans ?? []) {
+      if (!ss || typeof ss !== "object" || Array.isArray(ss)) throw new ClientError(400, "Invalid scopeSpans entry");
+      if (ss.spans !== undefined && !Array.isArray(ss.spans)) throw new ClientError(400, "Invalid spans array");
       for (const span of ss.spans ?? []) {
+        if (!span || typeof span !== "object" || Array.isArray(span)) throw new ClientError(400, "Invalid span object");
         if (rows.length >= MAX_INGEST_SPANS) {
           throw new ClientError(413, "Too many spans in metadata envelope");
         }
-        const spanAttrs = span.attributes ?? [];
+        if (!validSpanIdString(span.traceId) || !validSpanIdString(span.spanId)) {
+          throw new ClientError(400, "Invalid span or trace ID");
+        }
+        if (span.parentSpanId !== undefined && span.parentSpanId !== null && !validSpanIdString(span.parentSpanId)) {
+          throw new ClientError(400, "Invalid parentSpanId");
+        }
+        if (typeof span.name !== "string" || span.name.length === 0 || span.name.length > 512) {
+          throw new ClientError(400, "Invalid span name");
+        }
+        if (typeof span.startTimeUnixNano !== "string" || span.startTimeUnixNano.length === 0) {
+          throw new ClientError(400, "Invalid startTimeUnixNano");
+        }
+        if (span.endTimeUnixNano !== undefined && span.endTimeUnixNano !== null && typeof span.endTimeUnixNano !== "string") {
+          throw new ClientError(400, "Invalid endTimeUnixNano");
+        }
+        if (span.kind !== undefined && (!Number.isSafeInteger(span.kind) || span.kind < 0 || span.kind > 10)) {
+          throw new ClientError(400, "Invalid span kind");
+        }
+        if (span.status !== undefined) {
+          if (!span.status || typeof span.status !== "object" || Array.isArray(span.status)) {
+            throw new ClientError(400, "Invalid span status");
+          }
+          if (span.status.code !== undefined && (!Number.isSafeInteger(span.status.code) || span.status.code < 0 || span.status.code > 10)) {
+            throw new ClientError(400, "Invalid span status code");
+          }
+        }
+        const spanAttrs = validateAttrsArray(span.attributes, "span");
         verifyHostClaims(spanAttrs, principal);
 
         // Trace-scoped attrs come from the resource (with a span-level override

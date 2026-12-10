@@ -385,6 +385,27 @@ def refuse_unsafe_socket_path(socket_path: Path) -> None:
     socket_path.unlink()
 
 
+def _pid_is_semantic_worker(pid: int) -> bool:
+    proc_cmdline = Path(f"/proc/{pid}/cmdline")
+    if proc_cmdline.exists():
+        try:
+            args = proc_cmdline.read_bytes().decode("utf-8", errors="ignore").split("\0")
+            return any("gently-semantic-worker.py" in arg for arg in args)
+        except OSError:
+            return False
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        return out.returncode == 0 and "gently-semantic-worker.py" in out.stdout
+    except Exception:
+        return False
+
+
 def acquire_worker_lock(lock_path: Path, replace: bool = False) -> int:
     flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC
     if hasattr(os, "O_NOFOLLOW"):
@@ -416,6 +437,10 @@ def acquire_worker_lock(lock_path: Path, replace: bool = False) -> int:
                 if raw.isdigit():
                     pid = int(raw)
                     if pid > 1 and pid != os.getpid() and pid != signaled_pid:
+                        if not _pid_is_semantic_worker(pid):
+                            raise RuntimeError(
+                                "Lock file PID does not match a running gently semantic worker; refusing --replace."
+                            )
                         try:
                             os.kill(pid, signal.SIGTERM)
                             signaled_pid = pid
@@ -430,8 +455,8 @@ def acquire_worker_lock(lock_path: Path, replace: bool = False) -> int:
                             "Timed out waiting for previous semantic worker to exit."
                         ) from None
                     time.sleep(0.05)
-        os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode("ascii"))
         return fd
     except Exception:

@@ -366,22 +366,64 @@ pub fn tool_category(tool_name: &str) -> &'static str {
     }
 }
 
+/// Decoded OTLP attribute map whose JSON values are zeroized on drop.
+pub struct ZeroizingAttrMap(BTreeMap<String, Value>);
+
+impl std::ops::Deref for ZeroizingAttrMap {
+    type Target = BTreeMap<String, Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingAttrMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingAttrMap {
+    fn drop(&mut self) {
+        for v in self.0.values_mut() {
+            crate::local_raw::zeroize_json_value(v);
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a ZeroizingAttrMap {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl ZeroizingAttrMap {
+    fn into_map(mut self) -> Map<String, Value> {
+        std::mem::take(&mut self.0).into_iter().collect()
+    }
+}
+
 /// Decode an OTLP JSON attribute array (`[{key, value: {stringValue|...}}]`) into a flat map.
-pub fn decode_otlp_kv(blob: Option<&str>) -> BTreeMap<String, Value> {
-    let mut out = BTreeMap::new();
+pub fn decode_otlp_kv(blob: Option<&str>) -> ZeroizingAttrMap {
+    let mut out = ZeroizingAttrMap(BTreeMap::new());
     let Some(blob) = blob else {
         return out;
     };
-    let Ok(Value::Array(items)) = crate::json_fidelity::parse(blob) else {
+    let Ok(Value::Array(mut items)) = crate::json_fidelity::parse(blob) else {
         return out;
     };
-    for item in items {
-        let Some(key) = item.get("key").and_then(Value::as_str) else {
+    for item in &mut items {
+        let Some(key) = item.get("key").and_then(Value::as_str).map(str::to_owned) else {
+            crate::local_raw::zeroize_json_value(item);
             continue;
         };
         if let Some(val) = item.get("value").and_then(decode_any_value) {
-            out.insert(key.to_string(), val);
+            out.insert(key, val);
         }
+        crate::local_raw::zeroize_json_value(item);
     }
     out
 }
@@ -479,38 +521,36 @@ pub fn compact_span(row: &SpanRow) -> Value {
         obj.insert("turn_id".into(), json!(turn));
     }
     if !attrs.is_empty() {
-        obj.insert(
-            "attrs".into(),
-            Value::Object(attrs.into_iter().collect::<Map<String, Value>>()),
-        );
+        obj.insert("attrs".into(), Value::Object(attrs.into_map()));
     }
     if !resource.is_empty() {
-        obj.insert(
-            "resource".into(),
-            Value::Object(resource.into_iter().collect::<Map<String, Value>>()),
-        );
+        obj.insert("resource".into(), Value::Object(resource.into_map()));
     }
     Value::Object(obj)
 }
 
 pub fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let cleaned: String = text
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\r' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
+    let mut cleaned = zeroize::Zeroizing::new(
+        text.chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>(),
+    );
     let trimmed = cleaned.trim();
     let count = trimmed.chars().count();
-    if count <= max_chars {
-        return trimmed.to_string();
-    }
-    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
+    let out = if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    };
+    cleaned.zeroize();
     out
 }
 
@@ -526,6 +566,27 @@ pub async fn resolve_trace_id(
         let is_short_hex_prefix =
             (4..32).contains(&tid.len()) && tid.bytes().all(|b| b.is_ascii_hexdigit());
         if !is_short_hex_prefix {
+            let is_uuid = tid.len() == 36
+                && tid.as_bytes().get(8) == Some(&b'-')
+                && tid.as_bytes().get(13) == Some(&b'-')
+                && tid.as_bytes().get(18) == Some(&b'-')
+                && tid.as_bytes().get(23) == Some(&b'-')
+                && tid
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+            if is_uuid {
+                let exact = client
+                    .traces(&TraceFilters {
+                        session_id: Some(tid.to_string()),
+                        limit: Some(5),
+                        ..Default::default()
+                    })
+                    .await?;
+                if let Some(first) = exact.first() {
+                    return Ok(first.trace_id.clone());
+                }
+            }
             return Ok(tid.to_string());
         }
         // Treat a 4..31-char hex string as a trace_id prefix against recent traces.
@@ -877,12 +938,14 @@ pub async fn session_overview(
                 "tool_category": row.tool_name.as_deref().map(tool_category),
                 "start_iso": format_iso_utc(&row.start_unix_nano),
             });
-            if let Some(msg) = attrs
-                .get("gently.tool_error")
-                .or_else(|| attrs.get("gently.error"))
-                .and_then(Value::as_str)
-            {
-                err["error_preview"] = json!(truncate_preview(msg, MAX_PREVIEW_CHARS));
+            if raw == RawMode::Resolve {
+                if let Some(msg) = attrs
+                    .get("gently.tool_error")
+                    .or_else(|| attrs.get("gently.error"))
+                    .and_then(Value::as_str)
+                {
+                    err["error_preview"] = json!(truncate_preview(msg, MAX_PREVIEW_CHARS));
+                }
             }
             errors.push(err);
         }
@@ -995,18 +1058,22 @@ pub async fn list_errors(
                 "duration_ms": duration_ms(Some(&row.start_unix_nano), row.end_unix_nano.as_deref()),
                 "cwd": row.resource_attr("gently.cwd"),
             });
-            for (src, dst) in [
-                ("gently.tool_input", "tool_input_preview"),
-                ("gently.tool_error", "tool_error_preview"),
-                ("gently.tool_response", "tool_output_preview"),
-                ("gently.tool_output", "tool_output_preview"),
-                ("gently.error", "error_preview"),
-                ("gently.error_details", "error_details_preview"),
-                ("gently.event", "event"),
-            ] {
-                if let Some(val) = attrs.get(src).and_then(Value::as_str) {
-                    obj[dst] = json!(truncate_preview(val, MAX_SNIPPET_CHARS));
+            if raw == RawMode::Resolve {
+                for (src, dst) in [
+                    ("gently.tool_input", "tool_input_preview"),
+                    ("gently.tool_error", "tool_error_preview"),
+                    ("gently.tool_response", "tool_output_preview"),
+                    ("gently.tool_output", "tool_output_preview"),
+                    ("gently.error", "error_preview"),
+                    ("gently.error_details", "error_details_preview"),
+                ] {
+                    if let Some(val) = attrs.get(src).and_then(Value::as_str) {
+                        obj[dst] = json!(truncate_preview(val, MAX_SNIPPET_CHARS));
+                    }
                 }
+            }
+            if let Some(val) = attrs.get("gently.event").and_then(Value::as_str) {
+                obj["event"] = json!(val);
             }
             obj
         })
@@ -1254,17 +1321,17 @@ pub async fn compare_turns(
         .map(|tool| {
             let ca = map_a.get(&tool).copied().unwrap_or(0);
             let cb = map_b.get(&tool).copied().unwrap_or(0);
-            json!({ "tool": tool, "a": ca, "b": cb, "delta": cb - ca })
+            json!({ "tool": tool, "a": ca, "b": cb, "delta": i128::from(cb) - i128::from(ca) })
         })
         .collect();
     let usage_delta = match (&a.usage, &b.usage) {
         (Some(ua), Some(ub)) => Some(json!({
-            "calls": ub.calls as i64 - ua.calls as i64,
-            "input_tokens": ub.input_tokens as i64 - ua.input_tokens as i64,
-            "cache_read_tokens": ub.cache_read_tokens as i64 - ua.cache_read_tokens as i64,
-            "cache_write_tokens": ub.cache_write_tokens as i64 - ua.cache_write_tokens as i64,
-            "output_tokens": ub.output_tokens as i64 - ua.output_tokens as i64,
-            "prompt_tokens_max": ub.prompt_tokens_max as i64 - ua.prompt_tokens_max as i64,
+            "calls": i128::from(ub.calls) - i128::from(ua.calls),
+            "input_tokens": i128::from(ub.input_tokens) - i128::from(ua.input_tokens),
+            "cache_read_tokens": i128::from(ub.cache_read_tokens) - i128::from(ua.cache_read_tokens),
+            "cache_write_tokens": i128::from(ub.cache_write_tokens) - i128::from(ua.cache_write_tokens),
+            "output_tokens": i128::from(ub.output_tokens) - i128::from(ua.output_tokens),
+            "prompt_tokens_max": i128::from(ub.prompt_tokens_max) - i128::from(ua.prompt_tokens_max),
         })),
         _ => None,
     };
@@ -1274,9 +1341,9 @@ pub async fn compare_turns(
         "turn_b": { "turn_id": b.turn_id, "ordinal": b.ordinal, "duration_ms": dur_b, "span_count": b.span_count, "tool_count": b.tool_count, "error_count": b.error_count, "usage": b.usage },
         "delta": {
             "duration_ms": dur_a.zip(dur_b).map(|(x, y)| y - x),
-            "span_count": b.span_count - a.span_count,
-            "tool_count": b.tool_count.unwrap_or(0) - a.tool_count.unwrap_or(0),
-            "error_count": b.error_count.unwrap_or(0) - a.error_count.unwrap_or(0),
+            "span_count": i128::from(b.span_count) - i128::from(a.span_count),
+            "tool_count": i128::from(b.tool_count.unwrap_or(0)) - i128::from(a.tool_count.unwrap_or(0)),
+            "error_count": i128::from(b.error_count.unwrap_or(0)) - i128::from(a.error_count.unwrap_or(0)),
             "usage": usage_delta,
         },
         "tool_diff": tool_diff,
@@ -1347,40 +1414,7 @@ impl Matcher {
 }
 
 fn sanitize_snippet_controls(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{07}' {
-                            break;
-                        }
-                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if c == '\n' || c == '\r' || c == '\t' {
-            out.push(' ');
-        } else if !c.is_control() {
-            out.push(c);
-        }
-    }
-    out
+    crate::terminal::sanitize_terminal_text(input)
 }
 
 fn extract_centered_snippet(text: &str, start_byte: usize, end_byte: usize) -> String {
@@ -1390,15 +1424,17 @@ fn extract_centered_snippet(text: &str, start_byte: usize, end_byte: usize) -> S
     let suffix_chars: Vec<char> = text[end_byte..].chars().collect();
 
     let take_before = prefix_chars.len().min(half);
-    let before: String = prefix_chars[prefix_chars.len() - take_before..]
-        .iter()
-        .collect();
-    let match_preview = truncate_preview(match_str, half);
+    let mut before = zeroize::Zeroizing::new(
+        prefix_chars[prefix_chars.len() - take_before..]
+            .iter()
+            .collect::<String>(),
+    );
+    let mut match_preview = zeroize::Zeroizing::new(truncate_preview(match_str, half));
     let remaining = MAX_SNIPPET_CHARS.saturating_sub(take_before + match_preview.chars().count());
     let take_after = suffix_chars.len().min(remaining);
-    let after: String = suffix_chars[..take_after].iter().collect();
+    let mut after = zeroize::Zeroizing::new(suffix_chars[..take_after].iter().collect::<String>());
 
-    let mut snippet = String::new();
+    let mut snippet = zeroize::Zeroizing::new(String::new());
     if take_before < prefix_chars.len() {
         snippet.push('…');
     }
@@ -1408,7 +1444,12 @@ fn extract_centered_snippet(text: &str, start_byte: usize, end_byte: usize) -> S
     if take_after < suffix_chars.len() {
         snippet.push('…');
     }
-    sanitize_snippet_controls(&snippet)
+    before.zeroize();
+    match_preview.zeroize();
+    after.zeroize();
+    let sanitized = sanitize_snippet_controls(&snippet);
+    snippet.zeroize();
+    sanitized
 }
 
 pub(crate) async fn collect_candidate_spans(
@@ -2164,5 +2205,126 @@ mod tests {
             .find_snippet("prefix \u{0130}\u{0130}\u{0130} NEEDLE suffix")
             .unwrap();
         assert!(snip.contains("NEEDLE"));
+    }
+
+    #[test]
+    fn resolve_trace_id_accepts_uuid_session_id_and_compare_turns_uses_i128_deltas() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.contains("op=traces") {
+                    serde_json::to_vec(&json!([{
+                        "trace_id": "tr-uuid-resolved",
+                        "session_id": "12345678-1234-5678-9abc-123456789abc",
+                        "span_count": 2
+                    }]))
+                    .unwrap()
+                } else if first.contains("op=turns") {
+                    serde_json::to_vec(&json!([
+                        {
+                            "turn_id": "t1",
+                            "ordinal": 1,
+                            "span_count": 1,
+                            "start": "1000000",
+                            "end": "2000000",
+                            "usage": {
+                                "calls": 1,
+                                "input_tokens": 0,
+                                "cache_read_tokens": 0,
+                                "cache_write_tokens": 0,
+                                "output_tokens": 0,
+                                "reasoning_tokens": 0,
+                                "prompt_tokens_max": 0
+                            }
+                        },
+                        {
+                            "turn_id": "t2",
+                            "ordinal": 2,
+                            "span_count": 2,
+                            "start": "2000000",
+                            "end": "3000000",
+                            "usage": {
+                                "calls": 2,
+                                "input_tokens": 10_000_000_000_000u64,
+                                "cache_read_tokens": 0,
+                                "cache_write_tokens": 0,
+                                "output_tokens": 5_000_000_000_000u64,
+                                "reasoning_tokens": 0,
+                                "prompt_tokens_max": 10_000_000_000_000u64
+                            }
+                        }
+                    ]))
+                    .unwrap()
+                } else {
+                    b"[]".to_vec()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cfg = crate::config::Config {
+            collector_url: format!("http://{addr}"),
+            token: String::new(),
+            read_token: "t".into(),
+            state_dir,
+            prefer_quic: false,
+            export_batch: 64,
+            export_timeout_secs: 5,
+            query_timeout_secs: 5,
+            stale_export_warning_hours: 0,
+            capture_raw_values: false,
+            capture_usage: false,
+            tenant_id: "personal".into(),
+            device_id: "writer".into(),
+            sync_raw_values: false,
+            resolve_raw_values: false,
+            raw_manifest: None,
+            raw_trust: None,
+            raw_identity: None,
+            semantic_socket: None,
+            semantic_url: None,
+        };
+        let client = QueryClient::new(&cfg).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let tid = resolve_trace_id(&client, Some("12345678-1234-5678-9abc-123456789abc"), None)
+                .await
+                .unwrap();
+            assert_eq!(tid, "tr-uuid-resolved");
+            let cmp = compare_turns(&client, &tid, "t1", "t2").await.unwrap();
+            assert_eq!(cmp["delta"]["usage"]["input_tokens"], 10_000_000_000_000u64);
+        });
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
     }
 }

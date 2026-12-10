@@ -8,7 +8,7 @@ use crate::config::Config;
 use anyhow::{Context, Result};
 use gently_store::private_fs::{ensure_private_dir, harden_existing_file, write_private_file};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
 
 /// Observational Claude Code events checked through 2.1.332, which emits these
@@ -316,11 +316,25 @@ pub fn run_uninstall(harness: Harness) -> Result<()> {
     Ok(())
 }
 
+fn refuse_symlink_target(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("refusing to follow symlink at {}", path.display());
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn uninstall_codex(home: &Path, exe: &Path, commands: &[String]) -> Result<UninstallCounts> {
     let path = home.join(".codex/config.toml");
     let legacy_path = home.join(".codex/hooks.json");
     // Stage and validate all selected files before publishing any edit.
-    let mut doc = path.exists().then(|| read_toml_doc(&path)).transpose()?;
+    let mut doc = std::fs::symlink_metadata(&path)
+        .is_ok()
+        .then(|| read_toml_doc(&path))
+        .transpose()?;
     let legacy_file = legacy_codex_file(&legacy_path)?;
     let mut legacy = (legacy_file == LegacyFile::Regular)
         .then(|| read_json(&legacy_path))
@@ -349,9 +363,12 @@ fn uninstall_codex(home: &Path, exe: &Path, commands: &[String]) -> Result<Unins
 fn uninstall_claude(home: &Path, exe: &Path, commands: &[String]) -> Result<UninstallCounts> {
     let settings = home.join(".claude/settings.json");
     let mcp = home.join(".claude.json");
-    let mut config = mcp.exists().then(|| read_json(&mcp)).transpose()?;
-    let mut hooks = settings
-        .exists()
+    let mut config = std::fs::symlink_metadata(&mcp)
+        .is_ok()
+        .then(|| read_json(&mcp))
+        .transpose()?;
+    let mut hooks = std::fs::symlink_metadata(&settings)
+        .is_ok()
         .then(|| read_json(&settings))
         .transpose()?;
     if let Some(config) = config.as_mut() {
@@ -563,7 +580,11 @@ fn stage_claude_hooks(path: &Path, exe: &Path) -> Result<(Value, usize)> {
         for group in arr.iter_mut() {
             if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                 for handler in handlers {
-                    if handler["type"] == "command" && handler["command"] == legacy {
+                    if handler["type"] == "command"
+                        && handler["command"] == legacy
+                        && handler.get("commandWindows").is_none()
+                        && handler.get("command_windows").is_none()
+                    {
                         handler["command"] = json!(command);
                     }
                 }
@@ -668,10 +689,9 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
         }
     }
     let body = serde_json::to_string_pretty(value)?;
-    // Write to a temp sibling then rename for an atomic update.
-    let tmp: PathBuf = path.with_extension("gently-tmp");
-    write_private_file(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    refuse_symlink_target(path)?;
+    // write_private_file uses an exclusive randomly named temp sibling and atomic rename.
+    write_private_file(path, &body).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -1105,10 +1125,9 @@ fn write_toml_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
             ensure_private_dir(parent)?;
         }
     }
-    let tmp: PathBuf = path.with_extension("gently-tmp");
-    write_private_file(&tmp, doc.to_string())
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    refuse_symlink_target(path)?;
+    write_private_file(path, doc.to_string())
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -1281,12 +1300,12 @@ fn uninstall_antigravity(home: &Path, exe: &Path, commands: &[String]) -> Result
     let hooks_path = home.join(".gemini").join("config").join("hooks.json");
     let mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
     // Stage and validate both files before publishing any edit.
-    let mut mcp_config = mcp_path
-        .exists()
+    let mut mcp_config = std::fs::symlink_metadata(&mcp_path)
+        .is_ok()
         .then(|| read_json(&mcp_path))
         .transpose()?;
-    let mut hooks_config = hooks_path
-        .exists()
+    let mut hooks_config = std::fs::symlink_metadata(&hooks_path)
+        .is_ok()
         .then(|| read_json(&hooks_path))
         .transpose()?;
     if let Some(config) = mcp_config.as_mut() {

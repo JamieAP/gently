@@ -302,7 +302,7 @@ async fn wait_for_shutdown_signal() -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn claim_identity_fd(fd: i32) -> Result<std::fs::File> {
+pub(crate) fn claim_identity_fd(fd: i32) -> Result<std::fs::File> {
     use std::os::fd::FromRawFd;
     anyhow::ensure!(
         fd >= 3,

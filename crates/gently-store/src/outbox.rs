@@ -41,7 +41,10 @@ impl Store {
             .conn
             .prepare("SELECT id, span_json FROM outbox ORDER BY id ASC LIMIT ?1")?;
         let rows = stmt
-            .query_map(rusqlite::params![n as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(
+                rusqlite::params![i64::try_from(n).unwrap_or(i64::MAX)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }

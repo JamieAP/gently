@@ -11,7 +11,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::AsRawFd,
         unix::{
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -64,8 +64,8 @@ pub fn run(command: Command) -> Result<()> {
             recipient,
         } => {
             let identities = if let Some(fd) = identity_fd {
-                ensure!(fd >= 3, "identity descriptor must be private");
-                gently_raw::load_identities_from_reader(unsafe { File::from_raw_fd(fd) })?
+                let file = crate::cmd_export::claim_identity_fd(fd)?;
+                gently_raw::load_identities_from_reader(file)?
             } else {
                 let path = identity.context("identity is required")?;
                 gently_store::private_fs::harden_existing_file(&path)?;
@@ -189,6 +189,7 @@ fn serve(
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     let mut issued: BTreeMap<String, CachedEnrollment> = BTreeMap::new();
+    let mut max_epochs: BTreeMap<String, u64> = BTreeMap::new();
     for connection in listener.incoming() {
         let mut stream = connection?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -219,6 +220,12 @@ fn serve(
                     "retained owner key differs"
                 );
                 VerifiedManifest::verify_at(&retained.manifest, &retained.trust, 0)?;
+                if let Some(&min_epoch) = max_epochs.get(&request.tenant_id) {
+                    ensure!(
+                        retained.manifest.manifest.key_epoch >= min_epoch,
+                        "retained manifest rolls back enrolled epoch"
+                    );
+                }
                 let canonical = serde_json::to_vec(retained)?;
                 let digest: [u8; 32] = Sha256::digest(&canonical).into();
                 Some(digest)
@@ -253,6 +260,15 @@ fn serve(
                 } else {
                     enrollment::issue_workspace(owner, recipients, &request.tenant_id, expiry)?
                 };
+                if max_epochs.contains_key(&request.tenant_id)
+                    || max_epochs.len() < MAX_CACHED_ENROLLMENTS
+                {
+                    let next_epoch = value.manifest.manifest.key_epoch;
+                    max_epochs
+                        .entry(request.tenant_id.clone())
+                        .and_modify(|e| *e = (*e).max(next_epoch))
+                        .or_insert(next_epoch);
+                }
                 issued.insert(
                     request.tenant_id.clone(),
                     CachedEnrollment {

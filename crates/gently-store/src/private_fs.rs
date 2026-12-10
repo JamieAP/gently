@@ -46,8 +46,36 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private state directory contains NUL",
+            )
+        })?;
+        let fd = unsafe {
+            libc::open(
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dir = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let fmeta = dir.metadata()?;
+        if !fmeta.is_dir() || fmeta.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private directory must be an owned directory",
+            ));
+        }
+        if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -166,6 +194,15 @@ fn chmod_private_path(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        use std::os::unix::fs::MetadataExt;
+        let before = fs::symlink_metadata(path)?;
+        if before.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private state path is a symlink",
+            ));
+        }
+        validate_private_file(&before)?;
         if unsafe {
             libc::fchmodat(
                 libc::AT_FDCWD,
@@ -176,6 +213,16 @@ fn chmod_private_path(path: &Path) -> io::Result<()> {
         } != 0
         {
             return Err(io::Error::last_os_error());
+        }
+        let after = fs::symlink_metadata(path)?;
+        if after.file_type().is_symlink()
+            || after.dev() != before.dev()
+            || after.ino() != before.ino()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private state path changed during permission hardening",
+            ));
         }
         Ok(())
     }
@@ -230,17 +277,77 @@ pub fn open_private_file(path: &Path, append: bool) -> io::Result<File> {
         .write(true)
         .append(append)
         .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
     protect_options(&mut options);
     let file = options.open(path)?;
     protect_handle(&file)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (flags & libc::O_NONBLOCK) != 0
+            && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(file)
 }
 
-/// Write only after the file has owner-only permissions, including old files.
+struct TempCleanup(Option<std::path::PathBuf>);
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Write atomically after verifying any existing target has owner-only permissions.
 pub fn write_private_file(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
-    let mut file = open_private_file(path, false)?;
-    file.set_len(0)?;
-    file.write_all(bytes.as_ref())
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "private state path is a symlink",
+                ));
+            }
+            validate_private_file(&meta)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid private file name"))?;
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", gently_raw::new_raw_ref()));
+    let mut guard = TempCleanup(Some(tmp.clone()));
+    {
+        let mut file = create_private_file(&tmp)?;
+        file.write_all(bytes.as_ref())?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    guard.0 = None;
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -358,5 +465,33 @@ mod tests {
             fs::read_to_string(&target).unwrap(),
             "original fixture content"
         );
+    }
+
+    #[test]
+    fn open_private_file_rejects_fifo_and_write_is_atomic() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(open_private_file(&fifo, false).is_err());
+
+        let target = dir.path().join("atomic.txt");
+        write_private_file(&target, b"first").unwrap();
+        write_private_file(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let dir_target = dir.path().join("real-dir");
+        fs::create_dir(&dir_target).unwrap();
+        let sym_dir = dir.path().join("sym-dir");
+        std::os::unix::fs::symlink(&dir_target, &sym_dir).unwrap();
+        assert!(ensure_private_dir(&sym_dir).is_err());
     }
 }

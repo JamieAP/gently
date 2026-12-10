@@ -1514,6 +1514,8 @@ describe("span resources", () => {
     await ins("o100000000000000", "Bash", "own", [kv("gently.prompt_id", "own"), kv("gently.hook.turn_id", "message-turn"), kv("gently.hook.prompt_id", "p1")]);
     await ins("x100000000000000", "hook:Stop", "x2", [kv("gently.hook.turn_id", "x2")]);
     await ins("e100000000000000", "hook:Stop", "e-wrong", [kv("gently.hook.turn_id", "e-wrong"), kv("gently.hook.prompt_id", "")]);
+    // 0003 predates 0005's trace_generation_on_turn_id trigger; drop that trigger while testing 0003 in isolation.
+    await env.DB.exec("DROP TRIGGER IF EXISTS trace_generation_on_turn_id");
     const before = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(generation), 0) AS g FROM trace_generations").first<{ n: number; g: number }>();
     const read = async () => Object.fromEntries(
       (await env.DB.prepare("SELECT span_id, turn_id FROM spans WHERE trace_id = 'tr3'").all<{ span_id: string; turn_id: string | null }>()).results
@@ -1600,5 +1602,62 @@ describe("span resources", () => {
     await insertSpans({...env, DB: db}, "personal", "mac-main", flatten(body, MAC));
     expect(statements).toBeLessThanOrEqual(50);
     expect((await resourceRows()).results).toHaveLength(33);
+  });
+
+  it("fills turn_id on out-of-order updates, bumps generation on turn_id change, enforces turn_id on cursor, and picks non-null session_id/harness", async () => {
+    const traceId = "e2".repeat(16);
+    // Insert newer span with NULL turn_id and NULL session_id/harness first, then older span carrying them.
+    const newer = {
+      resourceSpans: [{
+        resource: { attributes: [] },
+        scopeSpans: [{ spans: [{
+          traceId, spanId: "e200000000000001", name: "root", kind: 1,
+          startTimeUnixNano: "1700000000000000200", endTimeUnixNano: "1700000000000000300", attributes: [],
+        }] }],
+      }],
+    };
+    const olderWithTurn = fixture(traceId, ["e200000000000001", "e200000000000002"], [
+      { key: "gently.session_id", value: { stringValue: "sess-coalesce" } },
+      { key: "gently.harness", value: { stringValue: "codex" } },
+    ]);
+    const spansArr = olderWithTurn.resourceSpans[0].scopeSpans[0].spans as Array<{ startTimeUnixNano: string; attributes: unknown[] }>;
+    spansArr[0].startTimeUnixNano = "1700000000000000100";
+    spansArr[0].attributes = [{ key: "gently.turn_id", value: { stringValue: "turn-a" } }];
+    spansArr[1].attributes = [{ key: "gently.turn_id", value: { stringValue: "turn-b" } }];
+
+    await post(newer);
+    const genBefore = await env.DB.prepare("SELECT generation FROM trace_generations WHERE trace_id = ?").bind(traceId).first<{ generation: number }>();
+    await post(olderWithTurn);
+    const span1 = await env.DB.prepare("SELECT turn_id FROM spans WHERE span_id = 'e200000000000001'").first<{ turn_id: string | null }>();
+    expect(span1?.turn_id).toBe("turn-a");
+    const genAfter = await env.DB.prepare("SELECT generation FROM trace_generations WHERE trace_id = ?").bind(traceId).first<{ generation: number }>();
+    expect((genAfter?.generation ?? 0)).toBeGreaterThan(genBefore?.generation ?? 0);
+
+    const traces = await query("op=traces&order=start_asc") as Array<{ trace_id: string; session_id: string | null; harness: string | null }>;
+    const row = traces.find((t) => t.trace_id === traceId);
+    expect(row?.session_id).toBe("sess-coalesce");
+    expect(row?.harness).toBe("codex");
+
+    // Cursor referencing span in turn-a must be rejected when querying turn_id=turn-b.
+    const page1 = await SELF.fetch(
+      `https://x/v1/query?tenant_id=personal&op=trace&page=1&trace_id=${traceId}&turn_id=turn-a&limit=1`,
+      { headers: { Authorization: BEARER } },
+    );
+    expect(page1.status).toBe(200);
+    // Construct a base64url cursor bound to turn-b that points at e200000000000001 (which belongs to turn-a).
+    const craftedCursor = btoa(JSON.stringify({
+      v: 1,
+      tenant: "personal",
+      trace: traceId,
+      turn: "turn-b",
+      generation: String(genAfter!.generation),
+      start: "1700000000000000100",
+      span: "e200000000000001",
+    })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const wrongTurn = await SELF.fetch(
+      `https://x/v1/query?tenant_id=personal&op=trace&page=1&trace_id=${traceId}&turn_id=turn-b&cursor=${craftedCursor}`,
+      { headers: { Authorization: BEARER } },
+    );
+    expect(wrongTurn.status).toBe(400);
   });
 });

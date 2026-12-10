@@ -375,7 +375,23 @@ async fn controller(cfg: &Config) -> Result<()> {
                 }
             }
             accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
+                let (mut stream, _) = match accepted {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        let transient = matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) || matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+                        if transient {
+                            tracing::warn!(error = %err, "transient service listener accept error");
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                };
                 let result: Result<()> = async {
                     same_user(&stream)?;
                     let bytes = receive(&mut stream).await?;

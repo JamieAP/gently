@@ -138,6 +138,12 @@ fn software_reader_identity_is_created_encrypted_and_unlocks_explicitly() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reader.identity.age");
     std::fs::write(&path, encrypted).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &path,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
     assert!(load_identities_with_passphrase(&path, "wrong synthetic passphrase").is_err());
     let identities =
         load_identities_with_passphrase(&path, "synthetic test passphrase only").unwrap();
@@ -250,6 +256,12 @@ fn explicit_reader_loads_identity_file_without_capture_key_access() {
     let id = generate_device_identity();
     let path = dir.path().join("synthetic-reader.agekey");
     std::fs::write(&path, id.to_string().expose_secret()).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &path,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
     let identities = load_identities(&path).unwrap();
     let encrypted = encrypt_bytes(&[id.to_public().to_string()], b"fixture").unwrap();
     assert_eq!(
@@ -284,6 +296,12 @@ fn encrypted_armored_identity_unlocks_with_explicit_reader_callback() {
     armored.write_all(&encrypted).unwrap();
     let armored = armored.finish().unwrap();
     std::fs::write(&path, armored).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &path,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
     let identities =
         load_identities_with_passphrase(&path, "synthetic armor test passphrase").unwrap();
     let ciphertext = encrypt_bytes(&[recipient], b"fixture").unwrap();
@@ -698,6 +716,12 @@ fn encrypted_plugin_identity_is_rejected_before_native_reader_conversion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("synthetic-plugin.identity.age");
     std::fs::write(&path, encrypted).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &path,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
     let result = load_identities_with_passphrase(&path, "synthetic plugin identity passphrase");
     assert!(result.is_err());
     // This contains a default plugin reference, never a real hardware identity.
@@ -1022,4 +1046,83 @@ fn bulk_stanzas_estimates_se_request_bytes_only_for_se_tags() {
     let (se_objs, _) = sealed_with_file_keys(1);
     let se_bulk = extract_bulk_stanzas(&se_objs[0]).unwrap();
     assert!(se_bulk.estimated_se_request_bytes() > 0);
+}
+
+#[test]
+fn oversized_age_header_or_excess_stanzas_fails_quickly_without_quadratic_scan() {
+    let start = std::time::Instant::now();
+    let mut header = b"age-encryption.org/v1\n-> X25519 ".to_vec();
+    header.extend(std::iter::repeat_n(b'a', 500_000));
+    header.extend_from_slice(b"\n--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\npayload");
+    assert!(validate_age_header_bounds(&header).is_err());
+    assert!(validate_sealed_blob_ciphertext(&header).is_err());
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(200),
+        "oversized header took {:?}",
+        start.elapsed()
+    );
+
+    let mut many_stanzas = b"age-encryption.org/v1\n".to_vec();
+    for _ in 0..(MAX_AGE_STANZAS + 1) {
+        many_stanzas.extend_from_slice(b"-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+    }
+    many_stanzas.extend_from_slice(b"--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\npayload");
+    assert!(validate_age_header_bounds(&many_stanzas).is_err());
+}
+
+#[test]
+fn seal_chunked_handles_empty_bindings_and_assemble_rejects_extra_fields() {
+    let (ids, manifest, pin, owner) = readers();
+    let verified =
+        VerifiedManifest::verify(&sign_manifest(manifest, &owner).unwrap(), &pin).unwrap();
+    let reader = ReaderIdentities::from_native(vec![ids.into_iter().next().unwrap()]);
+    let ctx = context();
+    let big = "a".repeat(300_000);
+    let objs = seal_chunked(
+        &verified,
+        ctx.clone(),
+        BTreeMap::from([("gently.tool_response".into(), big.clone())]),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(objs.len() > 2);
+    let opened = open_all(&objs.iter().collect::<Vec<_>>(), &reader).unwrap();
+    let (manifest_payload, chunks) = opened.split_last().unwrap();
+    assert!(manifest_payload.bindings.is_empty());
+    let reassembled = assemble_chunked(manifest_payload, chunks).unwrap();
+    assert_eq!(reassembled.fields["gently.tool_response"], big);
+
+    let mut opened_smuggled = open_all(&objs.iter().collect::<Vec<_>>(), &reader).unwrap();
+    let mut smuggled_manifest = opened_smuggled.pop().unwrap();
+    smuggled_manifest
+        .fields
+        .insert("gently.extra".into(), "smuggled".into());
+    assert!(assemble_chunked(&smuggled_manifest, &opened_smuggled).is_err());
+
+    let mut opened_chunk_tamper = open_all(&objs.iter().collect::<Vec<_>>(), &reader).unwrap();
+    let clean_manifest = opened_chunk_tamper.pop().unwrap();
+    opened_chunk_tamper[0]
+        .fields
+        .insert("gently.extra".into(), "smuggled".into());
+    assert!(assemble_chunked(&clean_manifest, &opened_chunk_tamper).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn load_identities_rejects_permissive_mode_and_symlinks() {
+    use age::secrecy::ExposeSecret;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let id = generate_device_identity();
+    let open_path = dir.path().join("open.agekey");
+    std::fs::write(&open_path, id.to_string().expose_secret()).unwrap();
+    std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(load_identities(&open_path).is_err());
+
+    let strict_path = dir.path().join("strict.agekey");
+    std::fs::write(&strict_path, id.to_string().expose_secret()).unwrap();
+    std::fs::set_permissions(&strict_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link_path = dir.path().join("link.agekey");
+    std::os::unix::fs::symlink(&strict_path, &link_path).unwrap();
+    assert!(load_identities(&link_path).is_err());
 }
