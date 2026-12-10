@@ -26,3 +26,38 @@ hostname = "0.4"
 jaq-core = "3"
 jaq-json = "2"
 jaq-std = "3"
+
+# Optimize pure-crypto external crates in dev/test builds so test suites
+# exercising many AEAD/hash/ECC iterations aren't bottlenecked by opt-level = 0.
+[profile.dev.package.chacha20poly1305]
+opt-level = 2
+
+[profile.dev.package.chacha20]
+opt-level = 2
+
+[profile.dev.package.poly1305]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+[profile.dev.package.p256]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.jaq-core]
+opt-level = 2
+
+[profile.dev.package.jaq-json]
+opt-level = 2
+
+[profile.dev.package.jaq-std]
+opt-level = 2

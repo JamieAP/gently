@@ -56,9 +56,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-v2-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-v3-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-v2-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-v3-
       - name: Cache pinned RustSec scanner
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -71,68 +71,8 @@ jobs:
           node --version
           npm --version
           python3 --version
-      - name: Rust formatting, regression tests and lint
-        run: |
-          cargo fmt --all -- --check
-          cargo test --locked
-          cargo clippy --locked --all-targets -- -D warnings
-      - name: Build CLI binary from source
-        run: cargo build --locked --bin gently
-      - name: Worker dependencies, tests and type checking
-        working-directory: worker
-        run: |
-          npm ci --ignore-scripts
-          npm test
-          npm run typecheck
-      - name: Launcher regression tests
-        run: |
-          python3 - <<'PY'
-          import concurrent.futures, glob, os, subprocess, sys, time
-
-          files = sorted(glob.glob("scripts/test_*.py"))
-          assert files, "no scripts/test_*.py modules discovered"
-          heavy = [
-              "scripts/test_usage_backfill.py",
-              "scripts/test_public_repo_sanity.py",
-              "scripts/test_collector_local.py",
-              "scripts/test_usage_completeness.py",
-              "scripts/test_usage_rollups.py",
-          ]
-          files = [f for f in heavy if f in files] + [f for f in files if f not in heavy]
-
-          def run_module(path):
-              start = time.monotonic()
-              proc = subprocess.run(
-                  [sys.executable, "-m", "unittest", path],
-                  capture_output=True,
-                  text=True,
-                  check=False,
-              )
-              return path, proc.returncode, time.monotonic() - start, proc.stdout, proc.stderr
-
-          workers = min(len(files), max(4, (os.cpu_count() or 2) * 2))
-          t0 = time.monotonic()
-          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-              results = list(pool.map(run_module, files))
-
-          failed = False
-          for path, code, elapsed, stdout, stderr in results:
-              status = "OK" if code == 0 else f"FAIL({code})"
-              print(f"{status:8s} {elapsed:5.2f}s {path}")
-              if code != 0:
-                  failed = True
-                  if stdout:
-                      print(stdout, end="")
-                  if stderr:
-                      print(stderr, end="", file=sys.stderr)
-          print(f"Ran {len(files)} test modules in {time.monotonic() - t0:.2f}s (workers={workers})")
-          sys.exit(1 if failed else 0)
-          PY
-      - name: Documentation dependency and build validation
-        run: |
-          npm ci --prefix docs --ignore-scripts
-          npm test --prefix docs
-          npm run --prefix docs build
+      - name: Compile and validate Rust, Worker, Docs and launchers
+        run: python3 scripts/ci-validate.py
       - name: Real CLI, encrypted readers, Wrangler and D1 acceptance
         run: python3 scripts/acceptance-local.py --binary target/debug/gently
       # Last, so a newly published advisory or an audit endpoint outage fails the
