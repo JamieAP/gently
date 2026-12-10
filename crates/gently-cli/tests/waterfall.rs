@@ -92,6 +92,7 @@ fn trace_waterfall_queries_the_collector() {
                 Err(error) => panic!("collector accept: {error}"),
             }
         };
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
