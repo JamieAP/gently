@@ -87,12 +87,18 @@ def _uds_call(sock_path: Path, payload: bytes) -> dict:
         except OSError:
             pass
         buf = b""
-        while True:
-            chunk = client.recv(65536)
+        while b"\n" not in buf:
+            try:
+                chunk = client.recv(65536)
+            except ConnectionResetError:
+                if b"\n" in buf:
+                    break
+                raise
             if not chunk:
                 break
             buf += chunk
-        return json.loads(buf.decode("utf-8"))
+        line = buf.split(b"\n", 1)[0]
+        return json.loads(line.decode("utf-8"))
 
 
 class SemanticWorkerTests(unittest.TestCase):

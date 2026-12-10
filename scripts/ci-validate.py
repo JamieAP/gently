@@ -229,9 +229,9 @@ def main():
         ))
 
     tasks = []
-    # Front-load heaviest Rust bins, heavy Python modules, Cargo doc+clippy, and Worker before tail tests.
+    # Front-load the Cargo-locked doc+clippy stream (longest single task on CI)
+    # and heaviest Rust/Worker/Python suites at t=0 of Phase 2.
     heavy_count = sum(1 for item in sorted_bins if item["name"] in heavy_rank)
-    tasks.extend(rust_tasks[:heavy_count])
     tasks.append((
         "cargo:doc+clippy",
         [
@@ -239,6 +239,7 @@ def main():
             (["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"], REPO, None),
         ],
     ))
+    tasks.extend(rust_tasks[:heavy_count])
     tasks.append((
         "worker:test+typecheck",
         [

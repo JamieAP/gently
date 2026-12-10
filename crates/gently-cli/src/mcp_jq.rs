@@ -780,9 +780,16 @@ mod tests {
         let as_chain = format!("{} .", ". as $x | ".repeat(300));
         assert!(apply(json!(1), Some(&as_chain)).is_err());
         // Valid >16 MiB (20 MiB) payload succeeds through the subprocess worker input limit.
+        // Use extra headroom under parallel CI contention for debug-build JSON handling;
+        // production `apply()` still enforces `JQ_TIMEOUT` (5s).
         let large_text = "x".repeat(20 * 1024 * 1024);
         assert_eq!(
-            apply(json!({"big": large_text}), Some("keys")).unwrap(),
+            apply_with_timeout(
+                json!({"big": large_text}),
+                Some("keys"),
+                Duration::from_secs(20),
+            )
+            .unwrap(),
             json!(["big"])
         );
         // Legitimate object keys / field names matching keywords remain allowed.
