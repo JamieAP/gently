@@ -1,5 +1,5 @@
 import { flatten } from "./otlp.js";
-import { insertSpans, traces, trace, tracePage, turns, spans, stats } from "./d1.js";
+import { insertSpans, traces, trace, tracePage, turns, spans, stats, searchMetadata } from "./d1.js";
 import type { Env } from "./d1.js";
 import { authenticate, ID_PATTERN } from "./auth.js";
 import { ClientError, jsonResponse, readJson, storageLimitResponse } from "./http.js";
@@ -148,6 +148,29 @@ export default {
             kind: url.searchParams.get("kind"),
             since: url.searchParams.get("since"),
             until: url.searchParams.get("until"),
+            limit: url.searchParams.get("limit"),
+            offset: url.searchParams.get("offset"),
+            order: url.searchParams.get("order"),
+          });
+          return jsonResponse(result);
+        }
+
+        if (op === "search_metadata") {
+          const result = await searchMetadata(env, tenantId, {
+            query: url.searchParams.get("query"),
+            trace_id: url.searchParams.get("trace_id"),
+            turn_id: url.searchParams.get("turn_id"),
+            session_id: url.searchParams.get("session_id"),
+            harness: url.searchParams.get("harness"),
+            cwd: url.searchParams.get("cwd"),
+            tool_name: url.searchParams.get("tool_name"),
+            tool_category: url.searchParams.get("tool_category"),
+            name: url.searchParams.get("name"),
+            status: url.searchParams.get("status"),
+            kind: url.searchParams.get("kind"),
+            since: url.searchParams.get("since"),
+            until: url.searchParams.get("until"),
+            include_hooks: url.searchParams.get("include_hooks"),
             limit: url.searchParams.get("limit"),
             offset: url.searchParams.get("offset"),
             order: url.searchParams.get("order"),

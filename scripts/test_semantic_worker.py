@@ -1,0 +1,289 @@
+import base64
+from dataclasses import dataclass
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import struct
+import tempfile
+import threading
+import unittest
+
+REPO = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "gently_semantic_worker",
+    REPO / "scripts" / "gently-semantic-worker.py",
+)
+worker = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(worker)
+
+
+@dataclass
+class _MockSpec:
+    served_id: str
+    model_ref: str
+    role: str
+
+
+class _MockRegistry:
+    def __init__(self, fail_message=None):
+        self.idle_timeout_s = 900.0
+        self.fail_message = fail_message
+
+    def descriptors(self):
+        return [
+            {
+                "id": worker.DEFAULT_EMBED_ID,
+                "role": "embedding",
+                "model_ref": worker.DEFAULT_EMBED_MODEL,
+                "loaded": True,
+                "resolved": self.fail_message is None,
+            },
+            {
+                "id": worker.DEFAULT_RERANK_ID,
+                "role": "rerank",
+                "model_ref": worker.DEFAULT_RERANK_MODEL,
+                "loaded": False,
+                "resolved": self.fail_message is None,
+            },
+        ]
+
+    def embed(self, texts, *, model=None, instruction=None):
+        if self.fail_message:
+            raise RuntimeError(f"{self.fail_message}: secret-input-must-not-echo")
+        vectors = []
+        for idx, text in enumerate(texts):
+            v = [0.0] * 4
+            v[idx % 4] = 1.0
+            if "canary" in text:
+                v[0] = 2.0
+            norm = sum(x * x for x in v) ** 0.5
+            vectors.append([x / norm for x in v])
+        return (
+            vectors,
+            _MockSpec(model or worker.DEFAULT_EMBED_ID, worker.DEFAULT_EMBED_MODEL, "embedding"),
+            sum(len(t.split()) for t in texts),
+        )
+
+    def rerank(self, query, documents, *, model=None, instruction=None):
+        if self.fail_message:
+            raise RuntimeError(self.fail_message)
+        scores = [0.91 if "canary" in d else 0.04 for d in documents]
+        return (
+            scores,
+            _MockSpec(model or worker.DEFAULT_RERANK_ID, worker.DEFAULT_RERANK_MODEL, "rerank"),
+            len(query.split()) + sum(len(d.split()) for d in documents),
+        )
+
+
+def _uds_call(sock_path: Path, payload: bytes) -> dict:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.connect(str(sock_path))
+        client.sendall(payload)
+        client.shutdown(socket.SHUT_WR)
+        buf = b""
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return json.loads(buf.decode("utf-8"))
+
+
+class SemanticWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.sock_dir = self.root / "sockdir"
+        self.sock_path = self.sock_dir / "semantic.sock"
+        self.service = worker.SemanticService(_MockRegistry(), default_dim=4)
+        self.server = worker.create_server(self.sock_path, self.service)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_socket_permissions_and_health(self):
+        self.assertEqual(stat.S_IMODE(self.sock_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.sock_path.stat().st_mode), 0o600)
+        health = worker.check_socket(self.sock_path)
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["dim"], 4)
+        self.assertTrue(health["embed_resolved"])
+        self.assertTrue(health["rerank_resolved"])
+
+    def test_refuses_symlink_and_regular_file_at_socket_path(self):
+        symlink = self.root / "sym.sock"
+        target = self.root / "target"
+        target.write_text("do-not-delete")
+        symlink.symlink_to(target)
+        with self.assertRaises(RuntimeError):
+            worker.refuse_unsafe_socket_path(symlink)
+        self.assertEqual(target.read_text(), "do-not-delete")
+
+        regular = self.root / "regular.sock"
+        regular.write_text("keep-me")
+        with self.assertRaises(RuntimeError):
+            worker.refuse_unsafe_socket_path(regular)
+        self.assertEqual(regular.read_text(), "keep-me")
+
+    def test_embed_and_rerank_pack_f32_accurately(self):
+        resp = _uds_call(
+            self.sock_path,
+            json.dumps(
+                {"op": "embed", "texts": ["alpha canary", "beta"], "instruction": "inst"}
+            ).encode()
+            + b"\n",
+        )
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["dim"], 4)
+        self.assertEqual(resp["count"], 2)
+        raw_bytes = base64.b64decode(resp["vectors_f32_b64"])
+        floats = struct.unpack("<8f", raw_bytes)
+        norm0 = sum(x * x for x in floats[:4]) ** 0.5
+        self.assertAlmostEqual(norm0, 1.0, places=5)
+        self.assertAlmostEqual(floats[5], 1.0, places=5)
+
+        rerank = _uds_call(
+            self.sock_path,
+            json.dumps({"op": "rerank", "query": "find", "documents": ["has canary", "noise"]}).encode()
+            + b"\n",
+        )
+        self.assertTrue(rerank["ok"])
+        self.assertAlmostEqual(rerank["scores"][0], 0.91, places=4)
+        self.assertAlmostEqual(rerank["scores"][1], 0.04, places=4)
+
+    def test_errors_are_structured_and_missing_checkpoint_gives_pull_hint(self):
+        oversize = b"{" + b"a" * (worker.MAX_REQUEST_BYTES + 10) + b"}\n"
+        resp = _uds_call(self.sock_path, oversize)
+        self.assertFalse(resp["ok"])
+        self.assertIn("exceeds", resp["error"])
+
+        secret = "SUPER_SECRET_USER_PROMPT"
+        missing_service = worker.SemanticService(
+            _MockRegistry(fail_message="Model mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ is not cached")
+        )
+        err_resp = missing_service.handle_request({"op": "embed", "texts": [secret]})
+        self.assertFalse(err_resp["ok"])
+        self.assertIn("mtplx pull", err_resp["error"])
+        self.assertNotIn(secret, err_resp["error"])
+
+        empty_exc_service = worker.SemanticService(_MockRegistry(fail_message=""))
+        # Force RuntimeError() with empty string by calling _safe_error directly
+        safe_empty = worker._safe_error(RuntimeError())
+        self.assertEqual(safe_empty, "retrieval backend error (RuntimeError)")
+
+        # Non-cached generic error must NOT echo raw exception details (like secret input)
+        generic_err_service = worker.SemanticService(_MockRegistry(fail_message="tokenizer failure"))
+        generic_resp = generic_err_service.handle_request({"op": "embed", "texts": [secret]})
+        self.assertFalse(generic_resp["ok"])
+        self.assertNotIn(secret, generic_resp["error"])
+        self.assertNotIn("secret-input-must-not-echo", generic_resp["error"])
+
+    def test_text_char_limit_accepts_full_docs_up_to_limit_and_rejects_oversize(self):
+        service = worker.SemanticService(_MockRegistry(), default_dim=4)
+        ok_resp = service.handle_request({"op": "embed", "texts": ["x" * worker.MAX_TEXT_CHARS]})
+        self.assertTrue(ok_resp["ok"])
+        too_long = service.handle_request({"op": "embed", "texts": ["x" * (worker.MAX_TEXT_CHARS + 1)]})
+        self.assertFalse(too_long["ok"])
+        self.assertIn("65536", too_long["error"])
+
+        rr_ok = service.handle_request({
+            "op": "rerank",
+            "query": "test",
+            "documents": ["d" * worker.MAX_TEXT_CHARS],
+        })
+        self.assertTrue(rr_ok["ok"])
+        rr_long = service.handle_request({
+            "op": "rerank",
+            "query": "test",
+            "documents": ["d" * (worker.MAX_TEXT_CHARS + 1)],
+        })
+        self.assertFalse(rr_long["ok"])
+
+    def test_idle_reaper_calls_unload_idle_and_socket_checks_enforce_exact_modes(self):
+        unloaded = threading.Event()
+
+        class _IdleRegistry(_MockRegistry):
+            def unload_idle(self):
+                unloaded.set()
+
+        idle_service = worker.SemanticService(_IdleRegistry(), default_dim=4)
+        stop_event = threading.Event()
+        thread = worker.start_idle_reaper(idle_service, stop_event, 2.0)
+        self.assertIsNotNone(thread)
+        self.assertTrue(unloaded.wait(timeout=3.0))
+        stop_event.set()
+        thread.join(timeout=2.0)
+
+        # Socket permissions check must reject group/world readable sockets and wrong parent dir perms.
+        os.chmod(self.sock_path, 0o644)
+        try:
+            with self.assertRaises(RuntimeError):
+                worker.check_socket(self.sock_path)
+        finally:
+            os.chmod(self.sock_path, 0o600)
+
+    def test_idle_timeout_and_broken_pipe_disconnect_do_not_crash_server(self):
+        # Connect without sending anything and immediately close / timeout, then ensure
+        # the server continues answering health checks cleanly.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(str(self.sock_path))
+            s.sendall(b'{"op":"health"}')  # no newline -> EOF on close
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s2:
+            s2.connect(str(self.sock_path))
+            s2.sendall(b'{"op":"health"}\n')
+        health = worker.check_socket(self.sock_path)
+        self.assertTrue(health["ok"])
+
+        # Health returns cached descriptors even while _op_lock is held by an active inference call.
+        self.assertTrue(self.service._op_lock.acquire(timeout=1.0))
+        try:
+            fast_health = worker.check_socket(self.sock_path, timeout=1.0)
+            self.assertTrue(fast_health["ok"])
+        finally:
+            self.service._op_lock.release()
+
+    def test_op_health_handles_descriptor_exceptions_without_leaking_lock(self):
+        class _FailingDescRegistry(_MockRegistry):
+            def descriptors(self):
+                raise RuntimeError("descriptor probe failed")
+
+        failing = worker.SemanticService(_FailingDescRegistry(), default_dim=4)
+        resp = failing.handle_request({"op": "health"})
+        self.assertFalse(resp["ok"])
+        self.assertIn("health check failed", resp["error"])
+        # Lock must be released in finally even on exception.
+        acquired = failing._op_lock.acquire(blocking=False)
+        self.assertTrue(acquired)
+        failing._op_lock.release()
+
+    def test_trim_mlx_cache_and_sequential_rerank_batches(self):
+        # _trim_mlx_cache_if_large() is a safe no-op even when mlx is absent.
+        worker._trim_mlx_cache_if_large()
+
+        scores = []
+        for batch in (
+            ["has canary alpha", "noise one", "noise two", "noise three"],
+            ["has canary beta", "noise four"],
+        ):
+            rr = _uds_call(
+                self.sock_path,
+                json.dumps({"op": "rerank", "query": "find", "documents": batch}).encode() + b"\n",
+            )
+            self.assertTrue(rr["ok"])
+            scores.extend(rr["scores"])
+        self.assertEqual(len(scores), 6)
+        self.assertAlmostEqual(scores[0], 0.91, places=4)
+        self.assertAlmostEqual(scores[4], 0.91, places=4)
+        self.assertAlmostEqual(scores[5], 0.04, places=4)
+
+
+if __name__ == "__main__":
+    unittest.main()

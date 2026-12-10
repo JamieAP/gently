@@ -20,16 +20,27 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub mod enrollment;
 mod private_prompt;
 mod se_plugin;
 pub use private_prompt::prompt_reader_passphrase;
+pub use se_plugin::{BulkFileKey, BulkStanzas};
 
 pub const VERSION: u32 = 1;
 pub const MAX_PLAINTEXT_BYTES: usize = 256 * 1024;
 pub const MAX_CIPHERTEXT_BYTES: usize = 512 * 1024;
+/// Maximum plaintext bytes for a single age-sealed binary blob (e.g. vector shard).
+pub const MAX_SEALED_BLOB_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum ciphertext bytes for a single age-sealed binary blob.
+pub const MAX_SEALED_BLOB_CIPHERTEXT_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum objects decrypted in a single batch query call.
+pub const MAX_BATCH_OBJECTS: usize = 1024;
+/// Maximum object headers unwrapped in a single local bulk-indexing session.
+pub const MAX_BULK_INDEX_OBJECTS: usize = 25_000;
+/// Safe upper bound for phase-1 SE stanza request bytes in one bulk-indexing session.
+pub const MAX_BULK_SESSION_REQUEST_BYTES: usize = se_plugin::MAX_BULK_SESSION_REQUEST_BYTES;
 /// Maximum complete raw event envelope accepted by chunked capture.
 pub const MAX_CHUNKED_BYTES: usize = 8 * 1024 * 1024;
 const RAW_CHUNK_BYTES: usize = 128 * 1024;
@@ -49,6 +60,10 @@ impl ReaderIdentities {
             native: identities.into_iter().map(|id| Box::new(id) as _).collect(),
             external: None,
         }
+    }
+
+    pub fn has_native(&self) -> bool {
+        !self.native.is_empty()
     }
 }
 fn trusted_binary_path(path: &Path) -> bool {
@@ -304,6 +319,13 @@ pub struct RawPayload {
     pub fields: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, Vec<String>>,
 }
+impl Drop for RawPayload {
+    fn drop(&mut self) {
+        for value in self.fields.values_mut() {
+            value.zeroize();
+        }
+    }
+}
 
 /// Authenticated, encrypted manifest for a multi-object raw event. The
 /// manifest itself is stored as a normal small `RawObject`; each listed part
@@ -330,12 +352,22 @@ pub fn new_raw_ref() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+pub fn random_hex_id() -> Result<String> {
+    Ok(new_raw_ref())
+}
+
 pub fn seal(
     manifest: &VerifiedManifest,
     context: RawContext,
     fields: BTreeMap<String, String>,
     bindings: BTreeMap<String, Vec<String>>,
 ) -> Result<RawObject> {
+    let payload = RawPayload {
+        version: VERSION,
+        context: context.clone(),
+        fields,
+        bindings,
+    };
     validate_context(&context)?;
     if context.tenant_id != manifest.0.tenant_id || context.key_epoch != manifest.0.key_epoch {
         return Err(Error::Invalid(
@@ -347,12 +379,6 @@ pub fn seal(
             "recipient manifest expired; enroll refreshed policy locally",
         ));
     }
-    let payload = RawPayload {
-        version: VERSION,
-        context: context.clone(),
-        fields,
-        bindings,
-    };
     validate_payload(&payload)?;
     let bytes = Zeroizing::new(
         serde_json::to_vec(&payload)
@@ -382,18 +408,18 @@ pub fn seal_chunked(
     fields: BTreeMap<String, String>,
     bindings: BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<RawObject>> {
-    validate_context(&context)?;
-    if context.tenant_id != manifest.0.tenant_id || context.key_epoch != manifest.0.key_epoch {
-        return Err(Error::Invalid(
-            "capture context does not match recipient manifest",
-        ));
-    }
     let payload = RawPayload {
         version: VERSION,
         context: context.clone(),
         fields,
         bindings,
     };
+    validate_context(&context)?;
+    if context.tenant_id != manifest.0.tenant_id || context.key_epoch != manifest.0.key_epoch {
+        return Err(Error::Invalid(
+            "capture context does not match recipient manifest",
+        ));
+    }
     validate_payload(&payload)?;
     let serialized = Zeroizing::new(
         serde_json::to_vec(&payload)
@@ -529,9 +555,11 @@ pub fn assemble_chunked(
             .fields
             .get(CHUNK_DATA_FIELD)
             .ok_or(Error::Invalid("raw chunk data is missing"))?;
-        let bytes = STANDARD
-            .decode(encoded)
-            .map_err(|_| Error::Invalid("raw chunk encoding is invalid"))?;
+        let bytes = Zeroizing::new(
+            STANDARD
+                .decode(encoded)
+                .map_err(|_| Error::Invalid("raw chunk encoding is invalid"))?,
+        );
         if bytes.len() != descriptor.bytes
             || blake3::hash(&bytes).to_hex().as_str() != descriptor.checksum
         {
@@ -628,22 +656,92 @@ pub fn open(
     authenticated_payload(&bytes, expected)
 }
 
+/// Encrypt binary payload bytes to all recipients in a verified manifest.
+/// Runs natively without touching reader keys or plugins.
+pub fn seal_blob(manifest: &VerifiedManifest, plaintext: &[u8]) -> Result<Vec<u8>> {
+    if manifest.0.expires_unix_secs <= now_unix_secs()? {
+        return Err(Error::Invalid(
+            "recipient manifest expired; enroll refreshed policy locally",
+        ));
+    }
+    if plaintext.len() > MAX_SEALED_BLOB_PLAINTEXT_BYTES {
+        return Err(Error::Oversized("sealed blob plaintext"));
+    }
+    let recipient_strs: Vec<String> = manifest
+        .0
+        .readers
+        .iter()
+        .map(|r| r.recipient.clone())
+        .collect();
+    let recipients = native_recipients(&recipient_strs)?;
+    let encryptor =
+        age::Encryptor::with_recipients(recipients.iter().map(|r| &**r as &dyn age::Recipient))
+            .map_err(|_| Error::Crypto("could not wrap age file key"))?;
+    let mut bytes = Vec::new();
+    let mut writer = encryptor.wrap_output(&mut bytes)?;
+    writer.write_all(plaintext)?;
+    writer.finish()?;
+    if bytes.len() > MAX_SEALED_BLOB_CIPHERTEXT_BYTES {
+        return Err(Error::Oversized("sealed blob ciphertext"));
+    }
+    validate_sealed_blob_ciphertext(&bytes)?;
+    Ok(bytes)
+}
+
 /// Open each object against its own context in one decryption batch, so a
 /// hardware reader asks for user presence once per call, not once per object.
 pub fn open_all(objects: &[&RawObject], identities: &ReaderIdentities) -> Result<Vec<RawPayload>> {
+    let (payloads, _) = open_all_with_extra_blobs(objects, &[], 0, identities)?;
+    Ok(payloads)
+}
+
+/// Combined batch result: opened raw payloads plus opened sealed binary blobs.
+pub type OpenedBatch = (Vec<RawPayload>, Vec<Zeroizing<Vec<u8>>>);
+
+/// Open `RawObject`s together with opaque age-sealed binary blobs in one
+/// single decryption batch (so a hardware reader prompts for presence once).
+pub fn open_all_with_extra_blobs(
+    objects: &[&RawObject],
+    extra_blobs: &[&[u8]],
+    max_blob_bytes: usize,
+    identities: &ReaderIdentities,
+) -> Result<OpenedBatch> {
+    if max_blob_bytes > MAX_SEALED_BLOB_PLAINTEXT_BYTES {
+        return Err(Error::Invalid("decryption limit exceeds supported maximum"));
+    }
+    let total = objects
+        .len()
+        .checked_add(extra_blobs.len())
+        .ok_or(Error::Oversized("raw decryption batch"))?;
+    if total > MAX_BATCH_OBJECTS {
+        return Err(Error::Oversized("raw decryption batch"));
+    }
     for object in objects {
         object.validate()?;
         validate_context(&object.context)?;
     }
-    let ciphertexts: Vec<&str> = objects
+    for blob in extra_blobs {
+        validate_sealed_blob_ciphertext(blob)?;
+    }
+    let decoded_objects: Vec<Vec<u8>> = objects
         .iter()
-        .map(|object| object.ciphertext_b64.as_str())
-        .collect();
-    decrypt_all(&ciphertexts, identities, MAX_PLAINTEXT_BYTES)?
+        .map(|object| decode_ciphertext(&object.ciphertext_b64))
+        .collect::<Result<Vec<_>>>()?;
+    let mut items: Vec<(&[u8], usize)> = Vec::with_capacity(total);
+    for bytes in &decoded_objects {
+        items.push((bytes.as_slice(), MAX_PLAINTEXT_BYTES));
+    }
+    for blob in extra_blobs {
+        items.push((*blob, max_blob_bytes));
+    }
+    let mut plaintexts = decrypt_all_raw(&items, identities)?;
+    let blob_plaintexts = plaintexts.split_off(objects.len());
+    let payloads = plaintexts
         .iter()
         .zip(objects)
         .map(|(bytes, object)| authenticated_payload(bytes, &object.context))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((payloads, blob_plaintexts))
 }
 
 fn authenticated_payload(bytes: &[u8], expected: &RawContext) -> Result<RawPayload> {
@@ -698,41 +796,91 @@ pub fn decrypt_all(
     if max_bytes > MAX_PLAINTEXT_BYTES {
         return Err(Error::Invalid("decryption limit exceeds supported maximum"));
     }
+    if ciphertexts_b64.len() > MAX_BATCH_OBJECTS {
+        return Err(Error::Oversized("raw decryption batch"));
+    }
     let ciphertexts = ciphertexts_b64
         .iter()
         .map(|ciphertext| decode_ciphertext(ciphertext))
         .collect::<Result<Vec<_>>>()?;
-    let native = |bytes: &[u8]| {
-        decrypt_with(
+    let items: Vec<(&[u8], usize)> = ciphertexts
+        .iter()
+        .map(|bytes| (bytes.as_slice(), max_bytes))
+        .collect();
+    decrypt_all_raw(&items, identities)
+}
+
+/// All-or-nothing batch decryption for binary `age` blobs created by `seal_blob`.
+pub fn decrypt_blobs(
+    ciphertexts: &[&[u8]],
+    identities: &ReaderIdentities,
+    max_bytes: usize,
+) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    if max_bytes > MAX_SEALED_BLOB_PLAINTEXT_BYTES {
+        return Err(Error::Invalid("decryption limit exceeds supported maximum"));
+    }
+    if ciphertexts.len() > MAX_BATCH_OBJECTS {
+        return Err(Error::Oversized("raw decryption batch"));
+    }
+    for blob in ciphertexts {
+        validate_sealed_blob_ciphertext(blob)?;
+    }
+    let items: Vec<(&[u8], usize)> = ciphertexts.iter().map(|blob| (*blob, max_bytes)).collect();
+    decrypt_all_raw(&items, identities)
+}
+
+fn decrypt_all_raw(
+    items: &[(&[u8], usize)],
+    identities: &ReaderIdentities,
+) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    if items.len() > MAX_BATCH_OBJECTS {
+        return Err(Error::Oversized("raw decryption batch"));
+    }
+    for &(_, max_bytes) in items {
+        if max_bytes > MAX_SEALED_BLOB_PLAINTEXT_BYTES {
+            return Err(Error::Invalid("decryption limit exceeds supported maximum"));
+        }
+    }
+    let native = |bytes: &[u8], limit: usize| {
+        decrypt_native(
             bytes,
             identities.native.iter().map(|i| &**i as &dyn age::Identity),
-            max_bytes,
+            limit,
         )
     };
     let Some(plugin) = &identities.external else {
-        return ciphertexts.iter().map(|bytes| native(bytes)).collect();
+        return items
+            .iter()
+            .map(|&(bytes, limit)| match native(bytes, limit) {
+                Ok(plaintext) => Ok(plaintext),
+                Err(NativeDecryptError::NoMatchingKeys) => {
+                    Err(Error::Crypto("reader could not decrypt ciphertext"))
+                }
+                Err(NativeDecryptError::Failed(error)) => Err(error),
+            })
+            .collect();
     };
     // Software identities in the same file need no prompt; only what they
-    // cannot open goes to the enclave. An oversized payload fails the batch
-    // here: the enclave would unwrap the same key and hit the same limit.
-    let mut plaintexts: Vec<Option<Zeroizing<Vec<u8>>>> = ciphertexts
+    // lack a matching key for goes to the enclave. Real header/MAC/size errors
+    // fail the batch here without triggering an enclave prompt.
+    let mut plaintexts: Vec<Option<Zeroizing<Vec<u8>>>> = items
         .iter()
-        .map(|bytes| match identities.native.is_empty() {
+        .map(|&(bytes, limit)| match identities.native.is_empty() {
             true => Ok(None),
-            false => match native(bytes) {
+            false => match native(bytes, limit) {
                 Ok(plaintext) => Ok(Some(plaintext)),
-                Err(Error::Oversized(what)) => Err(Error::Oversized(what)),
-                Err(_) => Ok(None),
+                Err(NativeDecryptError::NoMatchingKeys) => Ok(None),
+                Err(NativeDecryptError::Failed(error)) => Err(error),
             },
         })
         .collect::<Result<_>>()?;
-    let pending: Vec<usize> = (0..ciphertexts.len())
+    let pending: Vec<usize> = (0..items.len())
         .filter(|&index| plaintexts[index].is_none())
         .collect();
     if !pending.is_empty() {
         let headers = pending
             .iter()
-            .map(|&index| header_stanzas(&ciphertexts[index]))
+            .map(|&index| header_stanzas(items[index].0))
             .collect::<Result<Vec<_>>>()?;
         let keys = se_plugin::unwrap_file_keys(
             plugin,
@@ -741,9 +889,9 @@ pub fn decrypt_all(
         )?;
         for (&index, key) in pending.iter().zip(&keys) {
             plaintexts[index] = Some(decrypt_with(
-                &ciphertexts[index],
+                items[index].0,
                 std::iter::once(key as &dyn age::Identity),
-                max_bytes,
+                items[index].1,
             )?);
         }
     }
@@ -751,6 +899,109 @@ pub fn decrypt_all(
         .into_iter()
         .map(|plaintext| plaintext.ok_or(Error::Crypto("reader could not decrypt ciphertext")))
         .collect()
+}
+
+fn validate_and_decode_object(object: &RawObject) -> Result<Vec<u8>> {
+    validate_context(&object.context)?;
+    if object.version != VERSION {
+        return Err(Error::Invalid("unsupported raw object version"));
+    }
+    if object.ciphertext_b64.is_empty() {
+        return Err(Error::Invalid("raw object ciphertext is empty"));
+    }
+    let bytes = decode_ciphertext(&object.ciphertext_b64)?;
+    let _ = decryptor(&bytes)?;
+    Ok(bytes)
+}
+
+/// Validate a raw object and extract only its recipient header stanzas so large
+/// semantic-indexing runs can unwrap up to `MAX_BULK_INDEX_OBJECTS` headers in
+/// one Secure Enclave session without holding ciphertext payloads in RAM.
+pub fn extract_bulk_stanzas(object: &RawObject) -> Result<BulkStanzas> {
+    let bytes = validate_and_decode_object(object)?;
+    Ok(BulkStanzas(header_stanzas(&bytes)?))
+}
+
+impl BulkStanzas {
+    /// Estimate phase-1 wire bytes added to an `age-plugin-se` unwrap session.
+    pub fn estimated_se_request_bytes(&self) -> usize {
+        se_plugin::estimated_se_stanzas_request_bytes(&self.0)
+    }
+}
+
+/// Unwrap all provided bulk headers in at most one Secure Enclave session.
+/// Slots decryptable by native identities return `None` (opened natively later
+/// with zero plugin interaction). Never persists or caches keys across calls.
+pub fn unwrap_bulk_stanzas(
+    headers: Vec<BulkStanzas>,
+    identities: &ReaderIdentities,
+) -> Result<Vec<Option<BulkFileKey>>> {
+    if headers.len() > MAX_BULK_INDEX_OBJECTS {
+        return Err(Error::Oversized("bulk stanza batch"));
+    }
+    if headers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(plugin) = &identities.external else {
+        if identities.native.is_empty() {
+            return Err(Error::Crypto("no matching reader identity"));
+        }
+        return Ok((0..headers.len()).map(|_| None).collect());
+    };
+    let mut out: Vec<Option<BulkFileKey>> = (0..headers.len()).map(|_| None).collect();
+    let mut pending_indices = Vec::new();
+    let mut pending_stanzas = Vec::new();
+    for (index, header) in headers.into_iter().enumerate() {
+        let natively_handled = !identities.native.is_empty()
+            && identities
+                .native
+                .iter()
+                .any(|id| id.unwrap_stanzas(&header.0).is_some_and(|res| res.is_ok()));
+        if !natively_handled {
+            pending_indices.push(index);
+            pending_stanzas.push(header.0);
+        }
+    }
+    if !pending_stanzas.is_empty() {
+        let keys = se_plugin::unwrap_file_keys(
+            plugin,
+            &pending_stanzas,
+            se_plugin::bulk_session_timeout(pending_stanzas.len()),
+        )?;
+        for (index, key) in pending_indices.into_iter().zip(keys) {
+            out[index] = Some(BulkFileKey(key));
+        }
+    }
+    Ok(out)
+}
+
+/// Decrypt and authenticate one `RawObject` using an unwrapped `BulkFileKey` (if
+/// hardware-wrapped) or the reader's native identities.
+pub fn open_with_bulk_key(
+    object: &RawObject,
+    key: Option<&BulkFileKey>,
+    identities: &ReaderIdentities,
+) -> Result<RawPayload> {
+    let bytes = validate_and_decode_object(object)?;
+    let plaintext = match key {
+        Some(file_key) => decrypt_with(
+            &bytes,
+            std::iter::once(&file_key.0 as &dyn age::Identity),
+            MAX_PLAINTEXT_BYTES,
+        )?,
+        None => match decrypt_native(
+            &bytes,
+            identities.native.iter().map(|i| &**i as &dyn age::Identity),
+            MAX_PLAINTEXT_BYTES,
+        ) {
+            Ok(plain) => plain,
+            Err(NativeDecryptError::NoMatchingKeys) => {
+                return Err(Error::Crypto("reader could not decrypt ciphertext"));
+            }
+            Err(NativeDecryptError::Failed(error)) => return Err(error),
+        },
+    };
+    authenticated_payload(&plaintext, &object.context)
 }
 
 fn decryptor(bytes: &[u8]) -> Result<age::Decryptor<&[u8]>> {
@@ -771,6 +1022,31 @@ fn header_stanzas(bytes: &[u8]) -> Result<Vec<age_core::format::Stanza>> {
     recorder.into_stanzas()
 }
 
+enum NativeDecryptError {
+    NoMatchingKeys,
+    Failed(Error),
+}
+
+fn decrypt_native<'a>(
+    bytes: &[u8],
+    identities: impl Iterator<Item = &'a dyn age::Identity>,
+    max_bytes: usize,
+) -> std::result::Result<Zeroizing<Vec<u8>>, NativeDecryptError> {
+    let reader = match decryptor(bytes)
+        .map_err(NativeDecryptError::Failed)?
+        .decrypt(identities)
+    {
+        Ok(reader) => reader,
+        Err(age::DecryptError::NoMatchingKeys) => return Err(NativeDecryptError::NoMatchingKeys),
+        Err(_) => {
+            return Err(NativeDecryptError::Failed(Error::Crypto(
+                "ciphertext authentication failed",
+            )));
+        }
+    };
+    read_authenticated_plaintext(reader, max_bytes, bytes.len()).map_err(NativeDecryptError::Failed)
+}
+
 fn decrypt_with<'a>(
     bytes: &[u8],
     identities: impl Iterator<Item = &'a dyn age::Identity>,
@@ -779,7 +1055,17 @@ fn decrypt_with<'a>(
     let reader = decryptor(bytes)?
         .decrypt(identities)
         .map_err(|_| Error::Crypto("reader could not decrypt ciphertext"))?;
-    let mut output = Zeroizing::new(Vec::new());
+    read_authenticated_plaintext(reader, max_bytes, bytes.len())
+}
+
+fn read_authenticated_plaintext(
+    reader: impl Read,
+    max_bytes: usize,
+    capacity_hint: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut output = Zeroizing::new(Vec::with_capacity(
+        capacity_hint.min(max_bytes.saturating_add(1)),
+    ));
     reader
         .take(max_bytes as u64 + 1)
         .read_to_end(&mut output)
@@ -908,10 +1194,11 @@ fn load_identities_bytes<C: age::Callbacks>(
             }
         }
         if !hardware.is_empty() {
+            let _ = trusted_program("age-plugin-se")?;
             return Ok(ReaderIdentities {
                 native,
                 external: Some(se_plugin::Plugin {
-                    program: trusted_program("age-plugin-se")?,
+                    program: None,
                     identities: hardware,
                 }),
             });
@@ -1140,6 +1427,17 @@ fn decode_ciphertext(ciphertext_b64: &str) -> Result<Vec<u8>> {
         return Err(Error::Invalid("invalid bounded age ciphertext"));
     }
     Ok(bytes)
+}
+
+fn validate_sealed_blob_ciphertext(bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_SEALED_BLOB_CIPHERTEXT_BYTES {
+        return Err(Error::Oversized("sealed blob ciphertext"));
+    }
+    if bytes.len() < 64 || !bytes.starts_with(b"age-encryption.org/v1\n") {
+        return Err(Error::Invalid("invalid bounded age ciphertext"));
+    }
+    decryptor(bytes)?;
+    Ok(())
 }
 
 fn now_unix_secs() -> Result<u64> {

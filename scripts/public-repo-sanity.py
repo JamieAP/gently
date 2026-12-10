@@ -20,7 +20,7 @@ SECRET_RULES = (
     ("Google API key", re.compile(rb"\bAIza[A-Za-z0-9_-]{35}\b")),
     ("age private identity", re.compile(rb"AGE-(?:SECRET-KEY-1|PLUGIN-SE-1)[A-Z0-9]+")),
 )
-PRIVATE_DIRS = {".gently", ".claude", ".codex", ".gemini", ".aws", ".ssh", "agent-secrets", ".wrangler", "__pycache__", "node_modules", "target"}
+PRIVATE_DIRS = {".gently", ".claude", ".codex", ".gemini", ".local", ".aws", ".ssh", "agent-secrets", ".wrangler", "__pycache__", "node_modules", "target"}
 PRIVATE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".sqlite", ".sqlite3", ".jsonl", ".pem", ".p12", ".pfx", ".key", ".log", ".pyc", ".pyo", ".age", ".enc", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".har", ".parquet", ".bak", ".backup")
 
 

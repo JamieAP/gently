@@ -14,7 +14,9 @@
 //! Content-bearing fields (`lastUserInput`, `toolCall.args`, `result`, `error`)
 //! are never copied into metadata; only byte lengths are recorded.
 
-use crate::hooks::{push_first_str_length, push_length, push_value_length, str_field, u64_field};
+use crate::hooks::{
+    push_first_nonempty_str_length, push_length, push_value_length, str_field, u64_field,
+};
 use crate::{Attrs, Harness, HarnessError, Parsed, Pending, Settlement, SpanOp};
 use gently_core::Status;
 use serde_json::Value;
@@ -101,7 +103,12 @@ impl Harness for Antigravity {
                 if is_turn_start {
                     // `lastUserInput` repeats on every event; measure it once
                     // at turn open so prompt length lives on the turn span.
-                    push_first_str_length(&mut attrs, "gently.prompt", raw, &["lastUserInput"]);
+                    push_first_nonempty_str_length(
+                        &mut attrs,
+                        "gently.prompt",
+                        raw,
+                        &["lastUserInput"],
+                    );
                     vec![SpanOp::OpenTurn { attrs }]
                 } else {
                     vec![SpanOp::Mark {
@@ -183,6 +190,17 @@ impl Harness for Antigravity {
                 if let Some(cont) = raw.get("continuationActive").and_then(Value::as_bool) {
                     attrs.push(("gently.continuation_active".into(), cont.to_string()));
                 }
+                push_first_nonempty_str_length(
+                    &mut attrs,
+                    "gently.assistant",
+                    raw,
+                    &[
+                        "lastAssistantMessage",
+                        "assistantMessage",
+                        "last_assistant_message",
+                        "assistant",
+                    ],
+                );
                 let has_error = push_non_empty_error_length(&mut attrs, raw);
                 let status = stop_status(raw, has_error, &mut attrs);
                 let outcome = match str_field(raw, "terminationReason").as_deref() {
@@ -637,6 +655,36 @@ mod tests {
                 other => panic!("expected CloseTurn, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn empty_prompt_and_assistant_strings_do_not_emit_byte_lengths() {
+        let parsed = Antigravity
+            .parse(&json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "c1",
+                "invocationNum": 0,
+                "lastUserInput": "   \n "
+            }))
+            .unwrap();
+        assert!(matches!(
+            &parsed.ops[..],
+            [SpanOp::OpenTurn { attrs }]
+                if !attrs.iter().any(|(k, _)| k == "gently.prompt.bytes")
+        ));
+
+        let stop = Antigravity
+            .parse(&json!({
+                "hookEventName": "Stop",
+                "conversationId": "c1",
+                "lastAssistantMessage": "hello from stop"
+            }))
+            .unwrap();
+        assert!(matches!(
+            &stop.ops[..],
+            [SpanOp::SettleTools { .. }, SpanOp::CloseTurn { attrs, .. }]
+                if attrs.contains(&("gently.assistant.bytes".into(), "15".into()))
+        ));
     }
 
     #[test]

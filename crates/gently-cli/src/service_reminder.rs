@@ -215,6 +215,8 @@ mod tests {
             raw_manifest: None,
             raw_trust: None,
             raw_identity: None,
+            semantic_socket: None,
+            semantic_url: None,
         };
         let script = unlock_script(
             &cfg,

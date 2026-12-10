@@ -54,8 +54,11 @@ process (including local coding agents) that can connect to `query.sock` can
 request raw decryption without an interactive hardware prompt. Every broker
 `raw_resolve` request records the calling peer's PID and outcome in the
 owner-only `<runtime_dir>/export.log` (without logging raw references or
-plaintext). If you require per-query biometric confirmation, use a Secure
-Enclave identity via `GENTLY_BROKER_IDENTITY` instead.
+plaintext). If you require per-query biometric confirmation, do not enroll an always-unlocked
+software key alongside your Secure Enclave key (or run `collector-local` without
+`GENTLY_READER_IDENTITY` and point `raw_identity` directly at your Touch ID
+identity); otherwise any same-UID process that reaches `query.sock` can request
+decryption through the broker without prompting.
 
 ### Optional Mac Secure Enclave reader
 
@@ -209,8 +212,18 @@ verifies context and span bindings, and adds raw attributes to the in-memory
 result. Metadata trace lists, statistics and MCP initialization work without
 unlocking a reader. A request decrypts each object once, as a single batch
 after checking row context, and checks its bindings for every result row;
-decrypted values are never cached on disk. For MCP, register the opt-in with
-`gently init --claude --resolve-raw-values` or the corresponding Codex
+decrypted values are never cached on disk. Similarly, local semantic retrieval
+(`gently search --semantic` and `gently semantic index`) keeps all vector shards
+encrypted on disk as `age`-sealed `GSV2` blobs inside `state.db`, requires
+explicit `resolve_raw_values = true` + single-batch reader decryption on every
+semantic search or `gently semantic eval` call (zero cross-call key caching;
+`gently semantic index` may unwrap up to `25,000` header stanzas in one local
+hardware-reader session while streaming payloads and zeroizing keys in `512`-doc
+chunks, while query paths enforce `MAX_BATCH_OBJECTS = 1024`),
+tracks span freshness using only public sorted `.raw_ref` IDs (no unkeyed
+plaintext hashes), and communicates strictly over an owner-only `0600` Unix
+socket (`scripts/semantic-local`) or validated loopback HTTP. For MCP, register
+the opt-in with `gently init --claude --resolve-raw-values` or the corresponding Codex
 command. Decrypted MCP output may be sent to the calling agent's model
 provider. Software identities require an attached private terminal
 for passphrase entry during reading and signing. A GUI-launched MCP process
@@ -297,7 +310,7 @@ after a rejection. Workspace readers expire after 24 hours.
 To read such an export later, build a request with the export's
 `telemetry/reader.age` as `encrypted_identity`, its signed `manifest` and
 `trust`, and the raw `objects`, then run
-`gently raw open --identity ~/.gently/keys/reader.age < request.json`. The
+`gently raw open --identity ~/.gently/keys/reader.age [--trust /path/to/export-trust.json] < request.json`. The
 owner's reader unseals the run reader once, every object is checked against its
 own context and the verified policy, chunked events are reassembled, and the
 plaintext fields are written to stdout as one JSON document. Objects from a

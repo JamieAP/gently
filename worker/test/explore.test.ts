@@ -332,4 +332,191 @@ describe("enriched traces & span exploration filters", () => {
     expect(modelRows.map(t => t.session_id)).toEqual(["sess-gently"]);
     expect(modelCount.stats.rowsRead).toBeLessThan(2000);
   });
+
+  it("op=search_metadata searches across all traces, excludes plumbing by default, and never exposes non-allowlisted fields", async () => {
+    const ingestRes = await postTraces({
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              { key: "service.name", value: { stringValue: "gently" } },
+              { key: "gently.session_id", value: { stringValue: "sess-acme" } },
+              { key: "gently.harness", value: { stringValue: "claude-code" } },
+              { key: "gently.cwd", value: { stringValue: "/workspace/acme-demo" } },
+            ],
+          },
+          scopeSpans: [
+            {
+              spans: [
+                {
+                  traceId: "44444444444444444444444444444444",
+                  spanId: "4444444444444001",
+                  name: "mcp__acme__chat_read",
+                  kind: 3,
+                  startTimeUnixNano: "1700000400000000000",
+                  endTimeUnixNano: "1700000401000000000",
+                  attributes: [
+                    { key: "gently.tool_name", value: { stringValue: "mcp__acme__chat_read" } },
+                    { key: "gently.mcp_server", value: { stringValue: "acme" } },
+                    { key: "gently.error_type", value: { stringValue: "rate_limit" } },
+                    { key: "gently.custom_nonallowlisted", value: { stringValue: "secret-raw-phrase-must-never-match" } },
+                  ],
+                  status: { code: 2 },
+                },
+                {
+                  traceId: "44444444444444444444444444444444",
+                  spanId: "4444444444444002",
+                  name: "hook:PreToolUse",
+                  kind: 1,
+                  startTimeUnixNano: "1700000400000000001",
+                  endTimeUnixNano: "1700000400000000001",
+                  attributes: [
+                    { key: "gently.mcp_server", value: { stringValue: "acme" } },
+                  ],
+                  status: { code: 0 },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(ingestRes.status).toBe(200);
+
+    // Excludes hook:PreToolUse by default and finds MCP tool across traces.
+    const r1 = await query("op=search_metadata&query=mcp__acme__chat_read");
+    expect(r1.status).toBe(200);
+    const j1 = await r1.json() as { source: string; match_count: number; matches: Array<Record<string, unknown>> };
+    expect(j1.source).toBe("collector_metadata");
+    expect(j1.match_count).toBe(1);
+    expect(j1.matches[0].span_id).toBe("4444444444444001");
+    expect(j1.matches[0].tool_category).toBe("mcp");
+    expect(j1.matches[0].cwd).toBe("/workspace/acme-demo");
+
+    // Matches allowlisted attributes and cwd, excludes plumbing unless include_hooks=true.
+    const r2 = await query("op=search_metadata&query=acme-demo+rate_limit");
+    const j2 = await r2.json() as { match_count: number };
+    expect(j2.match_count).toBe(1);
+
+    const rHooks = await query("op=search_metadata&query=acme&include_hooks=true");
+    const jHooks = await rHooks.json() as { match_count: number };
+    expect(jHooks.match_count).toBe(2);
+
+    // Category term matching works (`mcp` matches mcp__acme__chat_read, `shell` matches Bash).
+    const rCat = await query("op=search_metadata&query=shell&status=2");
+    const jCat = await rCat.json() as { match_count: number; matches: Array<Record<string, unknown>> };
+    expect(jCat.match_count).toBe(1);
+    expect(jCat.matches[0].tool_name).toBe("Bash");
+
+    // Non-allowlisted raw attributes never match or appear in snippets.
+    const rSecret = await query("op=search_metadata&query=secret-raw-phrase-must-never-match");
+    const jSecret = await rSecret.json() as { match_count: number };
+    expect(jSecret.match_count).toBe(0);
+    expect(String(j1.matches[0].snippet)).not.toContain("secret-raw-phrase");
+
+    // Supports status=error string normalization, name wildcard, and order.
+    const rStatusName = await query("op=search_metadata&query=acme&status=error&name=mcp__*&order=start_asc");
+    const jStatusName = await rStatusName.json() as { match_count: number };
+    expect(jStatusName.match_count).toBe(1);
+    const rBadStatus = await query("op=search_metadata&query=acme&status=bogus");
+    expect(rBadStatus.status).toBe(400);
+
+    // op=spans normalizes status strings and rejects bogus values.
+    const spErr = await query("op=spans&status=error&name=mcp__*");
+    expect(spErr.status).toBe(200);
+    expect((await spErr.json() as Array<unknown>).length).toBe(1);
+    const spBad = await query("op=spans&status=bogus");
+    expect(spBad.status).toBe(400);
+  });
+
+  it("preserves open-side prompt attributes on turn:* when a re-entrant Stop overwrites it", async () => {
+    const turnSpanBase = {
+      traceId: "55555555555555555555555555555555",
+      spanId: "5555555555555001",
+      name: "turn:1",
+      kind: 1,
+      startTimeUnixNano: "1700000500000000000",
+    };
+    const r1 = await postTraces({
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              { key: "service.name", value: { stringValue: "gently" } },
+              { key: "gently.session_id", value: { stringValue: "sess-reentrant" } },
+              { key: "gently.harness", value: { stringValue: "claude-code" } },
+            ],
+          },
+          scopeSpans: [
+            {
+              spans: [
+                {
+                  ...turnSpanBase,
+                  endTimeUnixNano: "1700000501000000000",
+                  status: { code: 1 },
+                  attributes: [
+                    { key: "gently.turn_id", value: { stringValue: "t-reentrant" } },
+                    { key: "gently.prompt.bytes", value: { stringValue: "42" } },
+                    { key: "gently.prompt.raw_ref", value: { stringValue: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } },
+                    { key: "gently.initial_num_steps", value: { stringValue: "10" } },
+                    { key: "gently.assistant.bytes", value: { stringValue: "100" } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(r1.status).toBe(200);
+
+    // Re-entrant Stop arrives with a newer endpoint and omits open-side prompt attributes.
+    const r2 = await postTraces({
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              { key: "service.name", value: { stringValue: "gently" } },
+              { key: "gently.session_id", value: { stringValue: "sess-reentrant" } },
+              { key: "gently.harness", value: { stringValue: "claude-code" } },
+            ],
+          },
+          scopeSpans: [
+            {
+              spans: [
+                {
+                  ...turnSpanBase,
+                  endTimeUnixNano: "1700000502000000000",
+                  status: { code: 1 },
+                  attributes: [
+                    { key: "gently.turn_id", value: { stringValue: "t-reentrant" } },
+                    { key: "gently.assistant.bytes", value: { stringValue: "200" } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(r2.status).toBe(200);
+
+    const rows = await (await query("op=spans&trace_id=55555555555555555555555555555555&name=turn:1")).json() as Array<{ attrs_json: string }>;
+    expect(rows).toHaveLength(1);
+    const attrs = JSON.parse(rows[0].attrs_json) as Array<{ key: string; value: { stringValue: string } }>;
+    const byKey = new Map(attrs.map(a => [a.key, a.value.stringValue]));
+    expect(byKey.get("gently.prompt.bytes")).toBe("42");
+    expect(byKey.get("gently.prompt.raw_ref")).toBe("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    expect(byKey.get("gently.initial_num_steps")).toBe("10");
+    expect(byKey.get("gently.assistant.bytes")).toBe("200");
+  });
+
+  it("handles 8 query terms + cwd + multi tool_category without exceeding D1 param limit", async () => {
+    const r = await query(
+      "op=search_metadata&query=t1+t2+t3+t4+t5+t6+t7+t8&cwd=acme&tool_category=shell,file_read,file_write,subagent",
+    );
+    expect(r.status).toBe(200);
+    const body = await r.json() as { scope: string; matches: Array<unknown> };
+    expect(body.scope).toBe("span_metadata_only");
+  });
 });

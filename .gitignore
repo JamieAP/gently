@@ -23,3 +23,7 @@ docs/_book/
 
 # Python launcher test caches
 __pycache__/
+
+# Local harness and tool state
+/.claude/
+/.local/

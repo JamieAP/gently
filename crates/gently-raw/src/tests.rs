@@ -332,7 +332,21 @@ fn trusted_executable_selection_rejects_repository_and_relative_paths() {
 #[cfg(unix)]
 fn sealed_with_file_keys(count: usize) -> (Vec<RawObject>, Vec<String>) {
     use age::secrecy::ExposeSecret;
-    let (ids, manifest, pin, owner) = readers();
+    let (ids, mut manifest, _, owner) = readers();
+    // Include a public tag recipient so every sealed object contains both an
+    // X25519 stanza and a real p256tagv2 SE stanza while `ids[0]` still unwraps
+    // the file key cleanly in tests.
+    manifest.readers.push(Recipient {
+        device_id: "se-fixture".into(),
+        key_id: "se-key".into(),
+        recipient: "age1tag1qt8lw0ual6avlwmwatk888yqnmdamm7xfd0wak53ut6elz5c4swx2yqdj4e".into(),
+    });
+    let pin = TrustPin {
+        tenant_id: manifest.tenant_id.clone(),
+        owner_verify_key_b64: owner.verification_key_b64(),
+        min_epoch: manifest.key_epoch,
+        manifest_digest: manifest_digest(&manifest).unwrap(),
+    };
     let verified =
         VerifiedManifest::verify(&sign_manifest(manifest, &owner).unwrap(), &pin).unwrap();
     let objects: Vec<RawObject> = (0..count)
@@ -377,7 +391,7 @@ fn synthetic_plugin(dir: &Path, phase_two: &str) -> ReaderIdentities {
     ReaderIdentities {
         native: Vec::new(),
         external: Some(se_plugin::Plugin {
-            program: script,
+            program: Some(script),
             identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
         }),
     }
@@ -468,7 +482,7 @@ fn hardware_reader_timeout_kills_stalled_plugin_without_returning_diagnostics() 
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let plugin = se_plugin::Plugin {
-        program: script,
+        program: Some(script),
         identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
     };
     let start = std::time::Instant::now();
@@ -493,7 +507,7 @@ fn hardware_reader_deadline_covers_descendant_pipes_after_parent_exits() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let plugin = se_plugin::Plugin {
-        program: script,
+        program: Some(script),
         identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
     };
     let start = std::time::Instant::now();
@@ -508,7 +522,7 @@ fn mixed_reader_file_opens_software_objects_without_the_plugin() {
     let identities = ReaderIdentities {
         native: vec![Box::new(ids[0].clone())],
         external: Some(se_plugin::Plugin {
-            program: PathBuf::from("/nonexistent/age-plugin-se"),
+            program: Some(PathBuf::from("/nonexistent/age-plugin-se")),
             identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
         }),
     };
@@ -661,7 +675,7 @@ fn mixed_reader_file_reports_oversized_software_objects_without_prompting() {
     let identities = ReaderIdentities {
         native: vec![Box::new(ids[0].clone())],
         external: Some(se_plugin::Plugin {
-            program: PathBuf::from("/nonexistent/age-plugin-se"),
+            program: Some(PathBuf::from("/nonexistent/age-plugin-se")),
             identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
         }),
     };
@@ -699,4 +713,313 @@ fn locally_pinned_policy_rejects_owner_signed_same_epoch_forks() {
     fork.key_epoch += 1;
     assert!(VerifiedManifest::verify(&sign_manifest(fork, &owner).unwrap(), &pin).is_ok());
     assert_eq!(manifest_digest(&manifest).unwrap().len(), 64);
+}
+
+#[cfg(unix)]
+#[test]
+fn x25519_only_ciphertext_fails_fast_without_launching_se_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (object, _, _) = object();
+    let identities = synthetic_plugin(dir.path(), "");
+    let error = open_all(&[&object], &identities).err().unwrap();
+    assert!(error.to_string().contains("no matching reader identity"));
+    assert!(!dir.path().join("launches").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_x25519_and_tag_ciphertext_forwards_only_se_stanzas_to_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (objects, keys) = sealed_with_file_keys(1);
+    let captured_stdin = dir.path().join("stdin.txt");
+    let script = dir.path().join("age-plugin-se");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nset -eu\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  [ \"$line\" = '-> done' ] && break\ndone\nIFS= read -r _\n{}\nprintf -- '-> done\\n\\n'\n",
+            captured_stdin.display(),
+            file_key_replies(&keys),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let identities = ReaderIdentities {
+        native: Vec::new(),
+        external: Some(se_plugin::Plugin {
+            program: Some(script),
+            identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+        }),
+    };
+    let payloads = open_all(&[&objects[0]], &identities).unwrap();
+    assert_eq!(payloads.len(), 1);
+    let seen = std::fs::read_to_string(&captured_stdin).unwrap();
+    assert!(!seen.contains("X25519"));
+    assert!(seen.contains("p256tag"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_identity_fails_fast_on_tampered_ciphertext_without_launching_se_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut object, ids, _) = object();
+    let mut raw = decode_ciphertext(&object.ciphertext_b64).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 1;
+    object.ciphertext_b64 = STANDARD.encode(raw);
+
+    let script = dir.path().join("age-plugin-se");
+    let launches = dir.path().join("launches");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho launch >> '{}'\nexit 1\n",
+            launches.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let identities = ReaderIdentities {
+        native: vec![Box::new(ids[0].clone())],
+        external: Some(se_plugin::Plugin {
+            program: Some(script),
+            identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+        }),
+    };
+    assert!(open_all(&[&object], &identities).is_err());
+    assert!(!launches.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn hardware_reader_rejects_file_key_with_trailing_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let (objects, keys) = sealed_with_file_keys(1);
+    let identities = synthetic_plugin(
+        dir.path(),
+        &format!(
+            "printf -- '-> file-key 0 extra\\n{}\\n'\nIFS= read -r _\nIFS= read -r _",
+            keys[0]
+        ),
+    );
+    let error = open_all(&[&objects[0]], &identities).err().unwrap();
+    assert!(error
+        .to_string()
+        .contains("malformed secure enclave reader response"));
+}
+
+#[cfg(unix)]
+#[test]
+fn oversized_phase_one_with_early_plugin_error_exits_fast_without_pipe_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (objects, _) = sealed_with_file_keys(1);
+    // Construct >128 KiB of phase-1 stanzas by repeating enough valid-tagged file entries
+    // (> 64 KiB macOS pipe buffer) and make the plugin emit `-> error` before reading stdin.
+    let single_headers =
+        header_stanzas(&decode_ciphertext(&objects[0].ciphertext_b64).unwrap()).unwrap();
+    let repeat_count = 1500usize;
+    let files: Vec<Vec<age_core::format::Stanza>> = (0..repeat_count)
+        .map(|_| {
+            single_headers
+                .iter()
+                .map(|s| age_core::format::Stanza {
+                    tag: s.tag.clone(),
+                    args: s.args.clone(),
+                    body: s.body.clone(),
+                })
+                .collect()
+        })
+        .collect();
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.path().join("age-plugin-se");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf -- '-> error\\nZW0\\n'\n/bin/sleep 10\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let plugin = se_plugin::Plugin {
+        program: Some(script),
+        identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+    };
+    let start = std::time::Instant::now();
+    let err = se_plugin::unwrap_file_keys(&plugin, &files, std::time::Duration::from_secs(10))
+        .err()
+        .unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert!(err.to_string().contains("no matching reader identity"));
+}
+
+#[test]
+fn batch_decryption_rejects_excess_object_count_and_caps_session_timeout() {
+    let (object, ids, _) = object();
+    let identities = ReaderIdentities::from_native(vec![ids[0].clone()]);
+    let too_many = vec![object.ciphertext_b64.as_str(); MAX_BATCH_OBJECTS + 1];
+    let error = decrypt_all(&too_many, &identities, MAX_PLAINTEXT_BYTES).unwrap_err();
+    assert!(matches!(error, Error::Oversized("raw decryption batch")));
+    assert_eq!(
+        se_plugin::session_timeout(100_000),
+        std::time::Duration::from_secs(120)
+    );
+}
+
+#[test]
+fn sealed_blob_roundtrips_above_raw_object_limit_and_enforces_expiry_and_size() {
+    let (_obj, ids, verified) = object();
+    let identities = ReaderIdentities::from_native(vec![ids[0].clone()]);
+    let big_payload = vec![0x5au8; 1_200_000];
+    let sealed = seal_blob(&verified, &big_payload).unwrap();
+    let decrypted = decrypt_blobs(&[sealed.as_slice()], &identities, big_payload.len()).unwrap();
+    assert_eq!(decrypted.len(), 1);
+    assert_eq!(&*decrypted[0], &big_payload);
+
+    let oversize = vec![0u8; MAX_SEALED_BLOB_PLAINTEXT_BYTES + 1];
+    assert!(matches!(
+        seal_blob(&verified, &oversize).unwrap_err(),
+        Error::Oversized("sealed blob plaintext")
+    ));
+
+    let owner = OwnerKey::generate();
+    let mut expired_manifest = verified.manifest().clone();
+    expired_manifest.expires_unix_secs = 1;
+    let signed_expired = sign_manifest(expired_manifest, &owner).unwrap();
+    let pin = TrustPin {
+        tenant_id: signed_expired.manifest.tenant_id.clone(),
+        owner_verify_key_b64: owner.verification_key_b64(),
+        min_epoch: signed_expired.manifest.key_epoch,
+        manifest_digest: manifest_digest(&signed_expired.manifest).unwrap(),
+    };
+    let verified_expired = VerifiedManifest::verify_at(&signed_expired, &pin, 0).unwrap();
+    assert!(seal_blob(&verified_expired, b"synthetic").is_err());
+    assert_eq!(random_hex_id().unwrap().len(), 32);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_all_with_extra_blobs_unwraps_objects_and_blobs_in_one_plugin_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (all_objects, all_keys) = sealed_with_file_keys(2);
+    let blob_ciphertext = decode_ciphertext(&all_objects[1].ciphertext_b64).unwrap();
+
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.path().join("age-plugin-se");
+    let count_file = dir.path().join("launches");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nset -eu\necho 1 >> '{}'\nwhile IFS= read -r line; do [ \"$line\" = '-> done' ] && break; done\nIFS= read -r _\n{}\nprintf -- '-> done\\n\\n'\n",
+            count_file.display(),
+            file_key_replies(&all_keys),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let identities = ReaderIdentities {
+        native: Vec::new(),
+        external: Some(se_plugin::Plugin {
+            program: Some(script),
+            identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+        }),
+    };
+    let (opened_objs, opened_blobs) = open_all_with_extra_blobs(
+        &[&all_objects[0]],
+        &[blob_ciphertext.as_slice()],
+        MAX_PLAINTEXT_BYTES,
+        &identities,
+    )
+    .unwrap();
+    assert_eq!(opened_objs.len(), 1);
+    assert_eq!(opened_blobs.len(), 1);
+    assert_eq!(opened_objs[0].context, all_objects[0].context);
+    let decoded_blob: RawPayload = serde_json::from_slice(&opened_blobs[0]).unwrap();
+    assert_eq!(decoded_blob.context, all_objects[1].context);
+    let launch_lines = std::fs::read_to_string(&count_file).unwrap();
+    assert_eq!(launch_lines.lines().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn se_plugin_rejects_oversized_stanza_body_fast() {
+    let plugin = se_plugin::Plugin {
+        program: Some(std::path::PathBuf::from("/bin/false")),
+        identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+    };
+    let oversized_stanza = vec![age_core::format::Stanza {
+        tag: "p256tag".to_string(),
+        args: vec!["tag".to_string()],
+        body: vec![0u8; 5000],
+    }];
+    let err = se_plugin::unwrap_file_keys(
+        &plugin,
+        &[oversized_stanza],
+        std::time::Duration::from_secs(1),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, Error::Oversized(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn bulk_stanza_unwrap_exceeds_query_batch_cap_in_one_plugin_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = MAX_BATCH_OBJECTS + 76; // 1100 > 1024
+    let (all_objects, all_keys) = sealed_with_file_keys(count);
+
+    // Query batch API MUST preserve its strict MAX_BATCH_OBJECTS cap.
+    let too_many_refs: Vec<&str> = all_objects
+        .iter()
+        .map(|o| o.ciphertext_b64.as_str())
+        .collect();
+    let dummy_ids = ReaderIdentities::from_native(Vec::new());
+    assert!(matches!(
+        decrypt_all(&too_many_refs, &dummy_ids, MAX_PLAINTEXT_BYTES).unwrap_err(),
+        Error::Oversized("raw decryption batch")
+    ));
+
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.path().join("age-plugin-se");
+    let count_file = dir.path().join("launches");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nset -eu\necho 1 >> '{}'\nwhile IFS= read -r line; do [ \"$line\" = '-> done' ] && break; done\nIFS= read -r _\n{}\nprintf -- '-> done\\n\\n'\n",
+            count_file.display(),
+            file_key_replies(&all_keys),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let identities = ReaderIdentities {
+        native: Vec::new(),
+        external: Some(se_plugin::Plugin {
+            program: Some(script),
+            identities: vec![Zeroizing::new("synthetic-hardware-identity".into())],
+        }),
+    };
+
+    let stanzas: Vec<BulkStanzas> = all_objects
+        .iter()
+        .map(|obj| extract_bulk_stanzas(obj).unwrap())
+        .collect();
+    let unwrapped = unwrap_bulk_stanzas(stanzas, &identities).unwrap();
+    assert_eq!(unwrapped.len(), count);
+    for (idx, (obj, key)) in all_objects.iter().zip(unwrapped.iter()).enumerate() {
+        let opened = open_with_bulk_key(obj, key.as_ref(), &identities).unwrap();
+        assert_eq!(opened.context, obj.context, "object {idx}");
+    }
+    let launch_lines = std::fs::read_to_string(&count_file).unwrap();
+    assert_eq!(launch_lines.lines().count(), 1);
+}
+
+#[test]
+fn bulk_stanzas_estimates_se_request_bytes_only_for_se_tags() {
+    let (native_obj, _, _) = object();
+    let native_bulk = extract_bulk_stanzas(&native_obj).unwrap();
+    assert_eq!(native_bulk.estimated_se_request_bytes(), 0);
+
+    let (se_objs, _) = sealed_with_file_keys(1);
+    let se_bulk = extract_bulk_stanzas(&se_objs[0]).unwrap();
+    assert!(se_bulk.estimated_se_request_bytes() > 0);
 }

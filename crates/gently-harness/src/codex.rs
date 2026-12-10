@@ -20,8 +20,8 @@
 //! Prompt and tool content is recorded only as a byte length.
 
 use crate::hooks::{
-    common_attrs, push_first_str_length, push_observed_tool_attrs, push_value_length, settle,
-    str_field, u64_field,
+    common_attrs, push_first_nonempty_str_length, push_first_str_length, push_observed_tool_attrs,
+    push_value_length, settle, str_field, u64_field,
 };
 use crate::{
     Attrs, Harness, HarnessError, Parsed, Pending, RequestIdentity, RequestParent, Settlement,
@@ -79,7 +79,7 @@ impl Harness for Codex {
             ],
             "UserPromptSubmit" => {
                 let mut attrs = codex_attrs(raw, event);
-                push_first_str_length(
+                push_first_nonempty_str_length(
                     &mut attrs,
                     "gently.prompt",
                     raw,

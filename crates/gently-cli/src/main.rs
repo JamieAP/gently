@@ -1,6 +1,8 @@
+#![recursion_limit = "512"]
 //! `gently` - capture OTel traces from coding-harness hooks, ship them to a
 //! Cloudflare collector, and query them from the CLI or over MCP.
 
+mod antigravity_transcript;
 mod cmd_backfill;
 #[cfg(unix)]
 mod cmd_enrollment;
@@ -29,7 +31,8 @@ mod mcp_jq;
 mod query_broker;
 mod query_client;
 mod rollout_usage;
-mod search_index;
+mod semantic;
+mod semantic_client;
 #[cfg(unix)]
 mod service_reminder;
 mod transcript_usage;
@@ -337,19 +340,31 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Search decrypted prompts, tool inputs/outputs, errors, and touched file paths locally.
+    /// Search decrypted content locally, or span metadata with `--metadata`.
     Search {
         /// Keyword, phrase, or regex pattern (with --regex).
         query: String,
-        /// Interpret query as a regular expression (forces bounded live scan).
+        /// Interpret query as a regular expression.
         #[arg(long)]
         regex: bool,
         /// Case-sensitive matching.
         #[arg(long)]
         case_sensitive: bool,
-        /// Bypass broker in-memory FTS5 index and perform bounded live local decrypt-and-grep.
+        /// Search public span metadata directly via the collector/broker (no raw decryption required).
         #[arg(long)]
-        live: bool,
+        metadata: bool,
+        /// Semantic ranking over decrypted content (local MTPLX 0.6B embeddings + age-sealed vector shards).
+        #[arg(long, conflicts_with_all = ["metadata", "regex", "case_sensitive"])]
+        semantic: bool,
+        /// Search only sealed vector shards in state.db without scanning/decrypting live unindexed spans.
+        #[arg(long, requires = "semantic")]
+        shards_only: bool,
+        /// Skip top-20 cross-encoder reranker confidence/abstention scoring in semantic mode.
+        #[arg(long, requires = "semantic")]
+        no_rerank: bool,
+        /// Do not seal newly decrypted semantic hits into state.db vector shards.
+        #[arg(long, requires = "semantic")]
+        no_index: bool,
         #[arg(long)]
         trace_id: Option<String>,
         #[arg(long)]
@@ -371,41 +386,18 @@ enum Command {
         #[arg(long)]
         until: Option<String>,
         /// Max matching snippets (1..=100, default 20).
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
         /// Max candidate spans scanned in live mode (1..=1000, default 200).
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=1000))]
         max_spans: u32,
         #[arg(long)]
         json: bool,
     },
-    /// Build, inspect, or clear the ephemeral in-memory FTS5 search index in the unlocked local broker (zero plaintext on disk).
-    Index {
-        #[arg(long)]
-        harness: Option<String>,
-        #[arg(long)]
-        cwd: Option<String>,
-        /// Relative time window to index (default 30d when --since is unset).
-        #[arg(long)]
-        last: Option<String>,
-        #[arg(long)]
-        since: Option<String>,
-        #[arg(long)]
-        until: Option<String>,
-        /// Max recent traces to index (default 50, max 500).
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
-        /// Drop and rebuild the ephemeral in-memory search index from scratch.
-        #[arg(long)]
-        rebuild: bool,
-        /// Show ephemeral in-memory search index status without modifying it.
-        #[arg(long, conflicts_with = "clear")]
-        status: bool,
-        /// Clear the ephemeral in-memory search index (and remove any legacy disk index).
-        #[arg(long)]
-        clear: bool,
-        #[arg(long)]
-        json: bool,
+    /// Build, inspect, compact, or clear age-sealed semantic vector shards in state.db.
+    Semantic {
+        #[command(subcommand)]
+        command: SemanticCommand,
     },
     /// Per-tool rollup statistics.
     Stats {
@@ -486,6 +478,71 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum SemanticCommand {
+    /// Decrypt, embed, and seal canonical spans into 512-doc `GSV2` vector shards inside state.db.
+    Index {
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        last: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        /// Max spans to inspect and index (omit for full incremental backfill up to max 1,000,000).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+        max_spans: Option<u32>,
+        /// Span selection scope: canonical (`turn:*` + `status=2`, default), turns (`turn:*`), or all (non-plumbing).
+        #[arg(long, value_enum, default_value_t = crate::semantic::SemanticIndexScope::Canonical)]
+        scope: crate::semantic::SemanticIndexScope,
+        /// Clear existing shards for this model and re-index from scratch.
+        #[arg(long)]
+        rebuild: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate a JSON query suite against shards/live delta in ONE Touch ID prompt.
+    Eval {
+        /// Path to JSON file containing an array of queries or `{"queries": [...]}`.
+        suite: std::path::PathBuf,
+        /// Restrict evaluation to already-sealed `state.db` shards (offline, no live delta).
+        #[arg(long)]
+        shards_only: bool,
+        /// Skip cross-encoder reranking (cosine similarity only).
+        #[arg(long)]
+        no_rerank: bool,
+        /// Max matches retained per query (default 10, max 100).
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+        /// Include truncated 320-char plaintext snippets in eval output (omitted by default).
+        #[arg(long)]
+        include_snippets: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show sealed semantic shard counts and local worker health (no decryption prompt).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Merge partial (<512-span) shards for the active embedding model into dense shards.
+    Compact {
+        /// Also delete shards from older embedding models or dimensions.
+        #[arg(long)]
+        prune_old_models: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete every semantic shard for the active tenant from state.db.
+    Clear {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum UsageCommand {
     /// Record the token usage the harnesses already wrote to disk: Claude Code
     /// transcripts and Codex rollouts, read-only. Running it is the consent to
@@ -534,6 +591,10 @@ fn main() {
     }
     let cli = Cli::parse();
 
+    // Prevent key-holding or plaintext-handling commands (including `hook`) from
+    // dumping RAM to core files on crash.
+    let _ = disable_core_dumps();
+
     // The hook path is special: it must never return a non-zero exit nor print
     // to stdout, so it is dispatched first and swallows all errors internally.
     if let Command::Hook { harness } = cli.command {
@@ -545,6 +606,21 @@ fn main() {
         eprintln!("gently: {e:#}");
         std::process::exit(1);
     }
+}
+
+pub(crate) fn disable_core_dumps() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        anyhow::ensure!(
+            unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } == 0,
+            "cannot disable core dumps"
+        );
+    }
+    Ok(())
 }
 
 fn dispatch(command: Command) -> anyhow::Result<()> {
@@ -726,7 +802,11 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             query,
             regex,
             case_sensitive,
-            live,
+            metadata,
+            semantic,
+            shards_only,
+            no_rerank,
+            no_index,
             trace_id,
             session_id,
             harness,
@@ -745,7 +825,11 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 query,
                 regex,
                 case_sensitive,
-                live,
+                metadata,
+                semantic,
+                shards_only,
+                rerank: !no_rerank,
+                index_new: !no_index,
                 trace_id,
                 session_id,
                 harness,
@@ -756,36 +840,63 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 last,
                 since,
                 until,
-                limit,
+                limit: limit as usize,
                 max_spans,
             },
             Format::from_json_flag(json),
         ),
-        Command::Index {
-            harness,
-            cwd,
-            last,
-            since,
-            until,
-            limit,
-            rebuild,
-            status,
-            clear,
-            json,
-        } => cmd_query::index(
-            cmd_query::IndexCommand {
+        Command::Semantic { command } => match command {
+            SemanticCommand::Index {
                 harness,
                 cwd,
                 last,
                 since,
                 until,
-                limit,
+                max_spans,
+                scope,
                 rebuild,
-                status,
-                clear,
-            },
-            Format::from_json_flag(json),
-        ),
+                json,
+            } => cmd_query::semantic_index(
+                cmd_query::SemanticIndexCommand {
+                    harness,
+                    cwd,
+                    last,
+                    since,
+                    until,
+                    max_spans,
+                    scope,
+                    rebuild,
+                },
+                Format::from_json_flag(json),
+            ),
+            SemanticCommand::Status { json } => {
+                cmd_query::semantic_status(Format::from_json_flag(json))
+            }
+            SemanticCommand::Compact {
+                prune_old_models,
+                json,
+            } => cmd_query::semantic_compact(prune_old_models, Format::from_json_flag(json)),
+            SemanticCommand::Clear { json } => {
+                cmd_query::semantic_clear(Format::from_json_flag(json))
+            }
+            SemanticCommand::Eval {
+                suite,
+                shards_only,
+                no_rerank,
+                limit,
+                include_snippets,
+                json,
+            } => cmd_query::semantic_eval(
+                cmd_query::SemanticEvalCommand {
+                    suite,
+                    shards_only,
+                    rerank: !no_rerank,
+                    limit: limit as usize,
+                    include_snippets,
+                },
+                Format::from_json_flag(json),
+            ),
+        },
         Command::Stats {
             trace_id,
             turn_id,

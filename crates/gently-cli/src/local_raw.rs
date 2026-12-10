@@ -15,6 +15,7 @@ use std::{
     io::Read,
     path::Path,
 };
+use zeroize::Zeroize;
 
 const RAW_FIELDS: &[&str] = &[
     "gently.prompt",
@@ -107,6 +108,14 @@ pub struct PreparedRaw {
     fields: BTreeMap<String, String>,
 }
 
+impl Drop for PreparedRaw {
+    fn drop(&mut self) {
+        for v in self.fields.values_mut() {
+            v.zeroize();
+        }
+    }
+}
+
 /// Clear content fingerprints and references created by a failed raw attempt
 /// before committing its metadata-only replacement.
 pub fn metadata_only(parsed: &mut Parsed) {
@@ -130,6 +139,7 @@ pub fn prepare(
     raw: &Value,
     parsed: &mut Parsed,
     harness: &str,
+    mut extra_fields: BTreeMap<String, zeroize::Zeroizing<String>>,
 ) -> Result<Option<PreparedRaw>> {
     metadata_only(parsed);
     if !cfg.capture_raw_values || duplicates_sealed_content(parsed) {
@@ -139,7 +149,11 @@ pub fn prepare(
     for op in &parsed.ops {
         for (key, _) in op_attrs(op) {
             if let Some(base) = key.strip_suffix(".bytes") {
-                if let Some(value) = extract_field(raw, base)? {
+                if let Some(extra) = extra_fields.remove(base) {
+                    if !extra.trim().is_empty() {
+                        fields.insert(base.to_string(), extra.to_string());
+                    }
+                } else if let Some(value) = extract_field(raw, base)? {
                     fields.insert(base.to_string(), value);
                 }
             }
@@ -196,7 +210,7 @@ impl PreparedRaw {
     }
     /// Run inside the event transaction, after apply, so field bindings cover
     /// both emitted spans and pending tools whose close arrives in a later hook.
-    pub fn seal_for_spans(self, store: &Store, spans: &[Span]) -> Result<Vec<RawObject>> {
+    pub fn seal_for_spans(mut self, store: &Store, spans: &[Span]) -> Result<Vec<RawObject>> {
         let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for span in spans {
             collect_bindings(
@@ -221,10 +235,11 @@ impl PreparedRaw {
             self.fields.keys().all(|field| bindings.contains_key(field)),
             "raw field has no owning span"
         );
+        let fields = std::mem::take(&mut self.fields);
         Ok(gently_raw::seal_chunked(
             &self.manifest,
-            self.context,
-            self.fields,
+            self.context.clone(),
+            fields,
             bindings,
         )?)
     }
@@ -251,6 +266,24 @@ fn collect_bindings(
     }
 }
 
+/// Verify the configured public recipient manifest and trust pin without touching
+/// any private key material. Returns `Ok(None)` when raw capture policy is absent.
+pub fn load_verified_manifest(cfg: &Config) -> Result<Option<VerifiedManifest>> {
+    let (Some(manifest_path), Some(trust_path)) =
+        (cfg.raw_manifest.as_deref(), cfg.raw_trust.as_deref())
+    else {
+        return Ok(None);
+    };
+    let signed: SignedManifest = read_public_json(manifest_path)?;
+    let pin: TrustPin = read_public_json(trust_path)?;
+    let verified = VerifiedManifest::verify(&signed, &pin)?;
+    ensure!(
+        verified.manifest().tenant_id == cfg.tenant_id,
+        "recipient manifest belongs to another tenant"
+    );
+    Ok(Some(verified))
+}
+
 fn read_public_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
@@ -266,7 +299,13 @@ fn read_public_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 fn extract_field(raw: &Value, base: &str) -> Result<Option<String>> {
     let strings: &[&str] = match base {
         "gently.prompt" => &["prompt", "user_prompt", "user", "lastUserInput"],
-        "gently.assistant" => &["last_assistant_message", "assistant", "assistant_message"],
+        "gently.assistant" => &[
+            "last_assistant_message",
+            "assistant",
+            "assistant_message",
+            "lastAssistantMessage",
+            "assistantMessage",
+        ],
         "gently.reason" => &["reason"],
         "gently.message.delta" => &["delta"],
         "gently.instruction_file" => &["file_path"],
@@ -275,8 +314,12 @@ fn extract_field(raw: &Value, base: &str) -> Result<Option<String>> {
         "gently.error" => &["error"],
         _ => &[],
     };
+    let require_nonempty = matches!(base, "gently.prompt" | "gently.assistant");
     for field in strings {
         if let Some(value) = raw.get(*field).and_then(Value::as_str) {
+            if require_nonempty && value.trim().is_empty() {
+                continue;
+            }
             return Ok(Some(value.into()));
         }
     }
@@ -321,10 +364,20 @@ fn op_attrs_mut(op: &mut SpanOp) -> &mut Attrs {
 /// Unique raw refs needed to hydrate a collector row. Field names and reference
 /// framing are checked before either a local lookup or cloud request.
 pub fn row_references(row: &SpanRow) -> Result<Vec<String>> {
+    row_references_for_fields(row, None)
+}
+
+/// Unique raw refs needed for either all fields (`None`) or a restricted field
+/// allowlist (`Some`), while still validating every `.raw_ref` attribute on the row.
+pub fn row_references_for_fields(
+    row: &SpanRow,
+    allowed_fields: Option<&[&str]>,
+) -> Result<Vec<String>> {
     let Some(blob) = row.attrs_json.as_deref() else {
         return Ok(Vec::new());
     };
     let attrs = crate::json_fidelity::parse(blob).context("invalid span attributes")?;
+    let mut seen_fields = BTreeSet::new();
     let mut refs = BTreeSet::new();
     for attr in attrs.as_array().context("invalid span attribute shape")? {
         let Some(base) = attr
@@ -335,6 +388,10 @@ pub fn row_references(row: &SpanRow) -> Result<Vec<String>> {
             continue;
         };
         ensure!(RAW_FIELDS.contains(&base), "unknown raw field reference");
+        ensure!(
+            seen_fields.insert(base),
+            "duplicate raw field reference attribute"
+        );
         let reference = attr
             .get("value")
             .and_then(|v| v.get("stringValue"))
@@ -347,7 +404,9 @@ pub fn row_references(row: &SpanRow) -> Result<Vec<String>> {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid raw reference"
         );
-        refs.insert(reference.to_string());
+        if allowed_fields.is_none_or(|allowed| allowed.contains(&base)) {
+            refs.insert(reference.to_string());
+        }
     }
     Ok(refs.into_iter().collect())
 }
@@ -363,7 +422,7 @@ fn resolve_row(
 ) -> Result<()> {
     validate_row_context(tenant_id, row, &object.context)?;
     let payload = gently_raw::open(object, &object.context, identities)?;
-    resolve_payload(tenant_id, row, &payload)
+    resolve_payload_for_fields(tenant_id, row, &payload, None)
 }
 
 /// Check each row independently before either unlocking or using a cached
@@ -398,57 +457,107 @@ pub(crate) fn validate_row_context(
     Ok(())
 }
 
+pub(crate) fn zeroize_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(arr) => {
+            for item in arr {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, val) in map {
+                zeroize_json_value(val);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+struct JsonValueZeroizeGuard(Value);
+
+impl Drop for JsonValueZeroizeGuard {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
+struct JsonVecZeroizeGuard(Vec<Value>);
+
+impl Drop for JsonVecZeroizeGuard {
+    fn drop(&mut self) {
+        for item in &mut self.0 {
+            zeroize_json_value(item);
+        }
+    }
+}
+
 /// Hydrate from an already authenticated, request-local payload. Context and
 /// field-to-span ownership still apply to every row that references it.
-pub(crate) fn resolve_payload(
+pub(crate) fn resolve_payload_for_fields(
     tenant_id: &str,
     row: &mut SpanRow,
     payload: &RawPayload,
+    allowed_fields: Option<&[&str]>,
 ) -> Result<()> {
     validate_row_context(tenant_id, row, &payload.context)?;
     let blob = row
         .attrs_json
         .as_ref()
         .context("raw row attributes are missing")?;
-    let mut attrs: Value = crate::json_fidelity::parse(blob).context("invalid span attributes")?;
-    let arr = attrs
-        .as_array_mut()
-        .context("invalid span attribute shape")?;
-    let mut additions = Vec::new();
-    for attr in arr.iter() {
-        if attr
-            .get("value")
-            .and_then(|v| v.get("stringValue"))
-            .and_then(Value::as_str)
-            != Some(payload.context.raw_ref.as_str())
-        {
-            continue;
-        }
-        let Some(base) = attr
-            .get("key")
-            .and_then(Value::as_str)
-            .and_then(|key| key.strip_suffix(".raw_ref"))
-        else {
-            continue;
-        };
-        ensure!(
-            payload
-                .bindings
+    let mut attrs_guard = JsonValueZeroizeGuard(
+        crate::json_fidelity::parse(blob).context("invalid span attributes")?,
+    );
+    let mut additions_guard = JsonVecZeroizeGuard(Vec::new());
+    {
+        let arr = attrs_guard
+            .0
+            .as_array_mut()
+            .context("invalid span attribute shape")?;
+        for attr in arr.iter() {
+            if attr
+                .get("value")
+                .and_then(|v| v.get("stringValue"))
+                .and_then(Value::as_str)
+                != Some(payload.context.raw_ref.as_str())
+            {
+                continue;
+            }
+            let Some(base) = attr
+                .get("key")
+                .and_then(Value::as_str)
+                .and_then(|key| key.strip_suffix(".raw_ref"))
+            else {
+                continue;
+            };
+            if allowed_fields.is_some_and(|allowed| !allowed.contains(&base)) {
+                continue;
+            }
+            ensure!(
+                payload
+                    .bindings
+                    .get(base)
+                    .is_some_and(|ids| ids.contains(&row.span_id)),
+                "raw field belongs to another span"
+            );
+            let raw = payload
+                .fields
                 .get(base)
-                .is_some_and(|ids| ids.contains(&row.span_id)),
-            "raw field belongs to another span"
-        );
-        let raw = payload
-            .fields
-            .get(base)
-            .context("encrypted raw field is missing")?;
-        additions.push(json!({"key":base,"value":{"stringValue":raw}}));
+                .context("encrypted raw field is missing")?;
+            additions_guard
+                .0
+                .push(json!({"key":base,"value":{"stringValue":raw}}));
+        }
+        for addition in additions_guard.0.drain(..) {
+            arr.retain(|attr| attr.get("key") != addition.get("key"));
+            arr.push(addition);
+        }
     }
-    for addition in additions {
-        arr.retain(|attr| attr.get("key") != addition.get("key"));
-        arr.push(addition);
+    let next_attrs = serde_json::to_string(&attrs_guard.0)?;
+    if let Some(prev) = row.attrs_json.as_mut() {
+        prev.zeroize();
     }
-    row.attrs_json = Some(serde_json::to_string(&attrs)?);
+    row.attrs_json = Some(next_attrs);
     Ok(())
 }
 

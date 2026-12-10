@@ -450,10 +450,10 @@ fn malformed_collector_fields_never_reach_tokenless_cli_diagnostics() {
 }
 
 #[test]
-fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
+fn broker_relays_search_metadata_without_raw_fetches_and_rejects_retired_fts_ops() {
     use std::os::unix::io::FromRawFd;
     use std::os::unix::process::CommandExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     let dir = tempfile::tempdir_in(if cfg!(target_os = "macos") {
@@ -466,7 +466,6 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
         .path()
         .join("tenants/personal/devices/capture-host/query.sock");
 
-    // Create a real age identity + sealed RawObject for the mock collector.
     let (recipient, identity_secret) = gently_raw::generate_identity();
     let identity_bytes = age::secrecy::ExposeSecret::expose_secret(&identity_secret).as_bytes();
     let raw_ref = "0123456789abcdef0123456789abcdef";
@@ -524,41 +523,58 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
     )
     .unwrap();
     let sealed_json = serde_json::to_string(&sealed).unwrap();
-    let traces_json = serde_json::json!([{
+    let spans_rows = serde_json::json!([{
+        "span_id": span_id,
         "trace_id": trace_id,
+        "parent_span_id": null,
+        "name": "run_command",
+        "kind": 3,
+        "start_unix_nano": "1700000100000000000",
+        "end_unix_nano": "1700000101000000000",
+        "status": 1,
         "session_id": "sess-ephemeral",
         "harness": "antigravity",
-        "cwd": "/workspace/gently",
-        "start": "1700000100000000000",
-        "last_activity": "1700000101000000000",
-        "span_count": 1,
-        "error_count": 0
-    }])
-    .to_string();
-    let trace_page_json = serde_json::json!({
-        "rows": [{
-            "span_id": span_id,
+        "tool_name": "run_command",
+        "tool_use_id": null,
+        "turn_id": "turn-1",
+        "resource_json": r#"[{"key":"gently.cwd","value":{"stringValue":"/workspace/gently"}},{"key":"gently.device_id","value":{"stringValue":"capture-host"}},{"key":"gently.tenant_id","value":{"stringValue":"personal"}}]"#,
+        "attrs_json": serde_json::json!([
+            {"key": "gently.event", "value": {"stringValue": "PostToolUse"}},
+            {"key": "gently.tool_response.raw_ref", "value": {"stringValue": raw_ref}},
+            {"key": "gently.tool_response.bytes", "value": {"stringValue": "44"}}
+        ]).to_string()
+    }]);
+    let spans_json = serde_json::to_string(&spans_rows).unwrap();
+    let meta_hit_json = serde_json::json!({
+        "indexed": true,
+        "scope": "span_metadata_only",
+        "source": "collector_metadata",
+        "query": "run_command",
+        "match_count": 1,
+        "matches": [{
             "trace_id": trace_id,
-            "parent_span_id": null,
-            "name": "tool:run_command",
-            "kind": 1,
-            "start_unix_nano": "1700000100000000000",
-            "end_unix_nano": "1700000101000000000",
-            "status": 1,
             "session_id": "sess-ephemeral",
-            "harness": "antigravity",
-            "tool_name": "run_command",
-            "tool_use_id": null,
             "turn_id": "turn-1",
-            "resource_json": r#"[{"key":"gently.cwd","value":{"stringValue":"/workspace/gently"}},{"key":"gently.device_id","value":{"stringValue":"capture-host"}},{"key":"gently.tenant_id","value":{"stringValue":"personal"}}]"#,
-            "attrs_json": serde_json::json!([
-                {"key": "gently.event", "value": {"stringValue": "PostToolUse"}},
-                {"key": "gently.tool_response.raw_ref", "value": {"stringValue": raw_ref}},
-                {"key": "gently.tool_response.bytes", "value": {"stringValue": "44"}}
-            ]).to_string()
-        }],
-        "next_cursor": null,
-        "complete": true
+            "span_id": span_id,
+            "harness": "antigravity",
+            "name": "run_command",
+            "tool_name": "run_command",
+            "tool_category": "shell",
+            "status": "ok",
+            "status_code": 1,
+            "cwd": "/workspace/gently",
+            "start_iso": "2023-11-14T22:15:00.000Z",
+            "snippet": "run_command shell /workspace/gently antigravity ok"
+        }]
+    })
+    .to_string();
+    let meta_miss_json = serde_json::json!({
+        "indexed": true,
+        "scope": "span_metadata_only",
+        "source": "collector_metadata",
+        "query": "synthetic-ephemeral-needle",
+        "match_count": 0,
+        "matches": []
     })
     .to_string();
 
@@ -566,7 +582,9 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let stop = Arc::new(AtomicBool::new(false));
+    let raw_fetches = Arc::new(AtomicUsize::new(0));
     let stop_flag = stop.clone();
+    let raw_fetches_srv = raw_fetches.clone();
     let collector = std::thread::spawn(move || {
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -586,11 +604,16 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
                         }
                     }
                     let body = if req_line.contains("/v1/raw-values/") {
+                        raw_fetches_srv.fetch_add(1, Ordering::Relaxed);
                         &sealed_json
-                    } else if req_line.contains("op=traces") {
-                        &traces_json
-                    } else if req_line.contains("op=trace") {
-                        &trace_page_json
+                    } else if req_line.contains("op=search_metadata") {
+                        if req_line.contains("query=run_command") {
+                            &meta_hit_json
+                        } else {
+                            &meta_miss_json
+                        }
+                    } else if req_line.contains("op=spans") {
+                        &spans_json
                     } else {
                         "[]"
                     };
@@ -608,27 +631,35 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
         }
     });
 
-    // 1. Watcher WITHOUT raw identity fails closed on fts_index and fts_search.
+    // 1. Metadata-only watcher (NO raw identity) relays op=search_metadata cleanly.
     {
         let mut locked = start(dir.path(), &url);
         wait_ready(&mut locked, &socket);
-        let status = request(
+
+        let retired = request(
             &socket,
             serde_json::json!({"tenant_id":"personal","collector_url":url,"params":[["op","fts_status"]]}),
         );
-        assert_eq!(status["result"]["exists"], false);
-        assert_eq!(status["result"]["ephemeral"], true);
-        assert_eq!(status["result"]["raw_reader_unlocked"], false);
-        let idx_err = request(
-            &socket,
-            serde_json::json!({"tenant_id":"personal","collector_url":url,"params":[["op","fts_index"]]}),
-        );
-        assert_eq!(idx_err["error"], "raw reader is unavailable");
-        let search_err = request(
-            &socket,
-            serde_json::json!({"tenant_id":"personal","collector_url":url,"params":[["op","fts_search"],["query","needle"]]}),
-        );
-        assert_eq!(search_err["error"], "raw reader is unavailable");
+        assert_eq!(retired["error"], "query operation is not read-only");
+
+        let cli_meta = assert_cmd::Command::cargo_bin("gently")
+            .unwrap()
+            .args(["search", "run_command", "--metadata", "--json"])
+            .env("GENTLY_STATE_DIR", dir.path())
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env_remove("GENTLY_TOKEN")
+            .env("GENTLY_COLLECTOR_URL", &url)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let cli_meta_val: serde_json::Value = serde_json::from_slice(&cli_meta).unwrap();
+        assert_eq!(cli_meta_val["source"], "collector_metadata");
+        assert_eq!(cli_meta_val["match_count"], 1);
+        assert_eq!(raw_fetches.load(Ordering::Relaxed), 0);
+
         Command::new("kill")
             .args(["-INT", &locked.0.id().to_string()])
             .status()
@@ -686,16 +717,15 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
         Watcher(child)
     };
 
-    // 2. Unlocked watcher builds ephemeral RAM index, writes ZERO disk files,
-    //    gates CLI search on resolve_raw_values, and wipes on clear or restart.
+    // 2. Unlocked watcher still never touches /v1/raw-values/ on --metadata search,
+    //    gates raw `gently search` on resolve_raw_values, and creates no search.db files.
     {
         let mut unlocked = spawn_with_identity(dir.path(), &url);
         wait_ready(&mut unlocked, &socket);
 
-        // CLI without resolve_raw_values = true fails closed on index AND live cwd search.
         assert_cmd::Command::cargo_bin("gently")
             .unwrap()
-            .args(["index", "--json"])
+            .args(["search", "needle", "--json"])
             .env("GENTLY_STATE_DIR", dir.path())
             .env("GENTLY_TENANT_ID", "personal")
             .env("GENTLY_DEVICE_ID", "capture-host")
@@ -703,48 +733,16 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
             .env("GENTLY_COLLECTOR_URL", &url)
             .assert()
             .failure();
-        assert_cmd::Command::cargo_bin("gently")
+
+        raw_fetches.store(0, Ordering::Relaxed);
+        let meta_miss = assert_cmd::Command::cargo_bin("gently")
             .unwrap()
             .args([
                 "search",
-                "needle",
-                "--live",
-                "--cwd",
-                "nonexistent",
+                "synthetic-ephemeral-needle",
+                "--metadata",
                 "--json",
             ])
-            .env("GENTLY_STATE_DIR", dir.path())
-            .env("GENTLY_TENANT_ID", "personal")
-            .env("GENTLY_DEVICE_ID", "capture-host")
-            .env_remove("GENTLY_TOKEN")
-            .env("GENTLY_COLLECTOR_URL", &url)
-            .assert()
-            .failure();
-
-        // Duplicate or invalid broker FTS parameters are rejected.
-        for bad_params in [
-            serde_json::json!([["op", "fts_search"], ["query", "a"], ["query", "b"]]),
-            serde_json::json!([["op", "fts_search"], ["query", "a"], ["limit", "abc"]]),
-            serde_json::json!([["op", "fts_index"], ["rebuild", "maybe"]]),
-            serde_json::json!([["op", "fts_index"], ["limit", "notanumber"]]),
-        ] {
-            let err = request(
-                &socket,
-                serde_json::json!({"tenant_id":"personal","collector_url":url,"params":bad_params}),
-            );
-            assert_eq!(err["error"], "unsupported query parameter");
-        }
-
-        // Enable resolve_raw_values in config.toml.
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "resolve_raw_values = true\n",
-        )
-        .unwrap();
-
-        let idx_out = assert_cmd::Command::cargo_bin("gently")
-            .unwrap()
-            .args(["index", "--json"])
             .env("GENTLY_STATE_DIR", dir.path())
             .env("GENTLY_TENANT_ID", "personal")
             .env("GENTLY_DEVICE_ID", "capture-host")
@@ -755,18 +753,17 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
             .get_output()
             .stdout
             .clone();
-        let idx_val: serde_json::Value = serde_json::from_slice(&idx_out).unwrap();
-        assert_eq!(idx_val["ephemeral"], true);
-        assert_eq!(idx_val["storage"], "broker_memory_only");
-        assert_eq!(idx_val["spans_indexed"], 1);
-        assert_eq!(idx_val["traces_indexed"], 1);
-
-        // Zero plaintext search.db* files on disk anywhere under state_dir.
+        let meta_miss_val: serde_json::Value = serde_json::from_slice(&meta_miss).unwrap();
+        assert_eq!(meta_miss_val["match_count"], 0);
+        assert_eq!(raw_fetches.load(Ordering::Relaxed), 0);
         assert!(!dir.path().join("search.db").exists());
-        assert!(!dir.path().join("search.db-wal").exists());
-        assert!(!dir.path().join("search.db-shm").exists());
 
-        // Fast broker RAM FTS5 search succeeds.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "resolve_raw_values = true\n",
+        )
+        .unwrap();
+
         let search_out = assert_cmd::Command::cargo_bin("gently")
             .unwrap()
             .args(["search", "synthetic-ephemeral-needle", "--json"])
@@ -781,65 +778,19 @@ fn ephemeral_broker_fts_index_stays_in_memory_and_vanishes_on_restart() {
             .stdout
             .clone();
         let search_val: serde_json::Value = serde_json::from_slice(&search_out).unwrap();
-        assert_eq!(search_val["source"], "broker_fts_memory");
-        assert_eq!(search_val["ephemeral"], true);
+        assert_eq!(search_val["source"], "live");
         assert_eq!(search_val["match_count"], 1);
         assert!(search_val["matches"][0]["snippet"]
             .as_str()
             .unwrap()
             .contains("synthetic-ephemeral-needle"));
+        assert!(raw_fetches.load(Ordering::Relaxed) >= 1);
 
-        // Clear wipes RAM index immediately.
-        assert_cmd::Command::cargo_bin("gently")
-            .unwrap()
-            .args(["index", "--clear", "--json"])
-            .env("GENTLY_STATE_DIR", dir.path())
-            .env("GENTLY_TENANT_ID", "personal")
-            .env("GENTLY_DEVICE_ID", "capture-host")
-            .env_remove("GENTLY_TOKEN")
-            .env("GENTLY_COLLECTOR_URL", &url)
-            .assert()
-            .success();
-        let cleared_status = request(
-            &socket,
-            serde_json::json!({"tenant_id":"personal","collector_url":url,"params":[["op","fts_status"]]}),
-        );
-        assert_eq!(cleared_status["result"]["exists"], false);
-        assert_eq!(cleared_status["result"]["spans"], 0);
-
-        // Re-index, then stop the watcher -> index vanishes completely on restart.
-        assert_cmd::Command::cargo_bin("gently")
-            .unwrap()
-            .args(["index", "--json"])
-            .env("GENTLY_STATE_DIR", dir.path())
-            .env("GENTLY_TENANT_ID", "personal")
-            .env("GENTLY_DEVICE_ID", "capture-host")
-            .env_remove("GENTLY_TOKEN")
-            .env("GENTLY_COLLECTOR_URL", &url)
-            .assert()
-            .success();
         Command::new("kill")
             .args(["-INT", &unlocked.0.id().to_string()])
             .status()
             .unwrap();
         assert!(unlocked.0.wait().unwrap().success());
-    }
-
-    // 3. After restart, RAM index is empty (lifetime bound strictly to unlocked broker).
-    {
-        let mut restarted = spawn_with_identity(dir.path(), &url);
-        wait_ready(&mut restarted, &socket);
-        let status = request(
-            &socket,
-            serde_json::json!({"tenant_id":"personal","collector_url":url,"params":[["op","fts_status"]]}),
-        );
-        assert_eq!(status["result"]["exists"], false);
-        assert_eq!(status["result"]["spans"], 0);
-        Command::new("kill")
-            .args(["-INT", &restarted.0.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(restarted.0.wait().unwrap().success());
     }
 
     stop.store(true, Ordering::Relaxed);

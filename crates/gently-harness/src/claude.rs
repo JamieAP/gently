@@ -7,8 +7,8 @@
 //! is ever placed in a span - only its byte length.
 
 use crate::hooks::{
-    common_attrs, push_first_str_length, push_observed_tool_attrs, push_value_length, settle,
-    str_field, u64_field,
+    common_attrs, push_first_nonempty_str_length, push_first_str_length, push_observed_tool_attrs,
+    push_value_length, settle, str_field, u64_field,
 };
 use crate::{Attrs, Harness, HarnessError, Parsed, Pending, Settlement, SpanOp};
 use gently_core::Status;
@@ -55,7 +55,7 @@ impl Harness for ClaudeCode {
             ],
             "UserPromptSubmit" => {
                 let mut attrs = claude_attrs(raw, event);
-                push_first_str_length(
+                push_first_nonempty_str_length(
                     &mut attrs,
                     "gently.prompt",
                     raw,

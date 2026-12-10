@@ -13,6 +13,7 @@
 //! Claude Code and Codex both show that text to the user, not the model. Any
 //! failure while working it out is logged and prints nothing.
 
+use crate::antigravity_transcript;
 use crate::config::Config;
 use crate::export_state::{self, ExportState};
 use crate::local_raw::{self, PolicyState};
@@ -113,26 +114,34 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
             return Err(error.into());
         }
     };
+    let mut extra_raw_fields: std::collections::BTreeMap<String, zeroize::Zeroizing<String>> =
+        std::collections::BTreeMap::new();
+    if harness == HarnessKind::Antigravity && cfg.capture_raw_values {
+        enrich_antigravity_parsed(&store, &value, &mut parsed, &mut extra_raw_fields);
+    }
     let mut metadata_parsed = parsed.clone();
     local_raw::metadata_only(&mut metadata_parsed);
     let mut outcome = CaptureOutcome::MetadataOnly;
-    let prepared_raw = match local_raw::prepare(&cfg, &value, &mut parsed, adapter.name()) {
-        Ok(prepared) => {
-            if prepared.is_some() {
-                outcome = CaptureOutcome::Encrypted;
+    let prepared_raw =
+        match local_raw::prepare(&cfg, &value, &mut parsed, adapter.name(), extra_raw_fields) {
+            Ok(prepared) => {
+                if prepared.is_some() {
+                    outcome = CaptureOutcome::Encrypted;
+                }
+                prepared
             }
-            prepared
-        }
-        Err(_) => {
-            outcome = if matches!(local_raw::policy_health(&cfg), PolicyState::Expired(_)) {
-                CaptureOutcome::PolicyExpired
-            } else {
-                CaptureOutcome::PolicyUnavailable
-            };
-            tracing::warn!("encrypted raw capture unavailable; preserving length-only telemetry");
-            None
-        }
-    };
+            Err(_) => {
+                outcome = if matches!(local_raw::policy_health(&cfg), PolicyState::Expired(_)) {
+                    CaptureOutcome::PolicyExpired
+                } else {
+                    CaptureOutcome::PolicyUnavailable
+                };
+                tracing::warn!(
+                    "encrypted raw capture unavailable; preserving length-only telemetry"
+                );
+                None
+            }
+        };
     if strict_capture && prepared_raw.is_none() {
         store.capture_record(outcome, now_nanos())?;
         anyhow::bail!("capture requires enabled, trusted encrypted raw policy");
@@ -516,7 +525,26 @@ fn enqueue_event(
     } else {
         let mut spans = apply(store, parsed, now)?;
         let turn_id = resolved_turn_id(parsed, &spans);
-        let mut receipt = hook_receipt(parsed, value, now, turn_id.as_deref())?;
+        let mut owned_raw_refs = std::collections::BTreeSet::new();
+        for span in &spans {
+            for (k, v) in &span.attributes {
+                if k.ends_with(".raw_ref") {
+                    owned_raw_refs.insert((k.clone(), v.clone()));
+                }
+            }
+        }
+        if let Some(raw) = &prepared_raw {
+            for (_, attrs_json) in store.open_span_attributes_with_reference(raw.reference())? {
+                if let Ok(open_attrs) = serde_json::from_str::<gently_harness::Attrs>(&attrs_json) {
+                    for (k, v) in open_attrs {
+                        if k.ends_with(".raw_ref") {
+                            owned_raw_refs.insert((k, v));
+                        }
+                    }
+                }
+            }
+        }
+        let mut receipt = hook_receipt(parsed, value, now, turn_id.as_deref(), &owned_raw_refs)?;
         if let Some(raw) = &prepared_raw {
             receipt
                 .attributes
@@ -677,11 +705,92 @@ fn fold_payload_attrs(
     Ok(folded)
 }
 
+fn enrich_antigravity_parsed(
+    store: &Store,
+    raw: &serde_json::Value,
+    parsed: &mut Parsed,
+    extra_raw_fields: &mut std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+) {
+    let Some(transcript_path_str) = parsed
+        .transcript_path
+        .as_deref()
+        .or_else(|| {
+            raw.get("transcriptPath")
+                .and_then(serde_json::Value::as_str)
+        })
+        .filter(|p| !p.is_empty())
+    else {
+        return;
+    };
+    let transcript_path = std::path::Path::new(transcript_path_str);
+
+    for op in &mut parsed.ops {
+        if let SpanOp::OpenTurn { attrs } = op {
+            let initial_steps = attrs
+                .iter()
+                .find(|(k, _)| k == "gently.initial_num_steps")
+                .and_then(|(_, v)| v.parse::<u64>().ok());
+            if let Some(steps) = initial_steps {
+                if antigravity_transcript::is_continuation_wakeup(transcript_path, steps)
+                    == Some(true)
+                {
+                    attrs.retain(|(k, _)| k != "gently.prompt.bytes");
+                    attrs.push(("gently.turn_trigger".into(), "continuation".into()));
+                }
+            }
+        }
+    }
+
+    let needs_assistant = parsed.ops.iter().any(|op| {
+        matches!(op, SpanOp::CloseTurn { attrs, .. } if !attrs.iter().any(|(k, _)| k == "gently.assistant.bytes"))
+    });
+    if !needs_assistant {
+        return;
+    }
+
+    let root = &parsed.session_id;
+    let scope_owned = parsed
+        .agent_id
+        .as_ref()
+        .map(|id| format!("{}:{root}:agent:{}:{id}", root.len(), id.len()));
+    let scope = scope_owned.as_deref().unwrap_or(root);
+    let turn_key = match parsed.turn_id.as_deref() {
+        Some(tid) => format!("turn:{tid}"),
+        None => format!("turn:{}", store.current_turn(scope).unwrap_or(0)),
+    };
+    let min_step = store
+        .peek_open(scope, &turn_key)
+        .ok()
+        .flatten()
+        .and_then(|open| serde_json::from_str::<gently_harness::Attrs>(&open.attrs_json).ok())
+        .and_then(|attrs| {
+            attrs
+                .into_iter()
+                .find(|(k, _)| k == "gently.initial_num_steps")
+                .and_then(|(_, v)| v.parse::<u64>().ok())
+        });
+
+    if let Some(assistant) =
+        antigravity_transcript::extract_turn_assistant(transcript_path, min_step)
+    {
+        let byte_len = assistant.len().to_string();
+        for op in &mut parsed.ops {
+            if let SpanOp::CloseTurn { attrs, .. } = op {
+                if !attrs.iter().any(|(k, _)| k == "gently.assistant.bytes") {
+                    attrs.push(("gently.assistant.bytes".into(), byte_len.clone()));
+                }
+            }
+        }
+        extra_raw_fields.insert("gently.assistant".into(), assistant);
+    }
+}
+
 fn hook_receipt(
     parsed: &Parsed,
     value: &serde_json::Value,
     now: u64,
     turn_id: Option<&str>,
+    owned_raw_refs: &std::collections::BTreeSet<(String, String)>,
 ) -> anyhow::Result<Span> {
     let bytes = serde_json::to_vec(value)?;
     let event = parsed.event_name.as_str();
@@ -727,6 +836,9 @@ fn hook_receipt(
             }
         }
         for (key, value) in op.observation_attrs() {
+            if key.ends_with(".raw_ref") && owned_raw_refs.contains(&(key.clone(), value.clone())) {
+                continue;
+            }
             let key = match key.as_str() {
                 "gently.tool_name" | "gently.tool_use_id" | "gently.turn_id"
                 | "gently.prompt_id" | "gently.agent_id" => {

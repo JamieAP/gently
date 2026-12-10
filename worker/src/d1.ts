@@ -154,6 +154,16 @@ function intFilter(raw: string | null | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function statusFilter(raw: string | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "") return null;
+  if (normalized === "0" || normalized === "unset") return 0;
+  if (normalized === "1" || normalized === "ok") return 1;
+  if (normalized === "2" || normalized === "error") return 2;
+  throw new ClientError(400, "Invalid status: expected 0/unset, 1/ok, or 2/error");
+}
+
 export async function insertSpans(env: Env, tenantId: string, deviceId: string, rows: Row[]): Promise<void> {
   if (rows.length === 0) return;
   const expectedTraces = new Map<string, string>();
@@ -235,20 +245,24 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
   // a partial live read can be followed by a final backfill or vice versa)
   // without ever degrading attribution.
   const KEPT_USAGE_KEYS = "('gently.agent_id', 'gently.agent_type')";
+  const KEPT_TURN_OPEN_KEYS =
+    "('gently.prompt', 'gently.prompt.bytes', 'gently.prompt.raw_ref', 'gently.prompt.sha256', 'gently.prompt.key_epoch', 'gently.initial_num_steps', 'gently.turn_trigger', 'gently.prompt_id', 'gently.turn_id')";
   const isUsageCountKey = (alias: string) =>
     `(json_extract(${alias}.value, '$.key') LIKE 'gently.usage.%' AND json_extract(${alias}.value, '$.key') NOT IN ('gently.usage.copied', 'gently.usage.backfill'))`;
   const incomingMoreComplete = "(SELECT incoming_more_complete FROM decision)";
   const countsFromOther =
     `(CASE WHEN ${newer} THEN (SELECT stored_more_complete FROM decision) ELSE ${incomingMoreComplete} END)`;
-  const mergedAttrs = `CASE WHEN excluded.name = 'model_request' AND (${newer} OR ${incomingMoreComplete}) THEN (
+  const mergedAttrs = `CASE WHEN (excluded.name = 'model_request' AND (${newer} OR ${incomingMoreComplete}))
+      OR (excluded.name LIKE 'turn:%' AND ((${newer} AND spans.attrs_json IS NOT NULL) OR (NOT ${newer} AND excluded.attrs_json IS NOT NULL))) THEN (
       SELECT json_group_array(json(v)) FROM (
-        SELECT a.value AS v FROM json_each(CASE WHEN ${newer} THEN excluded.attrs_json ELSE spans.attrs_json END) a
-        WHERE NOT (${countsFromOther} AND ${isUsageCountKey("a")})
+        SELECT a.value AS v FROM json_each(CASE WHEN ${newer} THEN COALESCE(excluded.attrs_json, '[]') ELSE COALESCE(spans.attrs_json, '[]') END) a
+        WHERE NOT (excluded.name = 'model_request' AND ${countsFromOther} AND ${isUsageCountKey("a")})
         UNION ALL
-        SELECT o.value FROM json_each(CASE WHEN ${newer} THEN spans.attrs_json ELSE excluded.attrs_json END) o
-        WHERE (${countsFromOther} AND ${isUsageCountKey("o")})
-          OR (${newer} AND json_extract(o.value, '$.key') IN ${KEPT_USAGE_KEYS}
-            AND NOT EXISTS (SELECT 1 FROM json_each(excluded.attrs_json) n
+        SELECT o.value FROM json_each(CASE WHEN ${newer} THEN COALESCE(spans.attrs_json, '[]') ELSE COALESCE(excluded.attrs_json, '[]') END) o
+        WHERE (excluded.name = 'model_request' AND ${countsFromOther} AND ${isUsageCountKey("o")})
+          OR (((${newer} AND excluded.name = 'model_request' AND json_extract(o.value, '$.key') IN ${KEPT_USAGE_KEYS})
+              OR (excluded.name LIKE 'turn:%' AND json_extract(o.value, '$.key') IN ${KEPT_TURN_OPEN_KEYS}))
+            AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN ${newer} THEN COALESCE(excluded.attrs_json, '[]') ELSE COALESCE(spans.attrs_json, '[]') END) n
               WHERE json_extract(n.value, '$.key') = json_extract(o.value, '$.key')))))
     ELSE CASE WHEN ${newer} THEN excluded.attrs_json ELSE spans.attrs_json END END`;
   // Materialize the previous report and merge decision once, before mutation.
@@ -990,7 +1004,7 @@ export async function spans(
   if (params.name) {
     conditions.push(buildPatternFilter("name", params.name, bindings));
   }
-  const status = intFilter(params.status);
+  const status = statusFilter(params.status);
   if (status !== null) {
     conditions.push("status = ?");
     bindings.push(status);
@@ -1018,6 +1032,361 @@ export async function spans(
     .bind(...bindings, limit, offset)
     .all<SpanRow>();
   return result.results;
+}
+
+export interface MetadataSearchMatch {
+  trace_id: string;
+  session_id: string | null;
+  turn_id: string | null;
+  span_id: string;
+  harness: string | null;
+  name: string;
+  tool_name: string | null;
+  tool_category: string | null;
+  status: string;
+  status_code: number;
+  cwd: string | null;
+  start_iso: string | null;
+  snippet: string;
+}
+
+export interface MetadataSearchResponse {
+  indexed: boolean;
+  scope: "span_metadata_only";
+  source: "collector_metadata";
+  query: string;
+  match_count: number;
+  matches: MetadataSearchMatch[];
+}
+
+const TELEMETRY_PLUMBING_NAMES = [
+  "PreInvocation",
+  "PostInvocation",
+  "PostToolBatch",
+  "model_request",
+  "MessageDisplay",
+  "CwdChanged",
+  "Notification",
+] as const;
+
+const PUBLIC_META_ATTR_KEYS = [
+  "gently.model",
+  "gently.error_type",
+  "gently.mcp_server",
+  "gently.agent_type",
+  "gently.agent_id",
+  "gently.event",
+  "gently.termination_reason",
+  "gently.settled_by",
+  "gently.source",
+  "gently.trigger",
+  "gently.permission_mode",
+  "gently.effort",
+  "gently.turn_trigger",
+] as const;
+
+const PUBLIC_META_REASON_ENUMS = [
+  "clear",
+  "logout",
+  "prompt_input_exit",
+  "bypass_permissions_disabled",
+  "other",
+  "exit",
+  "shutdown",
+] as const;
+
+const PUBLIC_META_ATTR_SET = new Set<string>(PUBLIC_META_ATTR_KEYS);
+const PUBLIC_META_REASON_SET = new Set<string>(PUBLIC_META_REASON_ENUMS);
+
+function statusLabel(code: number): string {
+  if (code === 1) return "ok";
+  if (code === 2) return "error";
+  return "unset";
+}
+
+function toolCategoryOf(toolName: string | null): string | null {
+  if (!toolName) return null;
+  const lower = toolName.toLowerCase();
+  if (lower.startsWith("mcp_") || lower === "call_mcp_tool") return "mcp";
+  for (const [category, names] of Object.entries(TOOL_CATEGORIES)) {
+    if (names.some(n => n.toLowerCase() === lower)) return category;
+  }
+  return "other";
+}
+
+function formatIsoUtc(nanos: string): string | null {
+  if (!/^[0-9]{1,20}$/.test(nanos)) return null;
+  const ms = Number(BigInt(nanos) / 1_000_000n);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function parseJsonKv(raw: string | null): Array<{ key: string; value?: { stringValue?: string } }> {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function formatMetadataSnippet(row: SpanRow, cwd: string | null): string {
+  const parts: string[] = [];
+  const push = (v: string | null | undefined) => {
+    if (v && v.length > 0) parts.push(v);
+  };
+  push(row.name);
+  if (row.tool_name) {
+    push(row.tool_name);
+    push(toolCategoryOf(row.tool_name));
+  }
+  push(cwd);
+  push(row.harness);
+  push(row.session_id);
+  push(row.turn_id);
+  push(statusLabel(row.status));
+  for (const item of parseJsonKv(row.attrs_json)) {
+    const key = item?.key;
+    const val = item?.value?.stringValue;
+    if (!key || !val) continue;
+    if (PUBLIC_META_ATTR_SET.has(key) || (key === "gently.reason" && PUBLIC_META_REASON_SET.has(val))) {
+      parts.push(val);
+    }
+  }
+  const joined = parts.join(" ");
+  return joined.length > 240 ? `${joined.slice(0, 239)}\u2026` : joined;
+}
+
+function extractCwd(resourceJson: string | null): string | null {
+  for (const item of parseJsonKv(resourceJson)) {
+    if (item?.key === "gently.cwd" && typeof item?.value?.stringValue === "string" && item.value.stringValue.length > 0) {
+      return item.value.stringValue;
+    }
+  }
+  return null;
+}
+
+export async function searchMetadata(
+  env: Env,
+  tenantId: string,
+  params: {
+    query?: string | null;
+    trace_id?: string | null;
+    turn_id?: string | null;
+    session_id?: string | null;
+    harness?: string | null;
+    cwd?: string | null;
+    tool_name?: string | null;
+    tool_category?: string | null;
+    name?: string | null;
+    status?: string | null;
+    kind?: string | null;
+    since?: string | null;
+    until?: string | null;
+    include_hooks?: string | null;
+    limit?: string | null;
+    offset?: string | null;
+    order?: string | null;
+  },
+): Promise<MetadataSearchResponse> {
+  const rawQuery = (params.query ?? "").trim();
+  if (!rawQuery || rawQuery.length > MAX_FILTER_LEN) {
+    throw new ClientError(400, "Invalid search query");
+  }
+  const rawTerms = rawQuery.split(/\s+/).map(t => t.toLowerCase()).filter(Boolean);
+  const terms = [...new Set(rawTerms)].slice(0, 8);
+  const includeHooks = boolFilter("include_hooks", params.include_hooks) === true;
+  const limit = Math.min(clampLimit(params.limit ?? null, 20), 100);
+  const offset = clampOffset(params.offset);
+
+  const ctes: string[] = [];
+  const bindings: (string | number)[] = [];
+  const bind = (val: string | number): string => {
+    bindings.push(val);
+    return `?${bindings.length}`;
+  };
+  const renumber = (expr: string, vals: (string | number)[]): string => {
+    let i = 0;
+    return expr.replace(/\?/g, () => bind(vals[i++]));
+  };
+  const tenantParam = bind(tenantId);
+  const conditions: string[] = [`spans.tenant_id = ${tenantParam}`];
+
+  if (!includeHooks) {
+    const plumbing = TELEMETRY_PLUMBING_NAMES.map(n => `'${n}'`).join(", ");
+    conditions.push(`spans.name NOT LIKE 'hook:%' AND spans.name NOT IN (${plumbing})`);
+  }
+  if (params.trace_id) {
+    conditions.push(`spans.trace_id = ${bind(params.trace_id)}`);
+  }
+  if (params.turn_id) {
+    conditions.push(`spans.turn_id = ${bind(params.turn_id)}`);
+  }
+  if (params.session_id) {
+    conditions.push(`spans.session_id = ${bind(params.session_id)}`);
+  }
+  if (params.harness) {
+    conditions.push(`spans.harness = ${bind(params.harness)}`);
+  }
+  if (params.tool_name) {
+    const sub: (string | number)[] = [];
+    const expr = buildPatternFilter("tool_name", params.tool_name, sub).replace(/\btool_name\b/g, "spans.tool_name");
+    conditions.push(renumber(expr, sub));
+  }
+  if (params.tool_category) {
+    const sub: (string | number)[] = [];
+    const expr = buildToolCategoryFilter(params.tool_category, sub).replace(/\btool_name\b/g, "spans.tool_name");
+    conditions.push(renumber(expr, sub));
+  }
+  if (params.name) {
+    const sub: (string | number)[] = [];
+    const expr = buildPatternFilter("name", params.name, sub).replace(/\bname\b/g, "spans.name");
+    conditions.push(renumber(expr, sub));
+  }
+  const normalizedStatus = statusFilter(params.status);
+  if (normalizedStatus !== null) {
+    conditions.push(`spans.status = ${bind(normalizedStatus)}`);
+  }
+  const kind = intFilter(params.kind);
+  if (kind !== null) {
+    conditions.push(`spans.kind = ${bind(kind)}`);
+  }
+  if (params.since) {
+    conditions.push(`spans.start_unix_nano >= ${bind(params.since)}`);
+  }
+  if (params.until) {
+    conditions.push(`spans.start_unix_nano <= ${bind(params.until)}`);
+  }
+  if (params.cwd) {
+    if (params.cwd.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid cwd");
+    const cwdParam = bind(params.cwd.toLowerCase());
+    ctes.push(`matched_resources AS MATERIALIZED (
+      SELECT id, device_id
+      FROM span_resources
+      WHERE tenant_id = ${tenantParam}
+        AND INSTR(LOWER(resource_json), ${cwdParam}) > 0
+        AND EXISTS (
+          SELECT 1 FROM json_each(resource_json) a
+          WHERE json_extract(a.value, '$.key') = 'gently.cwd'
+            AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ${cwdParam}) > 0
+        )
+    )`);
+    conditions.push(`(
+      (spans.resource_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM matched_resources mr
+        WHERE mr.id = spans.resource_id AND mr.device_id = spans.source_device_id
+      ))
+      OR (spans.resource_json IS NOT NULL
+          AND INSTR(LOWER(spans.resource_json), ${cwdParam}) > 0
+          AND EXISTS (
+            SELECT 1 FROM json_each(spans.resource_json) a
+            WHERE json_extract(a.value, '$.key') = 'gently.cwd'
+              AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ${cwdParam}) > 0
+          ))
+    )`);
+  }
+
+  const publicKeySql = PUBLIC_META_ATTR_KEYS.map(k => `'${k}'`).join(", ");
+  const reasonEnumSql = PUBLIC_META_REASON_ENUMS.map(v => `'${v}'`).join(", ");
+  const direction = startOrder(params.order, START_DESC);
+
+  for (let termIdx = 0; termIdx < terms.length; termIdx++) {
+    const termParam = bind(terms[termIdx]);
+    ctes.push(`term_res_${termIdx} AS MATERIALIZED (
+      SELECT id, device_id
+      FROM span_resources
+      WHERE tenant_id = ${tenantParam}
+        AND INSTR(LOWER(resource_json), ${termParam}) > 0
+        AND EXISTS (
+          SELECT 1 FROM json_each(resource_json) a
+          WHERE json_extract(a.value, '$.key') = 'gently.cwd'
+            AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ${termParam}) > 0
+        )
+    )`);
+    const colHaystack = "LOWER(spans.name || ' ' || COALESCE(spans.tool_name, '') || ' ' || COALESCE(spans.harness, '') || ' ' || COALESCE(spans.session_id, '') || ' ' || spans.trace_id || ' ' || COALESCE(spans.turn_id, '') || ' ' || CASE spans.status WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE 'unset' END)";
+    const termBranches: string[] = [
+      `INSTR(${colHaystack}, ${termParam}) > 0`,
+      `(spans.resource_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM term_res_${termIdx} tr
+        WHERE tr.id = spans.resource_id AND tr.device_id = spans.source_device_id
+      ))`,
+      `(spans.resource_json IS NOT NULL
+        AND INSTR(LOWER(spans.resource_json), ${termParam}) > 0
+        AND EXISTS (
+          SELECT 1 FROM json_each(spans.resource_json) a
+          WHERE json_extract(a.value, '$.key') = 'gently.cwd'
+            AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ${termParam}) > 0
+        ))`,
+      `(INSTR(LOWER(COALESCE(spans.attrs_json, '')), ${termParam}) > 0 AND EXISTS (
+        SELECT 1 FROM json_each(spans.attrs_json) a
+        WHERE (
+          json_extract(a.value, '$.key') IN (${publicKeySql})
+          OR (json_extract(a.value, '$.key') = 'gently.reason'
+              AND json_extract(a.value, '$.value.stringValue') IN (${reasonEnumSql}))
+        )
+        AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ${termParam}) > 0
+      ))`,
+    ];
+
+    for (const [category, names] of Object.entries(TOOL_CATEGORIES)) {
+      if (!category.includes(terms[termIdx])) continue;
+      if (category === "mcp") {
+        termBranches.push("(LOWER(spans.tool_name) LIKE 'mcp\\_%' ESCAPE '\\' OR LOWER(spans.tool_name) = 'call_mcp_tool')");
+      } else {
+        const lits = names.map(n => `'${n.toLowerCase()}'`).join(", ");
+        termBranches.push(`LOWER(COALESCE(spans.tool_name, '')) IN (${lits})`);
+      }
+    }
+    conditions.push(`(${termBranches.join(" OR ")})`);
+  }
+
+  const limitParam = bind(limit);
+  const offsetParam = bind(offset);
+  ctes.push(`matched_page AS MATERIALIZED (
+    SELECT spans.span_id, spans.start_unix_nano
+    FROM spans
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY spans.start_unix_nano ${direction}
+    LIMIT ${limitParam} OFFSET ${offsetParam}
+  )`);
+  const sql = `WITH ${ctes.join(",\n")}
+    SELECT ${projection("s")}
+    FROM matched_page mp
+    JOIN spans s ON s.tenant_id = ${tenantParam} AND s.span_id = mp.span_id
+    ORDER BY mp.start_unix_nano ${direction}`;
+  const result = await env.DB.prepare(sql)
+    .bind(...bindings)
+    .all<SpanRow>();
+
+  const matches: MetadataSearchMatch[] = result.results.map(row => {
+    const cwd = extractCwd(row.resource_json);
+    return {
+      trace_id: row.trace_id,
+      session_id: row.session_id,
+      turn_id: row.turn_id,
+      span_id: row.span_id,
+      harness: row.harness,
+      name: row.name,
+      tool_name: row.tool_name,
+      tool_category: toolCategoryOf(row.tool_name),
+      status: statusLabel(row.status),
+      status_code: row.status,
+      cwd,
+      start_iso: formatIsoUtc(row.start_unix_nano),
+      snippet: formatMetadataSnippet(row, cwd),
+    };
+  });
+
+  return {
+    indexed: true,
+    scope: "span_metadata_only",
+    source: "collector_metadata",
+    query: rawQuery,
+    match_count: matches.length,
+    matches,
+  };
 }
 
 export interface ToolStat {

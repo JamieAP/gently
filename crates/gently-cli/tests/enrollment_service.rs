@@ -267,6 +267,71 @@ fn owner_enrollment_uses_inherited_identity_and_resumes_the_same_reader() {
         resumed_signed.manifest.readers
     );
     assert!(resumed_signed.manifest.key_epoch > first_signed.manifest.key_epoch);
+
+    // Repeat request with DIFFERENT retained state on the same live service must
+    // not blindly return the earlier cached enrollment entry.
+    let mismatch = json!({
+        "manifest": first["manifest"],
+        "trust": {
+            "tenant_id": first["trust"]["tenant_id"],
+            "owner_verify_key_b64": first["trust"]["owner_verify_key_b64"],
+            "min_epoch": first["trust"]["min_epoch"],
+            "manifest_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        },
+        "encrypted_identity_b64": first["encrypted_identity_b64"],
+    });
+    let mut reject_cmd = Command::new(assert_cmd::cargo::cargo_bin!("gently"));
+    reject_cmd
+        .args([
+            "raw",
+            "enrollment",
+            "request",
+            "--socket",
+            second_socket.to_str().unwrap(),
+            "--tenant",
+            "workspace-fixture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut reject_child = reject_cmd.spawn().unwrap();
+    serde_json::to_writer(reject_child.stdin.as_mut().unwrap(), &mismatch).unwrap();
+    drop(reject_child.stdin.take());
+    let reject_out = reject_child.wait_with_output().unwrap();
+    assert!(!reject_out.status.success());
+
+    // Tampered signature_b64 / owner_verify_key_b64 / min_epoch with identical manifest_digest
+    // must also be rejected even on the live service cache.
+    let mut bad_sig = retained.clone();
+    bad_sig["manifest"]["signature_b64"] = json!(
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    );
+    let mut bad_owner = retained.clone();
+    bad_owner["trust"]["owner_verify_key_b64"] =
+        json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    let mut bad_epoch = retained.clone();
+    bad_epoch["trust"]["min_epoch"] = json!(99);
+    for forged in [bad_sig, bad_owner, bad_epoch] {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("gently"));
+        cmd.args([
+            "raw",
+            "enrollment",
+            "request",
+            "--socket",
+            second_socket.to_str().unwrap(),
+            "--tenant",
+            "workspace-fixture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        serde_json::to_writer(child.stdin.as_mut().unwrap(), &forged).unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "forged retained policy must fail");
+    }
+
     stop(&mut second_service);
 }
 

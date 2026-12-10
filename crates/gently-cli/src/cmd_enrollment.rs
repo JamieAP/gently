@@ -3,13 +3,13 @@ use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
 use gently_raw::{
     enrollment::{self, WorkspaceEnrollment},
-    OwnerKey, ReaderIdentities, SignedManifest, TrustPin,
+    OwnerKey, ReaderIdentities, SignedManifest, TrustPin, VerifiedManifest,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -20,8 +20,10 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
 const MAX_FRAME: u64 = 256 * 1024;
+const MAX_CACHED_ENROLLMENTS: usize = 1024;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -52,6 +54,7 @@ pub enum Command {
 }
 
 pub fn run(command: Command) -> Result<()> {
+    let _ = crate::disable_core_dumps();
     match command {
         Command::Serve {
             socket,
@@ -82,7 +85,7 @@ pub fn run(command: Command) -> Result<()> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Retained {
     manifest: SignedManifest,
@@ -108,14 +111,26 @@ fn read_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
     );
     Ok(bytes)
 }
-fn read_frame(reader: impl Read) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    BufReader::new(reader.take(MAX_FRAME + 1)).read_until(b'\n', &mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_FRAME && bytes.last() == Some(&b'\n'),
-        "invalid enrollment frame"
-    );
-    Ok(bytes)
+fn read_frame(mut reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    loop {
+        let n = reader.read(&mut chunk[..])?;
+        if n == 0 {
+            anyhow::bail!("invalid enrollment frame");
+        }
+        let slice = &chunk[..n];
+        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            bytes.extend_from_slice(&slice[..=pos]);
+            ensure!(bytes.len() as u64 <= MAX_FRAME, "invalid enrollment frame");
+            return Ok(bytes);
+        }
+        ensure!(
+            (bytes.len() + n) as u64 <= MAX_FRAME,
+            "invalid enrollment frame"
+        );
+        bytes.extend_from_slice(slice);
+    }
 }
 
 fn check_peer(stream: &UnixStream) -> Result<()> {
@@ -159,20 +174,29 @@ fn serve(
     identities: &ReaderIdentities,
     recipients: &[String],
 ) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    struct CachedEnrollment {
+        enrollment: WorkspaceEnrollment,
+        expires_unix_secs: u64,
+        retained_digest: Option<[u8; 32]>,
+    }
+
     ensure!(path.is_absolute(), "enrollment socket must be absolute");
     let directory = path.parent().context("socket parent")?;
     gently_store::private_fs::ensure_private_dir(directory)?;
     ensure!(!path.exists(), "enrollment socket already exists");
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let mut issued: BTreeMap<String, WorkspaceEnrollment> = BTreeMap::new();
+    let mut issued: BTreeMap<String, CachedEnrollment> = BTreeMap::new();
     for connection in listener.incoming() {
         let mut stream = connection?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let outcome = (|| -> Result<()> {
             check_peer(&stream)?;
-            let request: Request = serde_json::from_slice(&read_frame(&stream)?)?;
+            let frame = read_frame(&stream)?;
+            let request: Request = serde_json::from_slice(&frame)?;
             ensure!(
                 !request.tenant_id.is_empty()
                     && request.tenant_id.len() <= 64
@@ -182,13 +206,42 @@ fn serve(
                         .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
                 "invalid tenant"
             );
-            if !issued.contains_key(&request.tenant_id) {
-                let expiry = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 86400;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            issued.retain(|_, cached| now.saturating_add(60) < cached.expires_unix_secs);
+            let retained_digest = if let Some(ref retained) = request.retained {
+                ensure!(
+                    retained.manifest.manifest.tenant_id == request.tenant_id
+                        && retained.trust.tenant_id == request.tenant_id,
+                    "retained tenant differs"
+                );
+                ensure!(
+                    retained.trust.owner_verify_key_b64 == owner.verification_key_b64(),
+                    "retained owner key differs"
+                );
+                VerifiedManifest::verify_at(&retained.manifest, &retained.trust, 0)?;
+                let canonical = serde_json::to_vec(retained)?;
+                let digest: [u8; 32] = Sha256::digest(&canonical).into();
+                Some(digest)
+            } else {
+                None
+            };
+            if let Some(existing) = issued.get(&request.tenant_id) {
+                ensure!(
+                    existing.retained_digest.is_some() == retained_digest.is_some(),
+                    "cannot switch enrollment mode for active tenant"
+                );
+            }
+            let cache_valid = issued
+                .get(&request.tenant_id)
+                .is_some_and(|cached| cached.retained_digest == retained_digest);
+            if !cache_valid {
+                ensure!(
+                    issued.contains_key(&request.tenant_id)
+                        || issued.len() < MAX_CACHED_ENROLLMENTS,
+                    "enrollment cache capacity reached"
+                );
+                let expiry = now + 86400;
                 let value = if let Some(retained) = request.retained {
-                    ensure!(
-                        retained.manifest.manifest.tenant_id == request.tenant_id,
-                        "retained tenant differs"
-                    );
                     enrollment::resume_workspace(
                         owner,
                         identities,
@@ -200,12 +253,19 @@ fn serve(
                 } else {
                     enrollment::issue_workspace(owner, recipients, &request.tenant_id, expiry)?
                 };
-                issued.insert(request.tenant_id.clone(), value);
+                issued.insert(
+                    request.tenant_id.clone(),
+                    CachedEnrollment {
+                        enrollment: value,
+                        expires_unix_secs: expiry,
+                        retained_digest,
+                    },
+                );
             }
-            let value = issued
+            let cached = issued
                 .get(&request.tenant_id)
                 .context("missing enrollment")?;
-            stream.write_all(&value.encode_private_handoff()?)?;
+            stream.write_all(&cached.enrollment.encode_private_handoff()?)?;
             Ok(())
         })();
         if outcome.is_err() {
@@ -259,7 +319,7 @@ fn request(path: &Path, tenant: &str) -> Result<()> {
         &serde_json::json!({"tenant_id":tenant,"retained":retained}),
     )?;
     stream.write_all(b"\n")?;
-    let response = zeroize::Zeroizing::new(read_frame(&stream)?);
+    let response = read_frame(&stream)?;
     ensure!(
         !response.starts_with(b"{\"error\""),
         "enrollment request rejected"

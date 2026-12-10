@@ -55,6 +55,9 @@ pub enum RawCommand {
     Open {
         #[arg(long)]
         identity: PathBuf,
+        /// Optional locally pinned TrustPin JSON file to enforce owner verification key and tenant.
+        #[arg(long)]
+        trust: Option<PathBuf>,
     },
     /// Serve owner-authorized, run-scoped workspace reader enrollment.
     #[cfg(unix)]
@@ -86,7 +89,9 @@ pub fn run(command: RawCommand) -> anyhow::Result<()> {
             out,
         } => trust(&manifest, &owner_public, &out),
         #[cfg(unix)]
-        RawCommand::Open { identity } => crate::cmd_raw_open::run(&identity),
+        RawCommand::Open { identity, trust } => {
+            crate::cmd_raw_open::run(&identity, trust.as_deref())
+        }
         #[cfg(unix)]
         RawCommand::Enrollment { command } => crate::cmd_enrollment::run(command),
     }

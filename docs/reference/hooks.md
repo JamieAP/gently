@@ -19,7 +19,7 @@ Codex registrations also require the agent's hook trust step.
 | --- | --- | --- | --- |
 | Session open/close | `SessionStart` / `SessionEnd` | `SessionStart` / `SessionEnd` | `SessionStart` / — |
 | Model response and token usage | `Stop`, `StopFailure` and `SessionEnd` read new lines of `transcript_path` (and catch up subagent transcripts already being read); `SubagentStop` reads `agent_transcript_path`. Each assistant message becomes one `model_request` span keyed by `message.id` and the line's own `sessionId` (so a forked session's copied lines are the original session's spans), at the line's timestamp, under that session or subagent, stamped with the `gently.turn_id` of the turn running at the line's own timestamp (none for a line older than every turn Gently has seen), with `gently.usage.*` (input, output, cache read, cache creation 5m/1h, thinking, web search/fetch), `gently.model`, `gently.request_id` and `gently.stop_reason`. At most 16 MiB and 256 responses per transcript per event, queued in rows separate from the event's own. Only with `capture_usage = true` (off by default; `gently init --claude` turns it on). | `PostModelRequest` (Codex 0.172.0+, registered `async`) emits one `model_request` span per response attempt, keyed by `request_id` and `attempt_number`, in its turn. It carries `gently.usage.*` token counts, `gently.model`, `gently.response_id`, `gently.request_kind`, `gently.request_status` and an error byte length; completed is ok, failed is error, cancelled is unset. | — |
-| Turn open/close | `UserPromptSubmit` / `Stop` | `UserPromptSubmit` / `Stop` | `PreInvocation` (`invocationNum == 0`) / `Stop` |
+| Turn open/close | `UserPromptSubmit` / `Stop` | `UserPromptSubmit` / `Stop` | `PreInvocation` (`invocationNum == 0`; suppresses stale `lastUserInput` on reactive `SYSTEM_MESSAGE` wakeups when `capture_raw_values = true`) / `Stop` (reads tail of `transcriptPath` / `transcript_full.jsonl` for `gently.assistant` when `capture_raw_values = true`) |
 | Failed or interrupted turn | `StopFailure` closes with error status. | `Interrupt` closes with unset status and an interruption attribute. | `Stop` maps `ERROR` / limit reasons to error status and `USER_CANCELED` to unset status with `gently.interrupted = "true"`. |
 | Tool open/close | `PreToolUse` / `PostToolUse`; `PostToolUseFailure` closes with error status. | `PreToolUse` / `PostToolUse` | `PreToolUse` / `PostToolUse` (non-empty `error` closes with error status) |
 | Tool settlement | `PermissionDenied`, `PostToolBatch`, `Stop`, `StopFailure`, `SubagentStop` and `SessionEnd` close invocations still open without a result hook. | `Stop`, `Interrupt`, `SubagentStop` and `SessionEnd` do the same. | `Stop` closes invocations still open in the turn without a result hook (`USER_CANCELED` settles as interrupted). |
@@ -47,7 +47,7 @@ contains processing errors, so its exit code is not a capture check.
 ## Turns and subagent execution
 
 Claude `prompt_id` and Codex `turn_id` identify turns when present. Without them,
-Gently uses local counters, which cannot reconstruct unseen prompt boundaries.
+Gently uses local counters and synthesizes scoped `turn:<n>` (or `agent:<id>:turn:<n>`) `gently.turn_id` values.
 A first reference to an unseen prompt/turn ID can emit a `TurnInferred` parent;
 see [Trace model](../concepts/trace-model.md#inferred-turns-and-resumes).
 

@@ -35,10 +35,10 @@ spans already collected.
 | Codex `PostToolUse` | `tool_response` is the output text for shell; no exit code | Status stays unset for shell; a call without `PostToolUse` is settled at turn end. |
 | Codex `write_stdin`, code-mode `wait` | no PreToolUse by design; a poll that sees completion emits the original command's `PostToolUse` | Nothing to register. |
 | Codex `PreModelRequest` / `PostModelRequest` (new) | `kind`, `request_id`, `attempt_number`, `thread_id`, `turn_id`, `model`; Post adds `status`, `error`, `token_usage`, `response_id` | `PostModelRequest` registered with `async = true`; one `model_request` span per response attempt with token usage. `PreModelRequest` not registered. |
-| Antigravity `SessionStart` | `conversationId`, `rootConversationId`, `cwd`, `workspaceRoots`, `modelName`, `transcriptPath` | Supported; child conversations (`rootConversationId != conversationId`) scope under `agent:<conversationId>` in the root trace, with child transcripts on `gently.agent_transcript_path`. |
-| Antigravity `PreInvocation` / `PostInvocation` | `invocationNum`, `initialNumSteps`, `lastUserInput` | `invocationNum == 0` (or omitted) opens a counter-keyed turn with `lastUserInput` measured as `gently.prompt.bytes` and synthetic `gently.turn_id`; follow-up invocations and `PostInvocation` become turn markers. |
+| Antigravity `SessionStart` | `conversationId`, `rootConversationId`, `cwd`, `workspacePaths`, `modelName`, `transcriptPath` | Supported; child conversations (`rootConversationId != conversationId`) scope under `agent:<conversationId>` in the root trace, with child transcripts on `gently.agent_transcript_path`. |
+| Antigravity `PreInvocation` / `PostInvocation` | `invocationNum`, `initialNumSteps`, `lastUserInput` | `invocationNum == 0` (or omitted) opens a counter-keyed turn with synthetic `gently.turn_id`; when `capture_raw_values = true`, `is_continuation_wakeup` checks bounded tail records of `transcriptPath` so reactive `SYSTEM_MESSAGE` wakeups omit stale `lastUserInput` and record `gently.turn_trigger = "continuation"`. Follow-up invocations and `PostInvocation` become turn markers. |
 | Antigravity `PreToolUse` / `PostToolUse` | `stepIdx`, `toolCall.{id,name,args}`, `result`, `error` | Supported (lengths only for `args`, `result`, `error`); non-empty `error` marks error status. |
-| Antigravity `Stop` | `executionNum`, `terminationReason`, `error`, `fullyIdle`, `continuationActive` | Supported; allowlisted `terminationReason` maps status and settles still-open turn tools (`USER_CANCELED` as interrupted, others as `no_result`). Hook stdout stays strictly empty on all 6 events. |
+| Antigravity `Stop` | `executionNum`, `terminationReason`, `error`, `fullyIdle`, `continuationActive`, `transcriptPath` | Supported; allowlisted `terminationReason` maps status and settles still-open turn tools (`USER_CANCELED` as interrupted, others as `no_result`). When `capture_raw_values = true`, reads bounded tail records of `transcriptPath` (resolving truncated entries from `transcript_full.jsonl`) to seal `gently.assistant`. Hook stdout stays strictly empty on all 6 events. |
 
 ### Files read by `gently usage backfill`
 
@@ -186,9 +186,11 @@ On Unix, start an unlocked
 `gently export --watch --serve-queries`. History is preserved by default. The bundled
 collector/export launchers enable query serving and also pass the hidden `--preserve-backlog`, because earlier versions trim queued history without it. Tokenless CLI and MCP processes
 use `<state_dir>/tenants/<tenant_id>/devices/<device_id>/query.sock`, provided
-their state directory, tenant, device and collector URL match the watcher. The watcher holds the bearer token and forwards only
-read-only metadata and encrypted-object downloads. The caller still needs its
-explicit reader identity to decrypt ciphertext. No token is written to desktop configuration or
+their state directory, tenant, device and collector URL match the watcher. The watcher holds the bearer token and forwards
+read-only metadata and encrypted-object downloads; when started with
+`--identity-fd` (used by `./scripts/collector-local`), it can also perform
+bounded reader-delegated raw decryption without copying tokens or keys into
+client configurations. No token is written to desktop configuration or
 returned to the caller. Other platforms need an inherited query token.
 
 On an incompatible pre-encryption local schema, preserve any needed private

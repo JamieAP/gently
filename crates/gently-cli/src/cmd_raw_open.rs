@@ -14,12 +14,11 @@ use gently_raw::{
     assemble_chunked, chunk_manifest, decrypt_bytes, load_identities, load_identities_from_reader,
     open, DeviceIdentity, RawObject, RawPayload, SignedManifest, TrustPin, VerifiedManifest,
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_OBJECTS: usize = 20_000;
@@ -34,8 +33,9 @@ struct Request {
     objects: Vec<RawObject>,
 }
 
-pub fn run(identity: &Path) -> anyhow::Result<()> {
-    let mut raw = Vec::new();
+pub fn run(identity: &Path, pinned_trust: Option<&Path>) -> anyhow::Result<()> {
+    let _ = crate::disable_core_dumps();
+    let mut raw = Zeroizing::new(Vec::new());
     std::io::stdin()
         .take(MAX_REQUEST_BYTES + 1)
         .read_to_end(&mut raw)?;
@@ -44,18 +44,44 @@ pub fn run(identity: &Path) -> anyhow::Result<()> {
         "request exceeds limit"
     );
     let request: Request = serde_json::from_slice(&raw).context("invalid open request")?;
-    let output = open_export(identity, request)?;
+    let output = open_export(identity, pinned_trust, request)?;
+    let encoded = Zeroizing::new(serde_json::to_vec(&output)?);
     let mut stdout = std::io::stdout().lock();
-    stdout.write_all(&serde_json::to_vec(&output)?)?;
+    stdout.write_all(&encoded)?;
     stdout.write_all(b"\n")?;
     Ok(())
 }
 
-fn open_export(identity: &Path, request: Request) -> anyhow::Result<Value> {
+fn open_export(
+    identity: &Path,
+    pinned_trust: Option<&Path>,
+    request: Request,
+) -> anyhow::Result<OutputDocument> {
     ensure!(request.objects.len() <= MAX_OBJECTS, "too many raw objects");
-    // Retained exports outlive their policy expiry; the signature still binds them.
-    let verified = VerifiedManifest::verify_at(&request.manifest, &request.trust, 0)
-        .context("export reader policy does not verify")?;
+    let verified = if let Some(trust_path) = pinned_trust {
+        gently_store::private_fs::harden_existing_file(trust_path)
+            .context("pinned trust path is unsafe or unreadable")?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(trust_path)?
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 64 * 1024, "pinned trust exceeds 64 KiB");
+        let pinned: TrustPin =
+            serde_json::from_slice(&bytes).context("invalid pinned trust JSON")?;
+        ensure!(
+            request.trust.owner_verify_key_b64 == pinned.owner_verify_key_b64
+                && request.trust.tenant_id == pinned.tenant_id,
+            "export owner trust pin differs from local trust pin"
+        );
+        // Retained exports outlive their policy expiry; the signature and pinned trust bind them.
+        VerifiedManifest::verify_at(&request.manifest, &pinned, 0)
+            .context("export reader policy does not verify against local trust pin")?
+    } else {
+        VerifiedManifest::verify_at(&request.manifest, &request.trust, 0)
+            .context("export reader policy does not verify")?
+    };
+    gently_store::private_fs::harden_existing_file(identity)
+        .context("reader identity path is unsafe or unreadable")?;
     let owner_readers = load_identities(identity).context("cannot load reader identity")?;
     let run_reader = unseal_run_reader(&request.encrypted_identity, &owner_readers, &verified)?;
     open_objects(
@@ -93,11 +119,35 @@ fn unseal_run_reader(
     load_identities_from_reader(text.as_bytes()).context("invalid run reader identity")
 }
 
+#[derive(Serialize)]
+struct OpenedEntry {
+    raw_ref: String,
+    device_id: String,
+    session_id: String,
+    event: String,
+    fields: BTreeMap<String, String>,
+}
+
+impl Drop for OpenedEntry {
+    fn drop(&mut self) {
+        for v in self.fields.values_mut() {
+            v.zeroize();
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OutputDocument {
+    version: u32,
+    values: Vec<OpenedEntry>,
+    failed: usize,
+}
+
 fn open_objects(
     objects: &[RawObject],
     reader: &gently_raw::ReaderIdentities,
     tenant: &str,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<OutputDocument> {
     let mut payloads: HashMap<String, RawPayload> = HashMap::new();
     let mut failed = 0usize;
     for object in objects {
@@ -115,14 +165,25 @@ fn open_objects(
     // Chunk parts are listed by their manifest; they are not events of their own.
     let mut parts: BTreeSet<String> = BTreeSet::new();
     let mut manifests: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut corrupt_manifests: BTreeSet<String> = BTreeSet::new();
     for (raw_ref, payload) in &payloads {
-        if let Ok(Some(manifest)) = chunk_manifest(payload) {
-            let refs: Vec<String> = manifest.chunks.iter().map(|c| c.raw_ref.clone()).collect();
-            parts.extend(refs.iter().cloned());
-            manifests.insert(raw_ref.clone(), refs);
+        match chunk_manifest(payload) {
+            Ok(Some(manifest)) => {
+                let refs: Vec<String> = manifest.chunks.iter().map(|c| c.raw_ref.clone()).collect();
+                parts.extend(refs.iter().cloned());
+                manifests.insert(raw_ref.clone(), refs);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                corrupt_manifests.insert(raw_ref.clone());
+                failed += 1;
+            }
         }
     }
-    let mut values = Vec::new();
+    for raw_ref in &corrupt_manifests {
+        payloads.remove(raw_ref);
+    }
+    let mut values: Vec<OpenedEntry> = Vec::new();
     for (raw_ref, refs) in &manifests {
         let mut chunks = Vec::with_capacity(refs.len());
         let mut complete = true;
@@ -148,16 +209,20 @@ fn open_objects(
             values.push(entry(raw_ref, payload));
         }
     }
-    values.sort_by(|a, b| a["raw_ref"].as_str().cmp(&b["raw_ref"].as_str()));
-    Ok(json!({"version": 1, "values": values, "failed": failed}))
+    values.sort_by(|a, b| a.raw_ref.cmp(&b.raw_ref));
+    Ok(OutputDocument {
+        version: 1,
+        values,
+        failed,
+    })
 }
 
-fn entry(raw_ref: &str, payload: &RawPayload) -> Value {
-    json!({
-        "raw_ref": raw_ref,
-        "device_id": payload.context.device_id,
-        "session_id": payload.context.session_id,
-        "event": payload.context.event,
-        "fields": payload.fields,
-    })
+fn entry(raw_ref: &str, payload: &RawPayload) -> OpenedEntry {
+    OpenedEntry {
+        raw_ref: raw_ref.to_owned(),
+        device_id: payload.context.device_id.clone(),
+        session_id: payload.context.session_id.clone(),
+        event: payload.context.event.clone(),
+        fields: payload.fields.clone(),
+    }
 }

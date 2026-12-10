@@ -76,7 +76,7 @@ function attrString(attrs: OtlpKeyValue[] | undefined, key: string): string | nu
 const nonEmpty = (s: string | null) => (s === null || s === "" ? null : s);
 
 const RAW_FIELDS = new Set([
-  "prompt", "user", "user_prompt", "lastUserInput", "last_user_input", "assistant", "assistant_message", "last_assistant_message",
+  "prompt", "user", "user_prompt", "lastUserInput", "last_user_input", "assistant", "assistant_message", "assistantMessage", "last_assistant_message", "lastAssistantMessage",
   "tool_input", "tool_response", "input", "output", "tool_output", "tool_result", "response", "result", "raw",
   "compact_instructions", "compact_summary", "custom_instructions", "tool_calls", "error", "error_details", "hook_payload", "message.delta", "instruction_file",
 ]);

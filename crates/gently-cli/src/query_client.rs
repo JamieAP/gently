@@ -7,10 +7,11 @@ use crate::config::Config;
 use crate::local_raw;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use zeroize::Zeroize;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 /// A trace as summarized by the collector's `op=traces`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -384,6 +385,52 @@ fn ensure_in_turn(row: &SpanRow, turn_id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+const NATIVE_IDENTITY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
+struct CachedIdentities {
+    identities: Arc<gently_raw::ReaderIdentities>,
+    fingerprint: IdentityFingerprint,
+    loaded_at: Instant,
+}
+
+#[derive(PartialEq, Eq)]
+enum IdentityFingerprint {
+    TestOnly,
+    #[cfg(unix)]
+    File {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        modified: Option<SystemTime>,
+    },
+    #[cfg(not(unix))]
+    File {
+        len: u64,
+        modified: Option<SystemTime>,
+    },
+}
+
+fn identity_fingerprint(path: &std::path::Path) -> Result<IdentityFingerprint> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(IdentityFingerprint::File {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(IdentityFingerprint::File {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 /// HTTP client for the collector query API.
 pub struct QueryClient {
     collector: crate::collector::CollectorClient,
@@ -397,18 +444,7 @@ pub struct QueryClient {
     #[cfg(unix)]
     timeout: std::time::Duration,
     raw_identity_path: Option<PathBuf>,
-    raw_identities: OnceCell<gently_raw::ReaderIdentities>,
-}
-
-/// Plaintext lives only for one query, then its temporary field copies are
-/// cleared. The persistent store caches encrypted objects exclusively.
-struct CachedRawPayload(gently_raw::RawPayload);
-impl Drop for CachedRawPayload {
-    fn drop(&mut self) {
-        for value in self.0.fields.values_mut() {
-            value.zeroize();
-        }
-    }
+    raw_identities: RefCell<Option<CachedIdentities>>,
 }
 
 /// Closed safe categories for callers that must not expose error chains. Each
@@ -489,9 +525,10 @@ fn hydrate_cached_payload(
     row: &mut SpanRow,
     payload: &gently_raw::RawPayload,
     bytes: &mut usize,
+    allowed_fields: Option<&[&str]>,
 ) -> Result<()> {
     let previous = row.attrs_json.as_deref().map_or(0, str::len);
-    local_raw::resolve_payload(tenant_id, row, payload)?;
+    local_raw::resolve_payload_for_fields(tenant_id, row, payload, allowed_fields)?;
     let expanded = row.attrs_json.as_deref().map_or(0, str::len);
     if expanded >= previous {
         account_raw_query_bytes(bytes, expanded - previous)?;
@@ -554,7 +591,7 @@ impl QueryClient {
             tenant_id: cfg.tenant_id.clone(),
             resolve_raw_values: cfg.resolve_raw_values,
             raw_identity_path: cfg.raw_identity.clone(),
-            raw_identities: OnceCell::new(),
+            raw_identities: RefCell::new(None),
             local_raw_store,
             #[cfg(unix)]
             query_socket,
@@ -563,6 +600,92 @@ impl QueryClient {
             #[cfg(unix)]
             timeout: std::time::Duration::from_secs(cfg.query_timeout_secs.max(1)),
         })
+    }
+
+    pub fn new_local_only(cfg: &Config) -> Result<Self> {
+        anyhow::ensure!(cfg.resolve_raw_values, QueryFailure::RawNotEnabled);
+        anyhow::ensure!(cfg.raw_identity.is_some(), QueryFailure::ReaderUnavailable);
+        cfg.validate()?;
+        cfg.ensure_state_dir()?;
+        let local_raw_store = Some(gently_store::Store::open(&cfg.state_db())?);
+        Ok(Self {
+            collector: crate::collector::CollectorClient::new(
+                "http://127.0.0.1:0",
+                "",
+                &cfg.tenant_id,
+                cfg.query_timeout_secs.max(1),
+            )?,
+            tenant_id: cfg.tenant_id.clone(),
+            resolve_raw_values: true,
+            raw_identity_path: cfg.raw_identity.clone(),
+            raw_identities: RefCell::new(None),
+            local_raw_store,
+            #[cfg(unix)]
+            query_socket: None,
+            #[cfg(unix)]
+            broker_base: String::new(),
+            #[cfg(unix)]
+            timeout: std::time::Duration::from_secs(cfg.query_timeout_secs.max(1)),
+        })
+    }
+
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    pub fn store(&self) -> Option<&gently_store::Store> {
+        self.local_raw_store.as_ref()
+    }
+
+    pub(crate) fn has_local_reader(&self) -> bool {
+        self.local_raw_store.is_some() && self.raw_identity_path.is_some()
+    }
+
+    pub(crate) fn load_local_reader_identities(&self) -> Result<Arc<gently_raw::ReaderIdentities>> {
+        self.check_raw(RawMode::Resolve)?;
+        self.reader_identities()
+    }
+
+    pub(crate) async fn fetch_raw_object_for_index(
+        &self,
+        reference: &str,
+    ) -> Result<Option<(gently_raw::RawObject, bool)>> {
+        self.check_raw(RawMode::Resolve)?;
+        let store = self
+            .local_raw_store
+            .as_ref()
+            .ok_or_else(|| anyhow::Error::new(QueryFailure::ReaderUnavailable))?;
+        if let Some(object) = store.raw_object_get(&self.tenant_id, reference)? {
+            anyhow::ensure!(
+                object.context.tenant_id == self.tenant_id && object.context.raw_ref == reference,
+                "raw object namespace or reference mismatch"
+            );
+            return Ok(Some((object, true)));
+        }
+        let fetched = self.fetch_raw(reference).await?;
+        if let Some(object) = &fetched {
+            anyhow::ensure!(
+                object.context.tenant_id == self.tenant_id && object.context.raw_ref == reference,
+                "raw object namespace or reference mismatch"
+            );
+        }
+        Ok(fetched.map(|o| (o, false)))
+    }
+
+    pub(crate) fn hydrate_bulk_row_payload(
+        &self,
+        row: &mut SpanRow,
+        payload: &gently_raw::RawPayload,
+        allowed_fields: Option<&[&str]>,
+    ) -> Result<()> {
+        let mut row_bytes = row.attrs_json.as_deref().map_or(0, str::len);
+        hydrate_cached_payload(
+            &self.tenant_id,
+            row,
+            payload,
+            &mut row_bytes,
+            allowed_fields,
+        )
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, params: &[(&str, String)]) -> Result<T> {
@@ -583,33 +706,76 @@ impl QueryClient {
     async fn fetch_raw(&self, reference: &str) -> Result<Option<gently_raw::RawObject>> {
         #[cfg(unix)]
         if let Some(path) = &self.query_socket {
-            return crate::query_broker::query(
+            let object: Option<gently_raw::RawObject> = crate::query_broker::query(
                 path,
                 &self.broker_base,
                 &self.tenant_id,
                 &[("op", "raw".into()), ("raw_ref", reference.into())],
                 self.timeout,
             )
-            .await;
+            .await?;
+            if let Some(obj) = &object {
+                anyhow::ensure!(
+                    obj.context.tenant_id == self.tenant_id && obj.context.raw_ref == reference,
+                    "ciphertext response namespace or reference mismatch"
+                );
+                obj.validate()?;
+            }
+            return Ok(object);
         }
         self.collector.fetch_raw(reference).await
     }
 
-    fn reader_identities(&self) -> Result<&gently_raw::ReaderIdentities> {
-        if self.raw_identities.get().is_none() {
-            let path = self
-                .raw_identity_path
-                .as_deref()
-                .context(QueryFailure::ReaderUnavailable)?;
-            gently_store::private_fs::harden_existing_file(path)
-                .context(QueryFailure::ReaderUnavailable)?;
-            let identities =
-                gently_raw::load_identities(path).context(QueryFailure::ReaderUnavailable)?;
-            let _ = self.raw_identities.set(identities);
+    fn reader_identities(&self) -> Result<Arc<gently_raw::ReaderIdentities>> {
+        if let Some(cached) = self.raw_identities.borrow().as_ref() {
+            if cached.fingerprint == IdentityFingerprint::TestOnly {
+                return Ok(cached.identities.clone());
+            }
         }
-        self.raw_identities
-            .get()
-            .context(QueryFailure::ReaderUnavailable)
+        let path = match self.raw_identity_path.as_deref() {
+            Some(p) => p,
+            None => {
+                *self.raw_identities.borrow_mut() = None;
+                return Err(QueryFailure::ReaderUnavailable.into());
+            }
+        };
+        if let Err(err) = gently_store::private_fs::harden_existing_file(path) {
+            *self.raw_identities.borrow_mut() = None;
+            return Err(err).context(QueryFailure::ReaderUnavailable);
+        }
+        let fingerprint = match identity_fingerprint(path) {
+            Ok(fp) => fp,
+            Err(err) => {
+                *self.raw_identities.borrow_mut() = None;
+                return Err(err).context(QueryFailure::ReaderUnavailable);
+            }
+        };
+        if let Some(cached) = self.raw_identities.borrow().as_ref() {
+            if cached.fingerprint == fingerprint
+                && (!cached.identities.has_native()
+                    || cached.loaded_at.elapsed() <= NATIVE_IDENTITY_CACHE_TTL)
+            {
+                return Ok(cached.identities.clone());
+            }
+        }
+        *self.raw_identities.borrow_mut() = None;
+        let identities =
+            Arc::new(gently_raw::load_identities(path).context(QueryFailure::ReaderUnavailable)?);
+        *self.raw_identities.borrow_mut() = Some(CachedIdentities {
+            identities: identities.clone(),
+            fingerprint,
+            loaded_at: Instant::now(),
+        });
+        Ok(identities)
+    }
+
+    #[cfg(test)]
+    fn set_test_identities(&self, identities: gently_raw::ReaderIdentities) {
+        *self.raw_identities.borrow_mut() = Some(CachedIdentities {
+            identities: Arc::new(identities),
+            fingerprint: IdentityFingerprint::TestOnly,
+            loaded_at: Instant::now(),
+        });
     }
 
     pub async fn traces(&self, f: &TraceFilters) -> Result<Vec<TraceSummary>> {
@@ -663,167 +829,124 @@ impl QueryClient {
         Ok(())
     }
 
-    /// Inspect the ephemeral in-memory FTS5 index inside the unlocked local broker.
-    pub async fn fts_status(&self) -> Result<serde_json::Value> {
-        #[cfg(unix)]
-        if let Some(path) = &self.query_socket {
-            return crate::query_broker::query(
-                path,
-                &self.broker_base,
-                &self.tenant_id,
-                &[("op", "fts_status".into())],
-                self.timeout,
-            )
-            .await;
-        }
-        Ok(serde_json::json!({
-            "exists": false,
-            "ephemeral": true,
-            "storage": "broker_memory_only",
-            "broker_active": false,
-            "spans": 0,
-            "traces": 0,
-            "approx_text_bytes": 0,
-            "last_indexed_iso": serde_json::Value::Null,
-        }))
-    }
-
-    /// Clear the ephemeral in-memory FTS5 index inside the unlocked local broker.
-    pub async fn fts_clear(&self) -> Result<serde_json::Value> {
-        #[cfg(unix)]
-        if let Some(path) = &self.query_socket {
-            return crate::query_broker::query(
-                path,
-                &self.broker_base,
-                &self.tenant_id,
-                &[("op", "fts_clear".into())],
-                self.timeout,
-            )
-            .await;
-        }
-        Ok(serde_json::json!({
-            "cleared": true,
-            "ephemeral": true,
-            "broker_active": false,
-        }))
-    }
-
-    /// Populate or rebuild the ephemeral in-memory FTS5 index inside the unlocked
-    /// local broker. Zero plaintext is ever written to disk.
+    /// Search public span metadata directly via the collector (`op=search_metadata`),
+    /// gracefully falling back to bounded local metadata matching when speaking
+    /// to an older collector or query broker.
     #[allow(clippy::too_many_arguments)]
-    pub async fn fts_index(
-        &self,
-        harness: Option<&str>,
-        cwd: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
-        limit: u32,
-        rebuild: bool,
-    ) -> Result<serde_json::Value> {
-        self.check_raw(RawMode::Resolve)?;
-        #[cfg(unix)]
-        if let Some(path) = &self.query_socket {
-            let mut p: Vec<(&str, String)> = vec![
-                ("op", "fts_index".into()),
-                ("limit", limit.clamp(1, 500).to_string()),
-            ];
-            if let Some(v) = harness {
-                p.push(("harness", v.to_string()));
-            }
-            if let Some(v) = cwd {
-                p.push(("cwd", v.to_string()));
-            }
-            if let Some(v) = since {
-                p.push(("since", v.to_string()));
-            }
-            if let Some(v) = until {
-                p.push(("until", v.to_string()));
-            }
-            if rebuild {
-                p.push(("rebuild", "true".into()));
-            }
-            return crate::query_broker::query(
-                path,
-                &self.broker_base,
-                &self.tenant_id,
-                &p,
-                self.timeout.max(std::time::Duration::from_secs(120)),
-            )
-            .await;
-        }
-        anyhow::bail!(
-            "in-memory FTS5 indexing requires an unlocked local query watcher with a raw reader (start scripts/collector-local or `gently export --watch --serve-queries --identity-fd <fd>`); for one-off queries without a watcher, use `gently search --live`"
-        )
-    }
-
-    /// Query the unlocked broker's ephemeral in-memory FTS5 index when available.
-    /// Returns `Ok(None)` when no broker index is currently populated so callers
-    /// can fall back cleanly to bounded live in-memory decryption.
-    pub async fn fts_search(
+    pub async fn search_metadata(
         &self,
         req: &crate::explore::ContentSearchRequest,
-    ) -> Result<Option<serde_json::Value>> {
-        self.check_raw(RawMode::Resolve)?;
-        #[cfg(unix)]
-        if let Some(path) = &self.query_socket {
-            let mut p: Vec<(&str, String)> = vec![
-                ("op", "fts_search".into()),
-                ("query", req.query.clone()),
-                ("limit", req.limit.clamp(1, 100).to_string()),
-            ];
-            if let Some(v) = &req.trace_id {
-                p.push(("trace_id", v.clone()));
-            }
-            if let Some(v) = &req.session_id {
-                p.push(("session_id", v.clone()));
-            }
-            if let Some(v) = &req.harness {
-                p.push(("harness", v.clone()));
-            }
-            if let Some(v) = &req.cwd {
-                p.push(("cwd", v.clone()));
-            }
-            if let Some(v) = &req.tool_name {
-                p.push(("tool_name", v.clone()));
-            }
-            if let Some(v) = &req.tool_category {
-                p.push(("tool_category", v.clone()));
-            }
-            if let Some(v) = &req.status {
-                p.push(("status", v.clone()));
-            }
-            if let Some(v) = &req.since {
-                p.push(("since", v.clone()));
-            }
-            if let Some(v) = &req.until {
-                p.push(("until", v.clone()));
-            }
-            match crate::query_broker::query::<serde_json::Value>(
-                path,
-                &self.broker_base,
-                &self.tenant_id,
-                &p,
-                self.timeout,
-            )
-            .await
-            {
-                Ok(val) => {
-                    if val.get("indexed").and_then(serde_json::Value::as_bool) == Some(true) {
-                        return Ok(Some(val));
-                    }
-                    return Ok(None);
-                }
-                Err(err)
-                    if err
-                        .downcast_ref::<crate::query_broker::UnsupportedQueryOperation>()
-                        .is_some() =>
-                {
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            }
+        turn_id: Option<&str>,
+        name: Option<&str>,
+        kind: Option<&str>,
+        offset: Option<u32>,
+        order: Option<&str>,
+        include_hooks: bool,
+    ) -> Result<serde_json::Value> {
+        let mut p: Vec<(&str, String)> = vec![
+            ("op", "search_metadata".into()),
+            ("query", req.query.clone()),
+            ("limit", req.limit.clamp(1, 100).to_string()),
+        ];
+        if let Some(v) = &req.trace_id {
+            p.push(("trace_id", v.clone()));
         }
-        Ok(None)
+        if let Some(v) = turn_id.filter(|s| !s.is_empty()) {
+            p.push(("turn_id", v.to_string()));
+        }
+        if let Some(v) = &req.session_id {
+            p.push(("session_id", v.clone()));
+        }
+        if let Some(v) = &req.harness {
+            p.push(("harness", v.clone()));
+        }
+        if let Some(v) = &req.cwd {
+            p.push(("cwd", v.clone()));
+        }
+        if let Some(v) = &req.tool_name {
+            p.push(("tool_name", v.clone()));
+        }
+        if let Some(v) = &req.tool_category {
+            p.push(("tool_category", v.clone()));
+        }
+        if let Some(v) = name.filter(|s| !s.is_empty()) {
+            p.push(("name", v.to_string()));
+        }
+        if let Some(v) = &req.status {
+            p.push(("status", v.clone()));
+        }
+        if let Some(v) = kind.filter(|s| !s.is_empty()) {
+            p.push(("kind", v.to_string()));
+        }
+        if let Some(v) = &req.since {
+            p.push(("since", v.clone()));
+        }
+        if let Some(v) = &req.until {
+            p.push(("until", v.clone()));
+        }
+        if let Some(o) = offset {
+            p.push(("offset", o.to_string()));
+        }
+        if let Some(v) = order.filter(|s| !s.is_empty()) {
+            p.push(("order", v.to_string()));
+        }
+        if include_hooks {
+            p.push(("include_hooks", "true".into()));
+        }
+        match self.get(&p).await {
+            Ok(val) => Ok(val),
+            Err(err)
+                if err.chain().any(|cause| {
+                    cause.is::<crate::collector::QueryNotFound>() || predates_operation(cause)
+                }) || is_old_watcher(&err) =>
+            {
+                let filters = SpanFilters {
+                    trace_id: req.trace_id.clone(),
+                    turn_id: turn_id.map(str::to_string),
+                    session_id: req.session_id.clone(),
+                    harness: req.harness.clone(),
+                    tool_name: req.tool_name.clone(),
+                    tool_category: req.tool_category.clone(),
+                    name: name.map(str::to_string),
+                    status: req.status.clone(),
+                    kind: kind.map(str::to_string),
+                    since: req.since.clone(),
+                    until: req.until.clone(),
+                    limit: Some((req.limit as u32).clamp(200, 1000)),
+                    offset,
+                    order: order.map(str::to_string),
+                };
+                if turn_id.is_some()
+                    || name.is_some()
+                    || kind.is_some()
+                    || offset.is_some()
+                    || order.is_some()
+                    || include_hooks
+                {
+                    let mut rows = self.spans(&filters, RawMode::Metadata).await?;
+                    if !include_hooks {
+                        rows.retain(|row| !crate::explore::is_telemetry_plumbing(&row.name));
+                    }
+                    if let Some(cwd_sub) = &req.cwd {
+                        let needle = cwd_sub.to_ascii_lowercase();
+                        rows.retain(|row| {
+                            row.resource_attr("gently.cwd")
+                                .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+                        });
+                    }
+                    crate::explore::search_span_metadata_live(
+                        &rows,
+                        &req.query,
+                        req.regex,
+                        req.case_sensitive,
+                        req.limit,
+                    )
+                } else {
+                    crate::explore::search_span_metadata_for_request(self, req).await
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Raw resolution charges every assembled row against its 8 MiB budget,
@@ -1080,65 +1203,269 @@ impl QueryClient {
         self.get(&p).await
     }
 
+    pub async fn resolve_rows(&self, rows: &mut [SpanRow], raw: RawMode) -> Result<()> {
+        self.resolve_rows_for_fields(rows, raw, None).await
+    }
+
+    pub async fn resolve_rows_for_fields(
+        &self,
+        rows: &mut [SpanRow],
+        raw: RawMode,
+        allowed_fields: Option<&[&str]>,
+    ) -> Result<()> {
+        self.check_raw(raw)?;
+        self.resolve_raw_values_for_fields(rows, raw, allowed_fields)
+            .await
+    }
+
+    /// Decrypt standalone `age`-sealed binary blobs (e.g. `GSV2` vector shards) in
+    /// one local reader batch after verifying `resolve_raw_values` opt-in.
+    pub async fn decrypt_blobs(
+        &self,
+        blobs: &[&[u8]],
+        max_bytes: usize,
+    ) -> Result<Vec<zeroize::Zeroizing<Vec<u8>>>> {
+        self.check_raw(RawMode::Resolve)?;
+        if blobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            blobs.len() <= gently_raw::MAX_BATCH_OBJECTS,
+            QueryFailure::RawBudget
+        );
+        let identities = self.reader_identities()?;
+        gently_raw::decrypt_blobs(blobs, &identities, max_bytes).map_err(|e| match e {
+            gently_raw::Error::Oversized(_) => anyhow::Error::new(QueryFailure::RawBudget),
+            other => anyhow::Error::new(other).context(QueryFailure::RawDecrypt),
+        })
+    }
+
+    /// Resolve raw span fields AND decrypt sealed binary blobs in ONE single
+    /// reader batch (one Touch ID prompt total when local reader is configured).
+    pub async fn resolve_rows_and_decrypt_blobs(
+        &self,
+        rows: &mut [SpanRow],
+        allowed_fields: Option<&[&str]>,
+        extra_blobs: &[&[u8]],
+        max_blob_bytes: usize,
+    ) -> Result<Vec<zeroize::Zeroizing<Vec<u8>>>> {
+        self.check_raw(RawMode::Resolve)?;
+        if extra_blobs.is_empty() {
+            self.resolve_raw_values_for_fields(rows, RawMode::Resolve, allowed_fields)
+                .await?;
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            extra_blobs.len() <= gently_raw::MAX_BATCH_OBJECTS,
+            QueryFailure::RawBudget
+        );
+        let identities = self.reader_identities()?;
+        self.resolve_raw_values_with_reader_internal(
+            rows,
+            allowed_fields,
+            extra_blobs,
+            max_blob_bytes,
+            |objects, blobs, limit| {
+                gently_raw::open_all_with_extra_blobs(objects, blobs, limit, &identities).map_err(
+                    |e| match e {
+                        gently_raw::Error::Oversized(_) => {
+                            anyhow::Error::new(QueryFailure::RawBudget)
+                        }
+                        other => anyhow::Error::new(other).context(QueryFailure::RawDecrypt),
+                    },
+                )
+            },
+        )
+        .await
+    }
+
     async fn resolve_raw_values(&self, rows: &mut [SpanRow], raw: RawMode) -> Result<()> {
+        self.resolve_raw_values_for_fields(rows, raw, None).await
+    }
+
+    async fn resolve_raw_values_for_fields(
+        &self,
+        rows: &mut [SpanRow],
+        raw: RawMode,
+        allowed_fields: Option<&[&str]>,
+    ) -> Result<()> {
         if raw == RawMode::Metadata {
             return Ok(());
         }
         #[cfg(unix)]
         if self.query_socket.is_some() && self.raw_identity_path.is_none() {
-            return self.resolve_raw_values_from_broker(rows).await;
+            return self
+                .resolve_raw_values_from_broker(rows, allowed_fields)
+                .await;
         }
-        self.resolve_raw_values_with_reader(rows, |objects| {
-            open_raw(objects, self.reader_identities()?)
+        self.resolve_raw_values_with_reader_for_fields(rows, allowed_fields, |objects| {
+            let identities = self.reader_identities()?;
+            open_raw(objects, &identities)
         })
         .await
     }
 
     #[cfg(unix)]
-    async fn resolve_raw_values_from_broker(&self, rows: &mut [SpanRow]) -> Result<()> {
+    async fn resolve_raw_values_from_broker(
+        &self,
+        rows: &mut [SpanRow],
+        allowed_fields: Option<&[&str]>,
+    ) -> Result<()> {
+        use zeroize::Zeroize;
+
         let Some(path) = &self.query_socket else {
             anyhow::bail!(QueryFailure::ReaderUnavailable);
         };
-        let mut references = BTreeSet::new();
         for row in rows.iter() {
-            for reference in local_raw::row_references(row)? {
-                references.insert(reference);
+            for blob in [row.attrs_json.as_deref(), row.resource_json.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                validate_public_attributes(blob)?;
             }
         }
+        let mut hydrated_bytes = 0usize;
+        let mut references = BTreeSet::new();
+        for row in rows.iter() {
+            account_raw_query_bytes(
+                &mut hydrated_bytes,
+                row.attrs_json.as_deref().map_or(0, str::len),
+            )?;
+            account_raw_query_bytes(
+                &mut hydrated_bytes,
+                row.resource_json.as_deref().map_or(0, str::len),
+            )?;
+            let row_refs = local_raw::row_references_for_fields(row, allowed_fields)?;
+            if !row_refs.is_empty() {
+                anyhow::ensure!(
+                    row.resource_attr("gently.tenant_id").as_deref()
+                        == Some(self.tenant_id.as_str())
+                        && row
+                            .resource_attr("gently.device_id")
+                            .is_some_and(|s| !s.is_empty())
+                        && row.session_id.as_deref().is_some_and(|s| !s.is_empty())
+                        && row.harness.as_deref().is_some_and(|s| !s.is_empty()),
+                    "row public context is incomplete or mismatched for raw resolution"
+                );
+                references.extend(row_refs);
+            }
+        }
+        anyhow::ensure!(
+            references.len() <= gently_raw::MAX_BATCH_OBJECTS,
+            QueryFailure::RawBudget
+        );
+        let mut fetched_bytes = hydrated_bytes;
         let mut payloads = BTreeMap::new();
+        let rpc_timeout = self.timeout.max(Duration::from_secs(120));
         for reference in references {
-            let payload: gently_raw::RawPayload = crate::query_broker::query(
+            let payload_opt: Option<gently_raw::RawPayload> = crate::query_broker::query(
                 path,
                 &self.broker_base,
                 &self.tenant_id,
                 &[("op", "raw_resolve".into()), ("raw_ref", reference.clone())],
-                self.timeout,
+                rpc_timeout,
             )
             .await?;
+            let Some(mut payload) = payload_opt else {
+                continue;
+            };
             anyhow::ensure!(
                 payload.context.tenant_id == self.tenant_id && payload.context.raw_ref == reference,
                 "raw resolver returned a different namespace or reference"
             );
-            payloads.insert(reference, CachedRawPayload(payload));
+            if let Some(allowed) = allowed_fields {
+                payload.fields.retain(|k, v| {
+                    let keep = allowed.contains(&k.as_str());
+                    if !keep {
+                        v.zeroize();
+                    }
+                    keep
+                });
+                payload
+                    .bindings
+                    .retain(|k, _| allowed.contains(&k.as_str()));
+            }
+            let field_bytes: usize = payload.fields.values().map(String::len).sum();
+            account_raw_query_bytes(&mut fetched_bytes, field_bytes)?;
+            payloads.insert(reference, payload);
         }
-        let mut bytes = 0;
-        for row in rows {
-            for reference in local_raw::row_references(row)? {
-                if let Some(payload) = payloads.get(&reference) {
-                    hydrate_cached_payload(&self.tenant_id, row, &payload.0, &mut bytes)?;
+        let originals: Vec<Option<String>> = rows.iter().map(|r| r.attrs_json.clone()).collect();
+        for row in rows.iter_mut() {
+            let res: Result<()> = (|| {
+                for reference in local_raw::row_references_for_fields(row, allowed_fields)? {
+                    if let Some(payload) = payloads.get(&reference) {
+                        hydrate_cached_payload(
+                            &self.tenant_id,
+                            row,
+                            payload,
+                            &mut hydrated_bytes,
+                            allowed_fields,
+                        )?;
+                    }
                 }
+                Ok(())
+            })();
+            if let Err(err) = res {
+                crate::explore::zeroize_rows(rows);
+                for (r, orig) in rows.iter_mut().zip(originals) {
+                    r.attrs_json = orig;
+                }
+                return Err(err);
             }
         }
         Ok(())
     }
 
+    #[cfg(test)]
     async fn resolve_raw_values_with_reader<F>(
         &self,
         rows: &mut [SpanRow],
+        decrypt: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[&gently_raw::RawObject]) -> Result<Vec<gently_raw::RawPayload>>,
+    {
+        self.resolve_raw_values_with_reader_for_fields(rows, None, decrypt)
+            .await
+    }
+
+    async fn resolve_raw_values_with_reader_for_fields<F>(
+        &self,
+        rows: &mut [SpanRow],
+        allowed_fields: Option<&[&str]>,
         mut decrypt: F,
     ) -> Result<()>
     where
         F: FnMut(&[&gently_raw::RawObject]) -> Result<Vec<gently_raw::RawPayload>>,
+    {
+        self.resolve_raw_values_with_reader_internal(
+            rows,
+            allowed_fields,
+            &[],
+            0,
+            |objects, _blobs, _limit| decrypt(objects).map(|p| (p, Vec::new())),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn resolve_raw_values_with_reader_internal<F>(
+        &self,
+        rows: &mut [SpanRow],
+        allowed_fields: Option<&[&str]>,
+        extra_blobs: &[&[u8]],
+        max_blob_bytes: usize,
+        mut decrypt: F,
+    ) -> Result<Vec<zeroize::Zeroizing<Vec<u8>>>>
+    where
+        F: FnMut(
+            &[&gently_raw::RawObject],
+            &[&[u8]],
+            usize,
+        ) -> Result<(
+            Vec<gently_raw::RawPayload>,
+            Vec<zeroize::Zeroizing<Vec<u8>>>,
+        )>,
     {
         for row in rows.iter() {
             for blob in [row.attrs_json.as_deref(), row.resource_json.as_deref()]
@@ -1148,122 +1475,189 @@ impl QueryClient {
                 validate_public_attributes(blob)?;
             }
         }
-        if let Some(store) = &self.local_raw_store {
-            let mut bytes = 0;
-            for row in rows.iter() {
-                account_raw_query_bytes(&mut bytes, row.attrs_json.as_deref().map_or(0, str::len))?;
-                account_raw_query_bytes(
-                    &mut bytes,
-                    row.resource_json.as_deref().map_or(0, str::len),
-                )?;
+        let Some(store) = &self.local_raw_store else {
+            if extra_blobs.is_empty() {
+                return Ok(Vec::new());
             }
-            // Gather every referenced object first so the request decrypts in
-            // one batch: a hardware reader then asks for presence once.
-            let mut objects: BTreeMap<String, Option<gently_raw::RawObject>> = BTreeMap::new();
-            for row in rows.iter() {
-                for reference in local_raw::row_references(row)? {
-                    if !objects.contains_key(&reference) {
-                        let object = match store.raw_object_get(&self.tenant_id, &reference)? {
-                            Some(object) => Some(object),
-                            None => self.fetch_raw(&reference).await?,
-                        };
-                        if let Some(object) = &object {
-                            account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
-                        }
-                        objects.insert(reference.clone(), object);
-                    }
-                    if let Some(Some(object)) = objects.get(&reference) {
-                        local_raw::validate_row_context(&self.tenant_id, row, &object.context)?;
-                    }
-                }
-            }
-            let present: Vec<(&String, &gently_raw::RawObject)> = objects
-                .iter()
-                .filter_map(|(reference, object)| Some((reference, object.as_ref()?)))
-                .collect();
-            let batch: Vec<&gently_raw::RawObject> =
-                present.iter().map(|(_, object)| *object).collect();
-            let mut payloads: BTreeMap<String, CachedRawPayload> = if batch.is_empty() {
-                BTreeMap::new()
-            } else {
-                let opened = decrypt(&batch)?;
-                anyhow::ensure!(opened.len() == batch.len(), QueryFailure::RawDecrypt);
-                present
-                    .iter()
-                    .map(|(reference, _)| (*reference).clone())
-                    .zip(opened.into_iter().map(CachedRawPayload))
-                    .collect()
-            };
-            for object in &batch {
-                store.raw_object_cache(object)?;
-            }
-
-            // A large event has one encrypted manifest ref on the span and
-            // independently encrypted bounded chunks behind it. Fetch and
-            // authenticate the complete set before exposing any raw field.
-            let mut chunk_objects = BTreeMap::new();
-            for payload in payloads.values() {
-                if let Some(manifest) = gently_raw::chunk_manifest(&payload.0)? {
+            anyhow::ensure!(
+                extra_blobs.len() <= gently_raw::MAX_BATCH_OBJECTS,
+                QueryFailure::RawBudget
+            );
+            let (_, blob_plaintexts) = decrypt(&[], extra_blobs, max_blob_bytes)?;
+            anyhow::ensure!(
+                blob_plaintexts.len() == extra_blobs.len(),
+                QueryFailure::RawDecrypt
+            );
+            return Ok(blob_plaintexts);
+        };
+        let mut bytes = 0;
+        for row in rows.iter() {
+            account_raw_query_bytes(&mut bytes, row.attrs_json.as_deref().map_or(0, str::len))?;
+            account_raw_query_bytes(&mut bytes, row.resource_json.as_deref().map_or(0, str::len))?;
+        }
+        // Gather every referenced object first so the request decrypts in
+        // one batch: a hardware reader then asks for presence once.
+        let mut objects: BTreeMap<String, Option<(gently_raw::RawObject, bool)>> = BTreeMap::new();
+        for row in rows.iter() {
+            for reference in local_raw::row_references_for_fields(row, allowed_fields)? {
+                if !objects.contains_key(&reference) {
                     anyhow::ensure!(
-                        manifest.total_bytes <= gently_raw::MAX_CHUNKED_BYTES,
+                        objects.len().saturating_add(extra_blobs.len())
+                            < gently_raw::MAX_BATCH_OBJECTS,
                         QueryFailure::RawBudget
                     );
-                    for chunk in manifest.chunks {
-                        if chunk_objects.contains_key(&chunk.raw_ref) {
-                            continue;
-                        }
-                        let object = match store.raw_object_get(&self.tenant_id, &chunk.raw_ref)? {
-                            Some(object) => Some(object),
-                            None => self.fetch_raw(&chunk.raw_ref).await?,
+                    let (object, from_store) =
+                        match store.raw_object_get(&self.tenant_id, &reference)? {
+                            Some(object) => (Some(object), true),
+                            None => (self.fetch_raw(&reference).await?, false),
                         };
-                        if let Some(object) = &object {
-                            account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
-                        }
-                        chunk_objects.insert(chunk.raw_ref, object);
+                    if let Some(object) = &object {
+                        anyhow::ensure!(
+                            object.context.tenant_id == self.tenant_id
+                                && object.context.raw_ref == reference,
+                            "raw object namespace or reference mismatch"
+                        );
+                        account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
                     }
+                    objects.insert(reference.clone(), object.map(|o| (o, from_store)));
                 }
-            }
-            let chunk_batch: Vec<&gently_raw::RawObject> =
-                chunk_objects.values().filter_map(Option::as_ref).collect();
-            let mut opened_chunks: BTreeMap<String, gently_raw::RawPayload> = if chunk_batch
-                .is_empty()
-            {
-                BTreeMap::new()
-            } else {
-                let opened = decrypt(&chunk_batch)?;
-                anyhow::ensure!(opened.len() == chunk_batch.len(), QueryFailure::RawDecrypt);
-                chunk_objects
-                    .iter()
-                    .filter_map(|(reference, object)| object.as_ref().map(|_| reference.clone()))
-                    .zip(opened)
-                    .collect()
-            };
-            for object in &chunk_batch {
-                store.raw_object_cache(object)?;
-            }
-            for payload in payloads.values_mut() {
-                let Some(manifest) = gently_raw::chunk_manifest(&payload.0)? else {
-                    continue;
-                };
-                let mut pieces = Vec::with_capacity(manifest.chunks.len());
-                for descriptor in manifest.chunks {
-                    pieces.push(
-                        opened_chunks
-                            .remove(&descriptor.raw_ref)
-                            .context("raw chunk set is incomplete")?,
-                    );
-                }
-                payload.0 = gently_raw::assemble_chunked(&payload.0, &pieces)?;
-            }
-            for row in rows {
-                for reference in local_raw::row_references(row)? {
-                    if let Some(payload) = payloads.get(&reference) {
-                        hydrate_cached_payload(&self.tenant_id, row, &payload.0, &mut bytes)?;
-                    }
+                if let Some(Some((object, _))) = objects.get(&reference) {
+                    local_raw::validate_row_context(&self.tenant_id, row, &object.context)?;
                 }
             }
         }
-        Ok(())
+        let present: Vec<(&String, &gently_raw::RawObject)> = objects
+            .iter()
+            .filter_map(|(reference, entry)| Some((reference, &entry.as_ref()?.0)))
+            .collect();
+        let batch: Vec<&gently_raw::RawObject> =
+            present.iter().map(|(_, object)| *object).collect();
+        anyhow::ensure!(
+            batch.len().saturating_add(extra_blobs.len()) <= gently_raw::MAX_BATCH_OBJECTS,
+            QueryFailure::RawBudget
+        );
+        let (mut payloads, blob_plaintexts): (
+            BTreeMap<String, gently_raw::RawPayload>,
+            Vec<zeroize::Zeroizing<Vec<u8>>>,
+        ) = if batch.is_empty() && extra_blobs.is_empty() {
+            (BTreeMap::new(), Vec::new())
+        } else {
+            let (opened, blobs) = decrypt(&batch, extra_blobs, max_blob_bytes)?;
+            anyhow::ensure!(
+                opened.len() == batch.len() && blobs.len() == extra_blobs.len(),
+                QueryFailure::RawDecrypt
+            );
+            let map = present
+                .iter()
+                .map(|(reference, _)| (*reference).clone())
+                .zip(opened)
+                .collect();
+            (map, blobs)
+        };
+
+        // A large event has one encrypted manifest ref on the span and
+        // independently encrypted bounded chunks behind it. Fetch and
+        // verify chunk contexts BEFORE decrypting, and persist to local
+        // ciphertext cache only AFTER full assembly and binding validation.
+        let mut chunk_objects: BTreeMap<String, (gently_raw::RawObject, bool)> = BTreeMap::new();
+        let mut seen_chunks = BTreeSet::new();
+        for payload in payloads.values() {
+            if let Some(manifest) = gently_raw::chunk_manifest(payload)? {
+                anyhow::ensure!(
+                    manifest.total_bytes <= gently_raw::MAX_CHUNKED_BYTES,
+                    QueryFailure::RawBudget
+                );
+                for chunk in manifest.chunks {
+                    anyhow::ensure!(
+                        seen_chunks.insert(chunk.raw_ref.clone()),
+                        QueryFailure::RawDecrypt
+                    );
+                    anyhow::ensure!(
+                        chunk_objects.len() < gently_raw::MAX_BATCH_OBJECTS,
+                        QueryFailure::RawBudget
+                    );
+                    let (object, from_store) =
+                        match store.raw_object_get(&self.tenant_id, &chunk.raw_ref)? {
+                            Some(object) => (Some(object), true),
+                            None => (self.fetch_raw(&chunk.raw_ref).await?, false),
+                        };
+                    let object = object.context("raw chunk set is incomplete")?;
+                    anyhow::ensure!(
+                        object.context.tenant_id == payload.context.tenant_id
+                            && object.context.device_id == payload.context.device_id
+                            && object.context.key_epoch == payload.context.key_epoch
+                            && object.context.session_id == payload.context.session_id
+                            && object.context.harness == payload.context.harness
+                            && object.context.event == payload.context.event
+                            && object.context.raw_ref == chunk.raw_ref,
+                        "raw chunk context does not match manifest"
+                    );
+                    account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
+                    chunk_objects.insert(chunk.raw_ref, (object, from_store));
+                }
+            }
+        }
+        let chunk_batch: Vec<&gently_raw::RawObject> =
+            chunk_objects.values().map(|(object, _)| object).collect();
+        let mut opened_chunks: BTreeMap<String, gently_raw::RawPayload> = if chunk_batch.is_empty()
+        {
+            BTreeMap::new()
+        } else {
+            let (opened, _) = decrypt(&chunk_batch, &[], 0)?;
+            anyhow::ensure!(opened.len() == chunk_batch.len(), QueryFailure::RawDecrypt);
+            chunk_objects.keys().cloned().zip(opened).collect()
+        };
+        for payload in payloads.values_mut() {
+            let Some(manifest) = gently_raw::chunk_manifest(payload)? else {
+                continue;
+            };
+            let mut pieces = Vec::with_capacity(manifest.chunks.len());
+            for descriptor in manifest.chunks {
+                pieces.push(
+                    opened_chunks
+                        .remove(&descriptor.raw_ref)
+                        .context("raw chunk set is incomplete")?,
+                );
+            }
+            *payload = gently_raw::assemble_chunked(payload, &pieces)?;
+        }
+        let originals: Vec<Option<String>> = rows.iter().map(|r| r.attrs_json.clone()).collect();
+        for row in rows.iter_mut() {
+            let res: Result<()> = (|| {
+                for reference in local_raw::row_references_for_fields(row, allowed_fields)? {
+                    if let Some(payload) = payloads.get(&reference) {
+                        hydrate_cached_payload(
+                            &self.tenant_id,
+                            row,
+                            payload,
+                            &mut bytes,
+                            allowed_fields,
+                        )?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = res {
+                crate::explore::zeroize_rows(rows);
+                for (r, orig) in rows.iter_mut().zip(originals) {
+                    r.attrs_json = orig;
+                }
+                return Err(err);
+            }
+        }
+        // Only cache remotely fetched ciphertext objects once every chunk
+        // checksum, manifest context, and span binding has authenticated.
+        for entry in objects.values().flatten() {
+            if !entry.1 {
+                store.raw_object_cache(&entry.0)?;
+            }
+        }
+        for (object, from_store) in chunk_objects.values() {
+            if !from_store {
+                store.raw_object_cache(object)?;
+            }
+        }
+        Ok(blob_plaintexts)
     }
 }
 
@@ -1287,6 +1681,7 @@ const RAW_ALIASES: &[&str] = &[
     "custom_instructions",
     "tool_calls",
     "error",
+    "tool_error",
     "error_details",
     "hook_payload",
     "message.delta",
@@ -1399,7 +1794,7 @@ mod raw_guard_tests {
             timeout: std::time::Duration::from_secs(1),
             local_raw_store: None,
             raw_identity_path: None,
-            raw_identities: OnceCell::new(),
+            raw_identities: RefCell::new(None),
         }
     }
 
@@ -1910,7 +2305,7 @@ mod raw_guard_tests {
         client.local_raw_store = Some(store);
         // A newer reader is not a recipient of objects sealed before it enrolled.
         let newer = ReaderIdentities::from_native(vec![gently_raw::generate_device_identity()]);
-        assert!(client.raw_identities.set(newer).is_ok());
+        client.set_test_identities(newer);
         let error = client
             .resolve_raw_values(std::slice::from_mut(&mut row), RawMode::Resolve)
             .await
@@ -1994,10 +2389,7 @@ mod raw_guard_tests {
         row.attrs_json = Some(serde_json::to_string(&refs).unwrap());
         let mut client = client();
         client.local_raw_store = Some(store);
-        assert!(client
-            .raw_identities
-            .set(ReaderIdentities::from_native(vec![identity]))
-            .is_ok());
+        client.set_test_identities(ReaderIdentities::from_native(vec![identity]));
         client
             .resolve_raw_values(std::slice::from_mut(&mut row), RawMode::Resolve)
             .await
@@ -2044,5 +2436,306 @@ mod raw_guard_tests {
                 .windows(b"private output fixture".len())
                 .any(|w| w == b"private output fixture"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broker_raw_resolution_rejects_public_plaintext_and_enforces_budget() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("query.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let r1 = "11111111111111111111111111111111".to_string();
+        let r2 = "22222222222222222222222222222222".to_string();
+        let big_payload = "x".repeat(5 * 1024 * 1024);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let (r1_srv, r2_srv) = (r1.clone(), r2.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let raw_ref = if c == 0 {
+                    r1_srv.clone()
+                } else {
+                    r2_srv.clone()
+                };
+                let payload_val = big_payload.clone();
+                tokio::spawn(async move {
+                    let mut line = Vec::new();
+                    let _ = BufReader::new(&mut stream)
+                        .read_until(b'\n', &mut line)
+                        .await;
+                    let resp = serde_json::json!({
+                        "result": {
+                            "version": 1,
+                            "context": {
+                                "tenant_id": "personal",
+                                "device_id": "writer",
+                                "key_epoch": 1,
+                                "raw_ref": raw_ref,
+                                "session_id": "session",
+                                "harness": "codex",
+                                "event": "UserPromptSubmit"
+                            },
+                            "fields": { "gently.prompt": payload_val },
+                            "bindings": { "gently.prompt": ["0123456789abcdef"] }
+                        }
+                    });
+                    let mut out = serde_json::to_vec(&resp).unwrap();
+                    out.push(b'\n');
+                    let _ = stream.write_all(&out).await;
+                });
+            }
+        });
+
+        let mut c = client();
+        c.resolve_raw_values = true;
+        c.query_socket = Some(sock);
+        c.timeout = std::time::Duration::from_secs(5);
+
+        // 1. Collector-injected plaintext in attrs_json must fail before any broker RPC.
+        let mut spoofed = row();
+        spoofed.attrs_json = Some(
+            json!([{"key":"gently.prompt","value":{"stringValue":"injected plaintext"}}])
+                .to_string(),
+        );
+        assert!(c
+            .resolve_raw_values_from_broker(std::slice::from_mut(&mut spoofed), None)
+            .await
+            .is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Two 5 MiB raw payloads exceed the 8 MiB budget inside the loop.
+        let mk_row = |span_id: &str, raw_ref: &str| SpanRow {
+            span_id: span_id.into(),
+            resource_json: Some(
+                json!([
+                    {"key":"gently.tenant_id","value":{"stringValue":"personal"}},
+                    {"key":"gently.device_id","value":{"stringValue":"writer"}}
+                ])
+                .to_string(),
+            ),
+            attrs_json: Some(
+                json!([{"key":"gently.prompt.raw_ref","value":{"stringValue":raw_ref}}])
+                    .to_string(),
+            ),
+            ..row()
+        };
+        let mut rows = vec![
+            mk_row("0123456789abcdef", &r1),
+            mk_row("fedcba9876543210", &r2),
+        ];
+        let err = c
+            .resolve_raw_values_from_broker(&mut rows, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("8 MiB budget"));
+    }
+
+    #[tokio::test]
+    async fn local_cache_does_not_persist_unauthenticated_remote_objects_and_validates_chunks_early(
+    ) {
+        use gently_raw::{
+            Manifest, OwnerKey, RawContext, ReaderIdentities, Recipient, TrustPin, VerifiedManifest,
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = gently_store::Store::open(&dir.path().join("state.db")).unwrap();
+        let identity = gently_raw::generate_device_identity();
+        let owner = OwnerKey::generate();
+        let manifest = Manifest {
+            version: 1,
+            tenant_id: "personal".into(),
+            key_epoch: 1,
+            expires_unix_secs: 4_102_444_800,
+            readers: vec![Recipient {
+                device_id: "reader".into(),
+                key_id: "key".into(),
+                recipient: identity.to_public().to_string(),
+            }],
+        };
+        let pin = TrustPin {
+            tenant_id: "personal".into(),
+            owner_verify_key_b64: owner.verification_key_b64(),
+            min_epoch: 1,
+            manifest_digest: gently_raw::manifest_digest(&manifest).unwrap(),
+        };
+        let verified =
+            VerifiedManifest::verify(&gently_raw::sign_manifest(manifest, &owner).unwrap(), &pin)
+                .unwrap();
+
+        // Part 1: Bad binding must NOT poison store.raw_object_cache.
+        let bad_ref = gently_raw::new_raw_ref();
+        let bad_obj = gently_raw::seal(
+            &verified,
+            RawContext {
+                tenant_id: "personal".into(),
+                device_id: "writer".into(),
+                key_epoch: 1,
+                raw_ref: bad_ref.clone(),
+                session_id: "session".into(),
+                harness: "codex".into(),
+                event: "UserPromptSubmit".into(),
+            },
+            BTreeMap::from([("gently.prompt".into(), "untrusted payload".into())]),
+            // Wrong span ID in bindings!
+            BTreeMap::from([("gently.prompt".into(), vec!["ffffffffffffffff".into()])]),
+        )
+        .unwrap();
+
+        let bad_body = serde_json::to_string(&bad_obj).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+                bad_body.len()
+            );
+        });
+
+        let mut c = client();
+        c.collector = crate::collector::CollectorClient::new(&base, "t", "personal", 5).unwrap();
+        c.local_raw_store = Some(store);
+        let identities = ReaderIdentities::from_native(vec![identity.clone()]);
+        let mut r = row();
+        r.resource_json = Some(
+            json!([
+                {"key":"gently.tenant_id","value":{"stringValue":"personal"}},
+                {"key":"gently.device_id","value":{"stringValue":"writer"}}
+            ])
+            .to_string(),
+        );
+        r.attrs_json = Some(
+            json!([{"key":"gently.prompt.raw_ref","value":{"stringValue":bad_ref}}]).to_string(),
+        );
+        assert!(c
+            .resolve_raw_values_with_reader(std::slice::from_mut(&mut r), |objs| {
+                Ok(gently_raw::open_all(objs, &identities)?)
+            })
+            .await
+            .is_err());
+        assert!(c
+            .local_raw_store
+            .as_ref()
+            .unwrap()
+            .raw_object_get("personal", &bad_ref)
+            .unwrap()
+            .is_none());
+
+        // Part 2: Mismatched chunk context fails BEFORE calling decrypt on chunks.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = gently_store::Store::open(&dir2.path().join("state2.db")).unwrap();
+        let chunk_ref = gently_raw::new_raw_ref();
+        let manifest_ref = gently_raw::new_raw_ref();
+        let wrong_chunk = gently_raw::seal(
+            &verified,
+            RawContext {
+                tenant_id: "personal".into(),
+                device_id: "writer".into(),
+                key_epoch: 1,
+                raw_ref: chunk_ref.clone(),
+                session_id: "other-session".into(),
+                harness: "codex".into(),
+                event: "UserPromptSubmit".into(),
+            },
+            BTreeMap::from([("gently.chunk_data".into(), "AAAA".into())]),
+            BTreeMap::from([("gently.chunk_data".into(), vec![row().span_id])]),
+        )
+        .unwrap();
+        let hex_checksum = "a".repeat(64);
+        let chunk_manifest_json = json!({
+            "version": 1,
+            "total_bytes": 3,
+            "checksum": hex_checksum,
+            "chunks": [{
+                "index": 0,
+                "raw_ref": chunk_ref,
+                "bytes": 3,
+                "checksum": hex_checksum,
+            }]
+        })
+        .to_string();
+        let head = gently_raw::seal(
+            &verified,
+            RawContext {
+                tenant_id: "personal".into(),
+                device_id: "writer".into(),
+                key_epoch: 1,
+                raw_ref: manifest_ref.clone(),
+                session_id: "session".into(),
+                harness: "codex".into(),
+                event: "UserPromptSubmit".into(),
+            },
+            BTreeMap::from([("gently.chunk_manifest".into(), chunk_manifest_json)]),
+            BTreeMap::from([("gently.chunk_manifest".into(), vec![row().span_id])]),
+        )
+        .unwrap();
+        store2.raw_object_cache(&head).unwrap();
+        store2.raw_object_cache(&wrong_chunk).unwrap();
+        c.local_raw_store = Some(store2);
+        let mut r2 = row();
+        r2.resource_json = r.resource_json.clone();
+        r2.attrs_json = Some(
+            json!([{"key":"gently.prompt.raw_ref","value":{"stringValue":manifest_ref}}])
+                .to_string(),
+        );
+        let mut decrypt_calls = 0usize;
+        let err = c
+            .resolve_raw_values_with_reader(std::slice::from_mut(&mut r2), |objs| {
+                decrypt_calls += 1;
+                Ok(gently_raw::open_all(objs, &identities)?)
+            })
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("chunk context does not match manifest"));
+        assert_eq!(decrypt_calls, 1, "must fail before decrypting chunk batch");
+    }
+
+    #[test]
+    fn reader_identities_reload_when_identity_file_changes_on_disk() {
+        use age::secrecy::ExposeSecret;
+        let dir = tempfile::tempdir().unwrap();
+        let id_path = dir.path().join("reader.age");
+        let first = gently_raw::generate_device_identity();
+        let second = gently_raw::generate_device_identity();
+        let first_text = first.to_string();
+        std::fs::write(&id_path, first_text.expose_secret()).unwrap();
+
+        let mut c = client();
+        c.raw_identity_path = Some(id_path.clone());
+        let loaded1 = c.reader_identities().unwrap();
+
+        let cipher2 =
+            gently_raw::encrypt_bytes(&[second.to_public().to_string()], b"rotated").unwrap();
+        assert!(gently_raw::decrypt_bytes(&cipher2, &loaded1, 100).is_err());
+
+        // Replace identity file on disk (new inode via atomic rename).
+        let tmp = dir.path().join("reader.tmp");
+        let second_text = second.to_string();
+        std::fs::write(&tmp, second_text.expose_secret()).unwrap();
+        std::fs::rename(&tmp, &id_path).unwrap();
+
+        let loaded2 = c.reader_identities().unwrap();
+        assert_eq!(
+            &**gently_raw::decrypt_bytes(&cipher2, &loaded2, 100).unwrap(),
+            b"rotated"
+        );
     }
 }

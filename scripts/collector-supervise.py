@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Keep the collector and authenticated exporter alive as one foreground job."""
 import fcntl
-import signal
 import json
 import os
+import re
+import resource
+import signal
+import stat
 import subprocess
 import sys
 import time
-import re
-import stat
 from pathlib import Path
 
 
@@ -72,24 +73,30 @@ def public_setup(gently, check=False):
         raise RuntimeError("Cannot validate Gently setup; run gently config --json and gently config --check for details.") from None
 
 
-def local_d1(node, worker, environment, command, *options):
+def local_d1(node, worker, environment, command, *options, should_stop=lambda: False):
     """Run one local Wrangler D1 command to completion. Returns its exit code,
-    or None when it does not finish in time."""
+    or None when it does not finish in time or stop is requested."""
     child = subprocess.Popen([
         node, str(worker / "node_modules/wrangler/bin/wrangler.js"), "d1", *command, "gently",
         "--local", "--config", "wrangler.local.toml", "--persist-to", ".wrangler/state", *options,
     ], cwd=worker, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, start_new_session=True)
     try:
-        return child.wait(timeout=120)
-    except subprocess.TimeoutExpired:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if should_stop():
+                return None
+            code = child.poll()
+            if code is not None:
+                return code
+            time.sleep(0.1)
         return None
     finally:
         # The local runtime must release the database before the Worker opens it.
         stop_children([child])
 
 
-def apply_schema(node, repo, environment):
+def apply_schema(node, repo, environment, should_stop=lambda: False):
     """Reapply the idempotent D1 schema, then apply any migration not yet
     recorded, so state from an earlier release matches the current Worker."""
     schema_env = dict(environment)
@@ -97,10 +104,10 @@ def apply_schema(node, repo, environment):
     schema_env.pop("GENTLY_READ_TOKEN", None)
     schema_env.pop("GENTLY_RAW_IDENTITY", None)
     worker = repo / "worker"
-    if local_d1(node, worker, schema_env, ["execute"], "--file", "schema.sql") != 0:
+    if local_d1(node, worker, schema_env, ["execute"], "--file", "schema.sql", should_stop=should_stop) != 0:
         raise RuntimeError("Cannot apply worker/schema.sql to local D1; in worker, run "
             "npx wrangler d1 execute gently --local --config wrangler.local.toml --file schema.sql for details.")
-    if local_d1(node, worker, schema_env, ["migrations", "apply"]) != 0:
+    if local_d1(node, worker, schema_env, ["migrations", "apply"], should_stop=should_stop) != 0:
         raise RuntimeError("Cannot apply worker/migrations to local D1; in worker, run "
             "npx wrangler d1 migrations apply gently --local --config wrangler.local.toml for details.")
 
@@ -152,11 +159,23 @@ def vault_identity_descriptor():
     if "GENTLY_BROKER_IDENTITY" in os.environ:
         raise RuntimeError("Set either GENTLY_READER_IDENTITY or GENTLY_BROKER_IDENTITY, not both.")
     value = value.strip()
-    if not value or len(value) > 16384 or "\x00" in value:
+    if not value or "\x00" in value:
+        raise RuntimeError("GENTLY_READER_IDENTITY must hold a reader identity of at most 16 KiB.")
+    data = value.encode("utf-8") + b"\n"
+    if len(data) > 16384:
         raise RuntimeError("GENTLY_READER_IDENTITY must hold a reader identity of at most 16 KiB.")
     read_end, write_end = os.pipe()
+    if read_end < 3:
+        duped = fcntl.fcntl(read_end, fcntl.F_DUPFD_CLOEXEC, 3)
+        os.close(read_end)
+        read_end = duped
     try:
-        os.write(write_end, value.encode() + b"\n")
+        view = memoryview(data)
+        while view:
+            written = os.write(write_end, view)
+            if written <= 0:
+                raise RuntimeError("Failed writing reader identity pipe.")
+            view = view[written:]
     finally:
         os.close(write_end)
     return read_end
@@ -205,7 +224,8 @@ def stop_children(children):
             break
         time.sleep(0.05)
     for child in children:
-        signal_group(child, signal.SIGKILL)
+        if group_alive(child):
+            signal_group(child, signal.SIGKILL)
         child.wait()
 
 
@@ -254,7 +274,7 @@ def acquire_supervisor_lock(setup, replace=False):
                         try:
                             os.kill(pid, signal.SIGTERM)
                             signaled_pid = pid
-                        except ProcessLookupError:
+                        except (ProcessLookupError, PermissionError):
                             pass
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -276,6 +296,10 @@ def acquire_supervisor_lock(setup, replace=False):
 
 def main():
     os.umask(0o077)
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ValueError, OSError):
+        pass
     if sys.argv[1] == "--check":
         public_setup(sys.argv[2], check=True)
         return 0
@@ -308,12 +332,15 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, stop)
+    identity_fd = None
     try:
         # Resolve the identity before any child inherits this environment.
         identity_fd = identity_descriptor()
         environment = local_environment(setup)
         environment.pop("GENTLY_BROKER_IDENTITY", None)
-        apply_schema(node, repo, environment)
+        apply_schema(node, repo, environment, should_stop=lambda: stopping)
+        if stopping:
+            return 0
         # Only the Worker receives this server credential map. No secret files or
         # command arguments are created; Wrangler disk diagnostics remain disabled.
         worker_env = dict(environment)
@@ -329,6 +356,7 @@ def main():
             start_new_session=True, pass_fds=() if identity_fd is None else (identity_fd,)))
         if identity_fd is not None:
             os.close(identity_fd)
+            identity_fd = None
         children.append(subprocess.Popen([
             node, str(repo / "worker/scripts/collector-local.mjs"),
         ], cwd=repo / "worker", env=worker_env, start_new_session=True))
@@ -354,7 +382,16 @@ def main():
             time.sleep(0.25)
         return 0
     finally:
+        if identity_fd is not None:
+            try:
+                os.close(identity_fd)
+            except OSError:
+                pass
         stop_children(children)
+        try:
+            os.ftruncate(lock_fd, 0)
+        except OSError:
+            pass
         os.close(lock_fd)
 
 

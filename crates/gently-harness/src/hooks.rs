@@ -65,7 +65,7 @@ pub(crate) fn common_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
     if let Some(at) = str_field(raw, "agent_type") {
         attrs.push(("gently.agent_type".into(), at));
     }
-    push_first_str_length(
+    push_first_nonempty_str_length(
         &mut attrs,
         "gently.assistant",
         raw,
@@ -111,6 +111,21 @@ pub(crate) fn push_value_length(attrs: &mut Attrs, key: &str, value: &serde_json
     push_length(attrs, key, &bytes);
 }
 
+pub(crate) fn push_first_nonempty_str_length(
+    attrs: &mut Attrs,
+    key: &str,
+    raw: &serde_json::Value,
+    fields: &[&str],
+) -> bool {
+    for field in fields {
+        if let Some(value) = str_field(raw, field).filter(|s| !s.trim().is_empty()) {
+            push_length(attrs, key, value.as_bytes());
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn push_first_str_length(
     attrs: &mut Attrs,
     key: &str,
@@ -143,5 +158,14 @@ mod tests {
         assert!(!attrs
             .iter()
             .any(|(_, v)| v.contains("secret command content")));
+    }
+
+    #[test]
+    fn whitespace_assistant_does_not_emit_bytes() {
+        let attrs = common_attrs(
+            &serde_json::json!({"last_assistant_message": "  \t\n "}),
+            "Stop",
+        );
+        assert!(!attrs.iter().any(|(k, _)| k == "gently.assistant.bytes"));
     }
 }

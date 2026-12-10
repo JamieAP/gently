@@ -144,6 +144,7 @@ pub fn apply(
                     session,
                     trace_id,
                     context_parent,
+                    parsed.agent_id.as_deref(),
                     &turn,
                     now_nanos,
                     &mut emitted,
@@ -189,6 +190,7 @@ pub fn apply(
                     session,
                     trace_id,
                     context_parent,
+                    parsed.agent_id.as_deref(),
                     &turn,
                     now_nanos,
                     &mut emitted,
@@ -262,6 +264,7 @@ pub fn apply(
                             session,
                             trace_id,
                             context_parent,
+                            parsed.agent_id.as_deref(),
                             &turn,
                             now_nanos,
                             &mut emitted,
@@ -329,6 +332,7 @@ pub fn apply(
                         session,
                         trace_id,
                         context_parent,
+                        parsed.agent_id.as_deref(),
                         &turn,
                         now_nanos,
                         &mut emitted,
@@ -401,6 +405,7 @@ pub fn apply(
                             session,
                             trace_id,
                             context_parent,
+                            parsed.agent_id.as_deref(),
                             &turn,
                             now_nanos,
                             &mut emitted,
@@ -481,6 +486,7 @@ pub fn apply(
                     session,
                     trace_id,
                     context_parent,
+                    parsed.agent_id.as_deref(),
                     &turn,
                     now_nanos,
                     &mut emitted,
@@ -684,6 +690,7 @@ fn ensure_turn_span(
     session: &str,
     trace_id: TraceId,
     parent: SpanId,
+    agent_id: Option<&str>,
     turn: &TurnRef,
     now_nanos: u64,
     emitted: &mut Vec<Span>,
@@ -692,10 +699,11 @@ fn ensure_turn_span(
         return Ok(());
     }
     store.record_turn_start(session, &turn.id, now_nanos)?;
-    let attrs = merge_attrs(
-        vec![("gently.event".to_string(), "TurnInferred".to_string())],
-        &turn_attrs(None, Some(turn.ordinal)),
-    );
+    let mut base = vec![("gently.event".to_string(), "TurnInferred".to_string())];
+    if let Some(id) = agent_id {
+        base.push(("gently.agent_id".to_string(), id.to_string()));
+    }
+    let attrs = merge_attrs(base, &turn_attrs(None, Some(turn.ordinal)));
     emitted.push(open_provisional(
         store,
         session,
@@ -1410,6 +1418,31 @@ mod tests {
         let child = apply(&s, &h.parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"r","agent_id":"c","prompt_id":"cp"})).unwrap(), 10).unwrap();
         assert!(has_attr(&child[0], "gently.turn_id", "cp"));
         assert!(has_attr(&child[0], "gently.turn_ordinal", "1"));
+    }
+
+    #[test]
+    fn inferred_subagent_turn_carries_agent_id() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        let spans = apply(
+            &s,
+            &h.parse(&json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "root",
+                "agent_id": "sub-1",
+                "prompt_id": "p-1",
+                "tool_name": "Read",
+                "tool_use_id": "tu-1",
+                "tool_input": {}
+            }))
+            .unwrap(),
+            100,
+        )
+        .unwrap();
+        let inferred = spans.iter().find(|sp| sp.name == "turn:1").unwrap();
+        assert!(has_attr(inferred, "gently.event", "TurnInferred"));
+        assert!(has_attr(inferred, "gently.agent_id", "sub-1"));
+        assert!(has_attr(inferred, "gently.turn_id", "p-1"));
     }
 
     #[test]

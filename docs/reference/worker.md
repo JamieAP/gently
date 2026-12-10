@@ -51,7 +51,9 @@ Every path below also requires `tenant_id=TENANT` in its query string.
 | `POST /v1/traces` | ingest | Flatten metadata OTLP/JSON and merge spans |
 | `GET /v1/query?op=traces` | read | Trace/session summaries |
 | `GET /v1/query?op=trace&trace_id=TRACE_ID` | read | One trace, with effective bounds; add `page=1` (and `cursor`, `limit`) for [bounded pages](#bounded-full-trace-queries) |
+| `GET /v1/query?op=turns&trace_id=TRACE_ID` | read | Turn summaries for one trace |
 | `GET /v1/query?op=spans` | read | Limited, filtered span search |
+| `GET /v1/query?op=search_metadata` | read | Full-history public span-metadata keyword search (excluding plumbing by default) |
 | `GET /v1/query?op=stats` | read | Tenant-wide tool rollups |
 | `GET /v1/query?op=usage` | read | [Token usage rollups](#token-usage-rollups) per API response |
 | `POST /v1/raw-values` | ingest | Store an immutable encrypted raw object |
@@ -101,34 +103,21 @@ arguments. Use the [CLI](cli.md) for tables and waterfalls, or
 
 | Operation | Parameters |
 | --- | --- |
-| `traces` | `session_id`, `harness`, `since`, `until`, `limit`, `order` |
+| `traces` | `session_id`, `harness`, `device_id`, `cwd`, `model`, `has_errors`, `min_turns`, `since`, `until`, `limit`, `offset`, `order` |
 | `trace` | `trace_id`; with `page=1`, also `cursor`, `limit` (1–100) and `turn_id` (paged only) |
 | `turns` | `trace_id` (required), `since`, `until`, `limit`, `order` |
-| `spans` | `trace_id`, `session_id`, `harness`, `tool_name`, `turn_id`, `name`, `status`, `kind`, `since`, `until`, `limit`, `order` |
+| `spans` | `trace_id`, `session_id`, `harness`, `tool_name`, `tool_category`, `turn_id`, `name`, `status`, `kind`, `since`, `until`, `limit`, `offset`, `order` |
+| `search_metadata` | `query` (required), `trace_id`, `turn_id`, `session_id`, `harness`, `cwd`, `tool_name`, `tool_category`, `name`, `status`, `kind`, `since`, `until`, `include_hooks`, `limit` (1–100, default 20), `offset`, `order` |
 | `stats` | `trace_id`, `turn_id` |
 | `usage` | `group_by`, `since`, `until`, `harness`, `session_id`, `trace_id`, `turn_id`, `model`, `agent`, `cwd`, `order`, `limit` |
 
-Text filters are exact matches. `since` and `until` are inclusive bounds on raw
-span start, supplied as decimal Unix nanosecond strings. In `traces`, filtering
-happens before grouping: summaries then count and bound only matching spans.
-Start filters and sorting compare stored text, so differing digit lengths or
-leading zeros can produce ordering that differs from numeric time. Use the
-canonical decimal timestamps emitted by Gently's hooks.
+`session_id`, `harness`, `trace_id`, `turn_id`, and `device_id` match exact values; `tool_name` and `name` accept exact names, comma-separated lists, or `*` wildcards; and `cwd` and `model` on `traces`, and `cwd` on `search_metadata`, match case-insensitive substrings. `since` and `until` are inclusive bounds on raw span start, supplied as decimal Unix nanosecond strings. In `traces`, filtering happens before grouping: summaries then count and bound only matching spans. Start filters and sorting compare stored text, so differing digit lengths or leading zeros can produce ordering that differs from numeric time. Use the canonical decimal timestamps emitted by Gently's hooks.
 
-`traces` and `spans` default to 50 rows and cap a requested limit at 1,000.
-Missing, non-numeric, or non-positive limits use 50. There is no cursor or offset.
-For `trace`, `limit` is strict and applies only to paged reads (`page=1`); an
-unpaged `trace` query ignores it. `turns` defaults to and caps at 1,000 rows,
-enough for any session seen so far; its `since` and `until` bound the turn's
-aggregated start (the earliest member, which can precede the turn span).
+`traces` and `spans` default to 50 rows and cap a requested limit at 1,000; `search_metadata` defaults to 20 and caps at 100. `traces`, `spans`, and `search_metadata` accept `offset` (`0` to `10,000`). Missing, non-numeric, or non-positive limits use the default. For `trace`, `limit` is strict and applies only to paged reads (`page=1`); an unpaged `trace` query ignores it. `turns` defaults to and caps at 1,000 rows, enough for any session seen so far; its `since` and `until` bound the turn's aggregated start (the earliest member, which can precede the turn span).
 
 Trace ordering accepts `start_desc` (default), `start_asc`, `last_activity`,
 `last_activity_desc`, and `last_activity_asc`. `last_activity` is an alias for
-descending activity. Span search accepts `start_desc` (default) and `start_asc`;
-`turns` accepts the same two with `start_asc` as the default.
-Unknown order values fall back to the default; ties have no explicit
-secondary sort key. Numeric filters `status` and `kind` use decimal codes.
-Unparseable numeric filters are ignored rather than rejected.
+descending activity. `spans` and `search_metadata` accept `start_desc` (default) and `start_asc`; `turns` accepts the same two with `start_asc` as the default. Unknown order values fall back to the default; ties have no explicit secondary sort key. `status` accepts `0`/`unset`, `1`/`ok`, or `2`/`error` (invalid non-empty `status` values return `400`). `kind` uses decimal codes and ignores unparseable values.
 
 A turn is read as bounded pages only: `op=trace&page=1&turn_id=` returns rows
 whose `turn_id` equals the request, in trace position order, and its cursor
@@ -150,8 +139,9 @@ through JavaScript clients.
 
 | Result | Fields |
 | --- | --- |
-| Trace summary | `trace_id`, `session_id`, `harness`, `start`, `last_activity`, `span_count`, `error_count`, `turn_count`, `usage` |
+| Trace summary | `trace_id`, `session_id`, `harness`, `device_id`, `cwd`, `models`, `start`, `last_activity`, `duration_ms`, `span_count`, `tool_count`, `error_count`, `turn_count`, `subagent_count`, `usage` |
 | Span row | `span_id`, `trace_id`, `parent_span_id`, `name`, `kind`, `start_unix_nano`, `end_unix_nano`, `status`, `session_id`, `harness`, `tool_name`, `tool_use_id`, `turn_id`, `attrs_json`, `resource_json`, `ingested_unix_nano` |
+| Metadata search (an object) | `indexed`, `scope`, `source`, `query`, `match_count`, `matches[]` |
 | Single-trace additions | `effective_start_unix_nano`, `effective_end_unix_nano` |
 | Turn summary | `turn_id`, `turn_span_id`, `name`, `parent_span_id`, `ordinal`, `start`, `end`, `span_count`, `tool_count`, `error_count`, `prompt_bytes`, `usage` |
 | Tool stats | `tool_name`, `span_count`, `error_count`, `avg_duration_ms` |
@@ -228,12 +218,16 @@ uses `(tenant_id, span_id)` as the primary key and preserves the earliest report
 latest reported end-or-start. Status, name, parent, and attribute fields come
 from the report whose end-or-start is latest. Equal ending timestamps favor
 the incoming report, so conflicting metadata at a tie depends on delivery order.
-Three rules stop a later report degrading what is stored: a report never
+Four rules stop a later report degrading what is stored: a report never
 clears a stored `turn_id`; a `model_request` report without `gently.agent_id`
-or `gently.agent_type` keeps the stored ones (its counts still replace the
-stored counts); and a `model_request` marked `gently.usage.copied = "true"` (a
-response read from another session's transcript, such as a fork) is stored
-only when nothing is stored for that span, never replacing a row.
+or `gently.agent_type` keeps the stored ones, and usage counts retain whichever
+report has the larger `output_tokens` across both live and backfill reports; a
+`turn:*` merge keeps open-side prompt and trigger attributes
+(`gently.prompt*`, `gently.turn_trigger`, `gently.prompt_id`,
+`gently.initial_num_steps`, `gently.turn_id`) across open/close updates; and a
+`model_request` marked `gently.usage.copied = "true"` (a response read from
+another session's transcript, such as a fork) is stored only when nothing is
+stored for that span, never replacing a row.
 Changing a span's trace ID returns `409`, including conflicts within a single
 request; repeated reports for the same logical span remain valid. Each row has an authoritative immutable
 `source_device_id` from authentication. A different device cannot update that
@@ -481,9 +475,8 @@ npm test
 npm run typecheck
 ```
 
-There is no token provisioning endpoint or pagination for hot trace lists and
-span searches. Database maintenance and
-credential rotation are operator responsibilities. The [configuration guide](../getting-started/configuration.md)
+There is no token provisioning endpoint; `traces`, `spans`, and `search_metadata`
+paginate via `offset` (`0..=10,000`). Database maintenance and credential rotation are operator responsibilities. The [configuration guide](../getting-started/configuration.md)
 describes exporter limits independently of database retention.
 
 ### Optional scheduled D1 backups

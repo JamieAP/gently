@@ -285,6 +285,30 @@ describe("idempotent-monotonic ingest", () => {
     expect(row?.attrs_json).not.toContain("PreToolUse");
   });
 
+  it("delayed turn:* open arriving after Stop close preserves open-side prompt attrs", async () => {
+    const S = "1111111111111199";
+    const T = "11111111111111111111111111111199";
+    const stopClose = spanPayload(S, T, "1700000000000000000", "1700000005000000000", 1, "Stop");
+    stopClose.resourceSpans[0].scopeSpans[0].spans[0].attributes.push(
+      { key: "gently.assistant.bytes", value: { stringValue: "120" } },
+    );
+    await post(stopClose);
+    const delayedOpen = spanPayload(S, T, "1700000000000000000", "1700000000000000000", 0, "UserPromptSubmit");
+    delayedOpen.resourceSpans[0].scopeSpans[0].spans[0].attributes.push(
+      { key: "gently.prompt.bytes", value: { stringValue: "55" } },
+      { key: "gently.prompt.raw_ref", value: { stringValue: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } },
+    );
+    expect((await post(delayedOpen)).status).toBe(200);
+    const row = await readSpan(S);
+    expect(row?.end_unix_nano).toBe("1700000005000000000");
+    expect(row?.status).toBe(1);
+    expect(row?.attrs_json).toContain("Stop");
+    expect(row?.attrs_json).not.toContain("UserPromptSubmit");
+    expect(row?.attrs_json).toContain("gently.prompt.raw_ref");
+    expect(row?.attrs_json).toContain("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    expect(row?.attrs_json).toContain("gently.assistant.bytes");
+  });
+
   it("a resume re-emit keeps the earliest start (session origin) and latest end", async () => {
     const S = "2222222222222222";
     const T = "22222222222222222222222222222222";

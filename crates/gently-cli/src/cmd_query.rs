@@ -228,6 +228,7 @@ pub fn spans(
     if let Some(cat) = filters.tool_category.as_deref() {
         crate::explore::validate_tool_category(cat)?;
     }
+    filters.status = crate::explore::normalize_status_filter(filters.status.as_deref())?;
     let cfg = Config::load()?;
     let client = QueryClient::new(&cfg)?;
     let rows = runtime()?.block_on(client.spans(&filters, raw))?;
@@ -263,7 +264,11 @@ pub struct SearchCommand {
     pub query: String,
     pub regex: bool,
     pub case_sensitive: bool,
-    pub live: bool,
+    pub metadata: bool,
+    pub semantic: bool,
+    pub shards_only: bool,
+    pub rerank: bool,
+    pub index_new: bool,
     pub trace_id: Option<String>,
     pub session_id: Option<String>,
     pub harness: Option<String>,
@@ -278,6 +283,43 @@ pub struct SearchCommand {
     pub max_spans: u32,
 }
 
+fn sanitize_table_cell(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c == '\n' || c == '\r' || c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn search(cmd: SearchCommand, fmt: Format) -> Result<()> {
     let cfg = Config::load()?;
     let (since, until) = crate::explore::resolve_time_bounds(
@@ -288,137 +330,333 @@ pub fn search(cmd: SearchCommand, fmt: Format) -> Result<()> {
     if let Some(cat) = cmd.tool_category.as_deref() {
         crate::explore::validate_tool_category(cat)?;
     }
-    let req = crate::explore::ContentSearchRequest {
-        query: crate::explore::validate_search_query(&cmd.query)?,
-        regex: cmd.regex,
-        case_sensitive: cmd.case_sensitive,
-        trace_id: cmd.trace_id,
-        session_id: cmd.session_id,
-        harness: cmd.harness,
-        cwd: cmd.cwd,
-        tool_name: cmd.tool_name,
-        tool_category: cmd.tool_category,
-        status: cmd.status,
-        since,
-        until,
-        limit: cmd.limit.clamp(1, 100),
-        max_spans: cmd.max_spans,
+    let normalized_status = crate::explore::normalize_status_filter(cmd.status.as_deref())?;
+    let query = crate::explore::validate_search_query(&cmd.query)?;
+    let client = if cmd.semantic && cmd.shards_only {
+        QueryClient::new(&cfg).or_else(|_| QueryClient::new_local_only(&cfg))?
+    } else {
+        QueryClient::new(&cfg)?
     };
-    let client = QueryClient::new(&cfg)?;
-    let use_fts = !cmd.live && !cmd.regex && !cmd.case_sensitive;
-    let result = runtime()?.block_on(async {
-        if use_fts {
-            if let Some(res) = client.fts_search(&req).await? {
-                return Ok(res);
+    let result = if cmd.semantic {
+        let semantic_client = crate::semantic_client::SemanticClient::from_config(&cfg)?;
+        let req = crate::semantic::SemanticSearchRequest {
+            query,
+            trace_id: cmd.trace_id,
+            session_id: cmd.session_id,
+            harness: cmd.harness,
+            cwd: cmd.cwd,
+            tool_name: cmd.tool_name,
+            tool_category: cmd.tool_category,
+            status: normalized_status,
+            since,
+            until,
+            limit: cmd.limit.clamp(1, 100),
+            max_spans: cmd.max_spans,
+            rerank: cmd.rerank,
+            shards_only: cmd.shards_only,
+            index_new: cmd.index_new,
+        };
+        runtime()?.block_on(crate::semantic::search_semantic(
+            &cfg,
+            &client,
+            &semantic_client,
+            &req,
+        ))?
+    } else {
+        let req = crate::explore::ContentSearchRequest {
+            query,
+            regex: cmd.regex,
+            case_sensitive: cmd.case_sensitive,
+            trace_id: cmd.trace_id,
+            session_id: cmd.session_id,
+            harness: cmd.harness,
+            cwd: cmd.cwd,
+            tool_name: cmd.tool_name,
+            tool_category: cmd.tool_category,
+            status: normalized_status,
+            since,
+            until,
+            limit: cmd.limit.clamp(1, 100),
+            max_spans: cmd.max_spans,
+        };
+        runtime()?.block_on(async {
+            if cmd.metadata {
+                if !cmd.regex && !cmd.case_sensitive {
+                    return client
+                        .search_metadata(&req, None, None, None, None, None, false)
+                        .await;
+                }
+                return crate::explore::search_span_metadata_for_request(&client, &req).await;
             }
-        }
-        crate::explore::search_content_live(&client, &req).await
-    })?;
+            crate::explore::search_content_live(&client, &req).await
+        })?
+    };
     if let Format::Json = fmt {
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
     let mut table = Table::new();
-    table.set_header(vec!["trace_id", "turn", "tool", "start", "snippet"]);
+    if cmd.semantic {
+        table.set_header(vec![
+            "cosine", "rerank", "trace_id", "turn", "tool", "start", "snippet",
+        ]);
+    } else {
+        table.set_header(vec!["trace_id", "turn", "tool", "start", "snippet"]);
+    }
     if let Some(matches) = result.get("matches").and_then(|v| v.as_array()) {
         for m in matches {
-            table.add_row(vec![
-                Cell::new(m.get("trace_id").and_then(|v| v.as_str()).unwrap_or("-")),
-                Cell::new(m.get("turn_id").and_then(|v| v.as_str()).unwrap_or("-")),
-                Cell::new(m.get("tool_name").and_then(|v| v.as_str()).unwrap_or("-")),
-                Cell::new(m.get("start_iso").and_then(|v| v.as_str()).unwrap_or("-")),
-                Cell::new(m.get("snippet").and_then(|v| v.as_str()).unwrap_or("")),
-            ]);
+            if cmd.semantic {
+                let cos = m
+                    .get("cosine_score")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "-".into());
+                let rr = m
+                    .get("rerank_prob")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "-".into());
+                table.add_row(vec![
+                    Cell::new(cos),
+                    Cell::new(rr),
+                    Cell::new(sanitize_table_cell(
+                        m.get("trace_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    )),
+                    Cell::new(sanitize_table_cell(
+                        m.get("turn_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    )),
+                    Cell::new(sanitize_table_cell(
+                        m.get("tool_name").and_then(|v| v.as_str()).unwrap_or("-"),
+                    )),
+                    Cell::new(sanitize_table_cell(
+                        m.get("start_iso").and_then(|v| v.as_str()).unwrap_or("-"),
+                    )),
+                    Cell::new(sanitize_table_cell(
+                        m.get("snippet").and_then(|v| v.as_str()).unwrap_or(""),
+                    )),
+                ]);
+            } else {
+                table.add_row(vec![
+                    Cell::new(sanitize_table_cell(
+                        m.get("trace_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    )),
+                    Cell::new(sanitize_table_cell(
+                        m.get("turn_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    )),
+                    Cell::new(sanitize_table_cell(
+                        m.get("tool_name").and_then(|v| v.as_str()).unwrap_or("-"),
+                    )),
+                    Cell::new(sanitize_table_cell(
+                        m.get("start_iso").and_then(|v| v.as_str()).unwrap_or("-"),
+                    )),
+                    Cell::new(sanitize_table_cell(
+                        m.get("snippet").and_then(|v| v.as_str()).unwrap_or(""),
+                    )),
+                ]);
+            }
         }
     }
     println!("{table}");
+    if cmd.semantic && result.get("low_confidence").and_then(|v| v.as_bool()) == Some(true) {
+        if let Some(p) = result.get("max_rerank_prob").and_then(|v| v.as_f64()) {
+            println!("Note: low_confidence=true (top rerank probability {p:.3} < 0.50); consider broadening filters.");
+        } else {
+            println!(
+                "Note: low_confidence=true (no matching spans found); consider broadening filters."
+            );
+        }
+    }
+    if cmd.semantic && result.get("coverage_complete").and_then(|v| v.as_bool()) == Some(false) {
+        println!(
+            "Note: coverage_complete=false (searched {}/{} shards; live delta truncated or partial).",
+            result["shards_searched"].as_u64().unwrap_or(0),
+            result["total_shards"].as_u64().unwrap_or(0)
+        );
+    }
     Ok(())
 }
 
-pub struct IndexCommand {
+pub struct SemanticIndexCommand {
     pub harness: Option<String>,
     pub cwd: Option<String>,
     pub last: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
-    pub limit: u32,
+    pub max_spans: Option<u32>,
+    pub scope: crate::semantic::SemanticIndexScope,
     pub rebuild: bool,
-    pub status: bool,
-    pub clear: bool,
 }
 
-pub fn index(cmd: IndexCommand, fmt: Format) -> Result<()> {
+pub fn semantic_index(cmd: SemanticIndexCommand, fmt: Format) -> Result<()> {
     let cfg = Config::load()?;
-    if cmd.clear {
-        let removed_legacy = crate::search_index::remove_legacy_disk_index(&cfg.state_dir);
-        let broker_res = QueryClient::new(&cfg).ok().and_then(|client| {
-            runtime()
-                .ok()
-                .and_then(|rt| rt.block_on(client.fts_clear()).ok())
-        });
-        if let Format::Json = fmt {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "cleared": true,
-                    "ephemeral": true,
-                    "legacy_disk_removed": removed_legacy,
-                    "broker": broker_res,
-                })
-            );
-        } else {
-            println!("Cleared ephemeral in-memory search index.");
-        }
-        return Ok(());
-    }
-    let client = QueryClient::new(&cfg)?;
-    if cmd.status {
-        let info = runtime()?.block_on(client.fts_status())?;
-        println!("{}", serde_json::to_string_pretty(&info)?);
-        return Ok(());
-    }
-    let last = cmd.last.or_else(|| {
-        if cmd.since.is_none() {
-            Some("30d".into())
-        } else {
-            None
-        }
-    });
     let (since, until) = crate::explore::resolve_time_bounds(
-        last.as_deref(),
+        cmd.last.as_deref(),
         cmd.since.as_deref(),
         cmd.until.as_deref(),
     )?;
-    let summary = runtime()?.block_on(client.fts_index(
-        cmd.harness.as_deref(),
-        cmd.cwd.as_deref(),
-        since.as_deref(),
-        until.as_deref(),
-        cmd.limit,
-        cmd.rebuild,
+    let client = QueryClient::new(&cfg)?;
+    let semantic_client = crate::semantic_client::SemanticClient::from_config(&cfg)?;
+    let summary = runtime()?.block_on(crate::semantic::index_semantic(
+        &cfg,
+        &client,
+        &semantic_client,
+        &crate::semantic::SemanticIndexRequest {
+            harness: cmd.harness,
+            cwd: cmd.cwd,
+            since,
+            until,
+            max_spans: cmd.max_spans,
+            rebuild: cmd.rebuild,
+            scope: cmd.scope,
+        },
     ))?;
     if let Format::Json = fmt {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
-        let spans_indexed = summary
-            .get("spans_indexed")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let traces_indexed = summary
-            .get("traces_indexed")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let total_spans = summary
-            .get("total_spans")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let total_traces = summary
-            .get("total_traces")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let spans = summary["spans_indexed"].as_u64().unwrap_or(0);
+        let shards = summary["shards_written"].as_u64().unwrap_or(0);
+        let batches = summary["decrypt_batches"].as_u64().unwrap_or(0);
+        let skipped = summary["skipped_covered"].as_u64().unwrap_or(0);
+        let short = summary["skipped_short"].as_u64().unwrap_or(0);
+        let compacted = summary["compacted_partial_shards"].as_u64().unwrap_or(0);
         println!(
-            "Indexed {} spans across {} traces in broker RAM ({} total spans / {} traces; ephemeral, zero plaintext on disk).",
-            spans_indexed, traces_indexed, total_spans, total_traces
+            "Sealed {spans} docs across {shards} vector shards in state.db ({batches} decrypt batches, {skipped} covered, {short} short skipped, {compacted} partials compacted)."
+        );
+    }
+    Ok(())
+}
+
+pub fn semantic_status(fmt: Format) -> Result<()> {
+    let cfg = Config::load()?;
+    let semantic_client = crate::semantic_client::SemanticClient::from_config(&cfg).ok();
+    let info = runtime()?.block_on(crate::semantic::semantic_status(
+        &cfg,
+        semantic_client.as_ref(),
+    ))?;
+    if let Format::Json = fmt {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else {
+        let shards = info["shards"].as_u64().unwrap_or(0);
+        let partial = info["partial_shards"].as_u64().unwrap_or(0);
+        let spans = info["covered_spans"].as_u64().unwrap_or(0);
+        let bytes = info["sealed_bytes"].as_u64().unwrap_or(0);
+        let worker_ok = info["worker_available"].as_bool().unwrap_or(false);
+        println!(
+            "Semantic shards: {shards} ({partial} partial), {spans} covered spans, {bytes} sealed bytes, worker_available={worker_ok}."
+        );
+    }
+    Ok(())
+}
+
+pub fn semantic_compact(prune_old_models: bool, fmt: Format) -> Result<()> {
+    let cfg = Config::load()?;
+    let client = QueryClient::new(&cfg).or_else(|_| QueryClient::new_local_only(&cfg))?;
+    let semantic_client = crate::semantic_client::SemanticClient::from_config(&cfg)?;
+    let summary = runtime()?.block_on(crate::semantic::semantic_compact(
+        &cfg,
+        &client,
+        &semantic_client,
+        prune_old_models,
+    ))?;
+    let pruned = summary["pruned_other_models"].as_u64().unwrap_or(0);
+    if let Format::Json = fmt {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else if summary["compacted"].as_bool() == Some(true) {
+        if pruned > 0 {
+            println!(
+                "Compacted {} partial shards into {} dense shards (pruned {pruned} old-model shards).",
+                summary["old_shards"].as_u64().unwrap_or(0),
+                summary["new_shards"].as_u64().unwrap_or(0)
+            );
+        } else {
+            println!(
+                "Compacted {} partial shards into {} dense shards.",
+                summary["old_shards"].as_u64().unwrap_or(0),
+                summary["new_shards"].as_u64().unwrap_or(0)
+            );
+        }
+    } else if pruned > 0 {
+        println!("No partial semantic shards needed compaction; pruned {pruned} old-model shards.");
+    } else {
+        println!("No partial semantic shards needed compaction.");
+    }
+    Ok(())
+}
+
+pub struct SemanticEvalCommand {
+    pub suite: std::path::PathBuf,
+    pub shards_only: bool,
+    pub rerank: bool,
+    pub limit: usize,
+    pub include_snippets: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct SuiteEnvelope {
+    queries: Vec<crate::semantic::SemanticBatchQuery>,
+}
+
+pub fn semantic_eval(cmd: SemanticEvalCommand, fmt: Format) -> Result<()> {
+    let cfg = Config::load()?;
+    let raw = std::fs::read_to_string(&cmd.suite)
+        .map_err(|e| anyhow::anyhow!("read semantic eval suite {}: {e}", cmd.suite.display()))?;
+    let trimmed = raw.trim();
+    let queries: Vec<crate::semantic::SemanticBatchQuery> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed)?
+    } else {
+        let env: SuiteEnvelope = serde_json::from_str(trimmed)?;
+        env.queries
+    };
+    let client = if cmd.shards_only {
+        QueryClient::new(&cfg).or_else(|_| QueryClient::new_local_only(&cfg))?
+    } else {
+        QueryClient::new(&cfg)?
+    };
+    let semantic_client = crate::semantic_client::SemanticClient::from_config(&cfg)?;
+    let report = runtime()?.block_on(crate::semantic::evaluate_semantic_suite(
+        &cfg,
+        &client,
+        &semantic_client,
+        &crate::semantic::SemanticEvalRequest {
+            queries,
+            shards_only: cmd.shards_only,
+            rerank: cmd.rerank,
+            limit: cmd.limit,
+            include_snippets: cmd.include_snippets,
+        },
+    ))?;
+    if let Format::Json = fmt {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let m = &report["metrics"];
+        println!(
+            "Evaluated {} queries ({} labeled) over {} docs across {}/{} shards: hit@1={} hit@3={} hit@5={} mrr={} promoted_top1={} low_conf={}.",
+            report["query_count"].as_u64().unwrap_or(0),
+            report["labeled_queries"].as_u64().unwrap_or(0),
+            report["scanned_spans"].as_u64().unwrap_or(0),
+            report["shards_searched"].as_u64().unwrap_or(0),
+            report["total_shards"].as_u64().unwrap_or(0),
+            m["hit_at_1"].as_f64().map_or("-".into(), |v| format!("{v:.3}")),
+            m["hit_at_3"].as_f64().map_or("-".into(), |v| format!("{v:.3}")),
+            m["hit_at_5"].as_f64().map_or("-".into(), |v| format!("{v:.3}")),
+            m["mrr"].as_f64().map_or("-".into(), |v| format!("{v:.3}")),
+            m["rerank_promoted_top1_count"].as_u64().unwrap_or(0),
+            m["low_confidence_count"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+pub fn semantic_clear(fmt: Format) -> Result<()> {
+    let cfg = Config::load()?;
+    let summary = crate::semantic::semantic_clear(&cfg)?;
+    if let Format::Json = fmt {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!(
+            "Cleared {} sealed semantic shards for tenant {}.",
+            summary["shards_removed"].as_u64().unwrap_or(0),
+            cfg.tenant_id
         );
     }
     Ok(())

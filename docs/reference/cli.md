@@ -12,7 +12,7 @@ Use `gently --help` or `gently <command> --help` for command syntax;
 | `init`, `uninstall`, `status`, `state`, `raw`, `quarantine`, `usage backfill` | No. These use local configuration and files. |
 | `waterfall` | No. Reads stdin without loading configuration or local state. |
 | `export` | Yes. |
-| `traces`, `trace`, `spans`, `stats`, `usage`, `whoami`, `mcp` | URL plus token, or a local query watcher on Unix. |
+| `traces`, `trace`, `turns`, `spans`, `search`, `semantic`, `stats`, `usage`, `whoami`, `mcp` | URL plus token, or a local query watcher on Unix (`semantic status/clear` are local). |
 
 Set `GENTLY_COLLECTOR_URL` and supply `GENTLY_TOKEN` to the process that exports
 or queries. Installing hooks does not supply a token to agent processes.
@@ -163,11 +163,12 @@ readers, recovery and the separate capture/sync/resolution opt-ins.
 ## `gently hook`
 
 ```text
-gently hook [--harness claude|codex]
+gently hook [--harness claude|codex|antigravity]
 ```
 
 The installed hook reads one harness event as JSON from stdin. `--harness`
-defaults to `claude`; Codex installation adds `--harness codex`.
+defaults to `claude`; Codex installation adds `--harness codex`, and Antigravity
+installation adds `--harness antigravity`.
 Normally the harness invokes this command, rather than a person.
 
 It records span updates in the local SQLite outbox. With a configured collector
@@ -310,17 +311,9 @@ gently traces --limit 10 --harness codex --order last_activity
 gently traces --session-id SESSION_ID --json
 ```
 
-Accepted flags: `--limit`, `--harness`, `--session-id`, `--since`, `--until`,
-`--order`, and `--json`. The table includes a `turns` column (`-` from a
-collector that predates turn queries). Harness values recorded by the adapters are
-`claude-code`, `codex` and `antigravity`.
+Accepted flags: `--limit`, `--offset`, `--harness`, `--session-id`, `--device-id`, `--cwd`, `--model`, `--has-errors`, `--min-turns`, `--last`, `--since`, `--until`, `--order`, and `--json`. The table includes a `turns` column (`-` from a collector that predates turn queries). Harness values recorded by the adapters are `claude-code`, `codex` and `antigravity`.
 
-The Worker defaults to 50 rows and caps `--limit` at 1,000. Default order is
-`start_desc`. Other orders are `start_asc`, `last_activity`,
-`last_activity_desc`, and `last_activity_asc`; `last_activity` means descending.
-`--since` and `--until` are decimal Unix nanosecond strings. See
-[query semantics](../guides/querying-and-mcp.md#filters-limits-and-ordering)
-for how time filters affect summaries.
+The Worker defaults to 50 rows and caps `--limit` at 1,000; `--offset` accepts `0..=10,000`. Default order is `start_desc`. Other orders are `start_asc`, `last_activity`, `last_activity_desc`, and `last_activity_asc`; `last_activity` means descending. `--last 7d|24h|30m` resolves relative windows (overriding `--since`); `--since` and `--until` accept ISO-8601 dates/timestamps, durations, or decimal Unix nanosecond strings. See [query semantics](../guides/querying-and-mcp.md#filters-limits-and-ordering) for how filters affect summaries.
 
 ## `gently turns <trace_id>`
 
@@ -331,13 +324,7 @@ gently turns TRACE_ID
 gently turns TRACE_ID --json --limit 5 --order start_desc
 ```
 
-Accepted flags: `--since`, `--until` (decimal Unix nanoseconds on the turn's
-start), `--limit` (default and cap 1,000), `--order` (`start_asc` default or
-`start_desc`), and `--json`. The table shows `ordinal`, `turn_id`, `start`,
-`duration`, `spans`, `tools` and `errors`; `-` marks a missing value. Turns known
-only from hook receipts have no ordinal. Counter-keyed Claude turns (before
-Claude Code 2.1.196) carry no turn id and are not listed. An old collector
-answers 404.
+Accepted flags: `--last`, `--since`, `--until`, `--limit` (default and cap 1,000), `--order` (`start_asc` default or `start_desc`), and `--json`. The table shows `ordinal`, `turn_id`, `start`, `duration`, `spans`, `tools` and `errors`; `-` marks a missing value. Turns known only from hook receipts have no ordinal. Current adapters synthesize scoped `turn:<n>` ids for counter-keyed Claude and Antigravity turns; only historical pre-upgrade rows carry no turn id. An old collector answers 404.
 
 ## `gently trace <trace_id>`
 
@@ -356,10 +343,7 @@ duration and tool. `--json` prints the span-row array; `--waterfall` prints a
 timing chart and integrity report. These flags are mutually exclusive. Copy a
 trace ID from `gently traces`; a whole-trace read has no row-limit flag.
 
-- `--turn` reads one turn. A decimal value is an ordinal from `gently turns`
-  (resolved through the turns query; if subagent scopes repeat an ordinal, the
-  first match in start order wins). Any other value is a turn id.
-  `--turn <turn_id>` is the unambiguous form.
+- `--turn` reads one turn. A decimal integer (1-based `1`, `2`, ... or negative from the end like `-1`) is an ordinal from `gently turns` (resolved through the turns query; if subagent scopes repeat an ordinal, the first match in start order wins). Any other value is a turn id. `--turn <turn_id>` is the unambiguous form.
 - `--page-limit N` (1 to 100) and `--cursor` read a single page and print
   `{rows, next_cursor, complete}`. Both require `--json`, exclude `--waterfall`,
   and do not retry when the trace changes; restart without a cursor.
@@ -398,16 +382,31 @@ gently spans --trace-id TRACE_ID --tool-name Bash --order start_asc
 gently spans --status 2 --kind 3 --limit 100 --json
 ```
 
-Accepted flags: `--trace-id`, `--turn-id`, `--raw`, `--session-id`, `--harness`, `--tool-name`, `--name`,
-`--status`, `--kind`, `--since`, `--until`, `--limit`, `--order`, and `--json`.
-Text filters match exact values. Status codes are `0` unset, `1` OK, and `2`
-error. Gently uses kind `1` for internal spans (session, turn, agent) and `3` for
-tool/client spans. `--turn-id` is an exact turn id; `--raw` decrypts raw values
-as for `gently trace`. An old collector ignores `--turn-id` silently.
+Accepted flags: `--trace-id`, `--turn-id`, `--raw`, `--session-id`, `--harness`, `--tool-name`, `--tool-category`, `--name`, `--status`, `--kind`, `--last`, `--since`, `--until`, `--limit`, `--offset`, `--order`, `--compact`, and `--json`. `tool_name` and `name` accept exact names, comma-separated lists, or `*` wildcards; `--status` normalizes `0`/`unset`, `1`/`ok`, and `2`/`error`. Gently uses kind `1` for internal spans (session, turn, agent) and `3` for tool/client spans. `--turn-id` is an exact turn id; `--raw` decrypts raw values as for `gently trace`. An old collector ignores `--turn-id` silently.
 
-The Worker defaults to 50 rows, caps the limit at 1,000, and sorts by
-`start_desc`; `start_asc` is also supported. Results are a limited search, not a
-complete trace. Use `gently trace TRACE_ID` to retrieve that trace's full rows.
+The Worker defaults to 50 rows, caps `--limit` at 1,000 (`--offset` up to `10,000`), and sorts by `start_desc`; `start_asc` is also supported. Results are a limited search, not a complete trace. Use `gently trace TRACE_ID` to retrieve that trace's full rows.
+
+## `gently search <QUERY>`
+
+```sh
+gently search "wrangler" --metadata --last 7d --json
+gently search "bulk stanza unwrap Secure Enclave" --semantic --limit 5 --json
+gently search "mutex.*deadlock" --regex --cwd /workspace/gently
+```
+
+Search across spans either via direct D1 public metadata (`--metadata`, no raw decryption required), bounded live decryption in RAM (default literal/regex grep), or local MTPLX `0.6B` semantic ranking + `GSV2` encrypted vector shards (`--semantic`). Accepted flags include `--metadata`, `--semantic`, `--shards-only`, `--no-rerank`, `--no-index`, `--regex`, `--case-sensitive`, `--trace-id`, `--session-id`, `--harness`, `--cwd`, `--tool-name`, `--tool-category`, `--status`, `--last`, `--since`, `--until`, `--limit`, `--max-spans`, and `--json`.
+
+## `gently semantic`
+
+```sh
+gently semantic index [--scope canonical|turns|all] [--rebuild] [--last WINDOW] [--harness ...] [--cwd ...]
+gently semantic status [--json]
+gently semantic compact [--prune-old-models] [--json]
+gently semantic clear [--json]
+gently semantic eval <SUITE_JSON> [--shards-only] [--no-rerank] [--include-snippets] [--limit N] [--json]
+```
+
+Manage and evaluate local `GSV2` age-sealed semantic vector shards in `state.db`. `index` defaults to incremental full-history backfill (`--scope canonical`: `turn:*` + `status=2`) using single-tap bulk header stanza unwrap (up to 25,000 objects / 12 MiB SE phase-1 session bytes) while streaming payloads and assembling >256 KiB chunked raw objects. Unfiltered `index` maintains `semantic_watermarks` (never set by `--last`, filtered `--cwd`/`--harness` runs, or truncated searches). `eval` benchmarks suites in one reader prompt with plaintext snippets omitted by default.
 
 ## `gently stats`
 

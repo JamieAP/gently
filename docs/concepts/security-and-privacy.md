@@ -11,16 +11,15 @@ activity patterns, so choose where that metadata may be sent.
 | --- | --- |
 | Collector metadata | IDs, names, timings, statuses, paths, host/session context, byte lengths, per-response token counts and model names, and optional opaque raw references. |
 | Collector raw table | Immutable tenant-scoped age ciphertext envelopes when raw sync is enabled. |
-| Local `state.db` and SQLite sidecars | Metadata outbox, tracking, counters, transcript read offsets, quarantine and optional encrypted raw objects. |
+| Local `state.db` and SQLite sidecars | Metadata outbox, tracking, counters, transcript read offsets, quarantine, optional encrypted raw objects, and optional `age`-sealed `GSV2` semantic vector shards (`semantic_shards`, `semantic_shard_spans`, `semantic_watermarks`; zero plaintext snippets or raw embeddings). |
 | Local logs | Operational diagnostics; processing failures use fixed messages without raw payloads. |
 
 Token usage comes from the Codex `PostModelRequest` hook (Codex hands the
 counts to the hook; no file is read) and, only when `capture_usage = true`,
-from Claude transcripts. By default Gently does not read transcripts; `gently
-init --claude` writes `capture_usage = true` and says so, and an explicit
-`false` is kept. When on, the hook reads new transcript lines in memory and
+from Claude transcripts. By default Gently does not read transcripts: `gently
+init --claude` writes `capture_usage = true` (and Antigravity `PreInvocation`/`Stop` only read bounded `transcriptPath` tail records when `capture_raw_values = true` for opt-in encrypted capture), and an explicit `false` keeps transcript reads off. When on for Claude usage, the hook reads new transcript lines in memory and
 keeps only an allowlist of counts, the model, the stop reason and
-message/request ids; transcript content is never stored, sealed or exported.
+message/request ids; usage-only reads never store, seal or export transcript content.
 
 Public content hashes are not emitted, even when capture is disabled. Random
 raw references do not reveal whether two captured values are equal. Byte
@@ -176,10 +175,7 @@ supervisor constructs the Worker authorization binding in memory and starts
 the exporter; those processes necessarily hold their runtime credentials.
 No hook initiates hardware unlock.
 
-An export watcher does not authorize a separate CLI or MCP process. Each needs
-its own inherited read credential and, for raw output, an enrolled reader
-identity. See [local setup](../getting-started/local-collector.md) and
-[architecture](architecture.md).
+An export watcher alone does not authorize a separate CLI or MCP process unless it runs on Unix with `--serve-queries`. Without a local query socket, each query client needs its own inherited read credential and, for raw output, an enrolled reader identity. See [local setup](../getting-started/local-collector.md) and [architecture](architecture.md).
 
 ## Local desktop query delegation
 
@@ -187,8 +183,4 @@ On Unix, an unlocked `gently export --watch --serve-queries` can serve tokenless
 CLI/MCP processes through a 0600 socket in the private tenant/device runtime
 directory. Requests must match the watcher's collector URL and tenant. Socket ownership
 and both peers must match the current effective user ID; mode bits alone do not
-exclude extended ACL access. The
-watcher permits only bounded metadata queries and encrypted-object downloads;
-it never returns its token or decrypts content. Reader resolution still requires
-an explicit enrolled reader identity and verifies all ciphertext bindings.
-Processes running as the same local user can access this read-only delegation.
+exclude extended ACL access. The watcher permits only bounded metadata queries and encrypted-object downloads without exposing its token, and never decrypts content by default — unless a supervisor explicitly launches the watcher with `--identity-fd N` (`3+`) so it holds an unlocked reader identity in memory solely on behalf of clients opted into `resolve_raw_values`. Without `--identity-fd`, reader resolution uses the client's own configured reader identity and verifies all ciphertext bindings. Processes running as the same local user can access this read-only delegation.

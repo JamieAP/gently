@@ -52,9 +52,10 @@ Gently MCP is deterministic and read-only: it does no server-side LLM sampling. 
 3. Add raw=1 only on the targeted call when error output or tool arguments are required.
 
 ### 3. Fuzzy lookup across past sessions (\"Where did I fix or mention X?\")
-1. Narrow with metadata: list_traces(cwd=..., last=\"7d\") or search_spans(tool_category=\"file_write,shell\", last=\"7d\", view=\"compact\").
-2. search_content(query=..., cwd=..., last=\"7d\") searches decrypted content in local RAM (the unlocked broker's ephemeral FTS5 index when built with gently index, else bounded live decryption); use regex=true for exact error codes or symbols.
-3. Zoom into hits with get_span_context or get_turn(view=\"compact\"); delegate multi-session synthesis to a lightweight subagent.
+1. Narrow with metadata: list_traces(cwd=..., last=\"7d\"), search_spans(query=..., last=\"7d\") for public metadata (model, tool, error_type, mcp_server, agent_type), or search_spans(tool_category=\"file_write,shell\", last=\"7d\", view=\"compact\").
+2. Exact keywords/symbols: search_content(query=..., cwd=..., last=\"7d\") runs bounded live local decryption in RAM (1 Touch ID batch prompt per call); pass queries=[...] (1-20 queries) to run a batch against one decryption prompt; use regex=true for exact error codes or patterns.
+3. Conceptual / paraphrase lookup: search_content(query=..., mode=\"semantic\", cwd=..., last=\"7d\") (or queries=[...]) ranks full cleaned turns and errors with local MTPLX 0.6B embeddings + top-20 full-doc rerank confidence (low_confidence=true when max rerank_prob < 0.5) and reuses GSV2 age-sealed vector shards (shards_only=true scans indexed shards in 1 Touch ID without re-fetching collector spans).
+4. Zoom into hits with get_span_context or get_turn(view=\"compact\"); delegate multi-session synthesis to a lightweight subagent.
 
 ### 4. Change archaeology (\"What files were touched?\")
 - With raw resolution enabled: files_touched(session_id=..., ordinal=...); omit ordinal for the whole trace.
@@ -75,6 +76,7 @@ pub fn run() -> Result<()> {
         .build()?;
 
     let tools = Tools {
+        config: &cfg,
         client: &client,
         runtime: &runtime,
         state_dir: &cfg.state_dir,
@@ -126,6 +128,9 @@ fn tool_failure(error: &anyhow::Error) -> String {
     if let Some(error) = error.downcast_ref::<crate::usage_report::UsageFailure>() {
         return error.to_string();
     }
+    if let Some(error) = error.downcast_ref::<crate::semantic_client::SemanticFailure>() {
+        return error.to_string();
+    }
     COLLECTOR_FAILURE.into()
 }
 
@@ -168,6 +173,7 @@ fn frame(input: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
 /// What tool calls read from: the collector, and the state directory that
 /// may hold the owner's usage price table.
 struct Tools<'a> {
+    config: &'a Config,
     client: &'a QueryClient,
     runtime: &'a tokio::runtime::Runtime,
     state_dir: &'a std::path::Path,
@@ -437,6 +443,76 @@ fn validate_tool(params: &Value) -> std::result::Result<(), RpcError> {
             "Missing required tool argument: turn_id or ordinal",
         ));
     }
+    if name == "search_content" {
+        let has_query = args.contains_key("query");
+        let has_queries = args.contains_key("queries");
+        if has_query == has_queries {
+            return Err(rpc_failure(
+                -32602,
+                "Provide exactly one of query or queries",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_value(key: &str, value: &Value, property: &Value) -> std::result::Result<(), RpcError> {
+    let valid = match property["type"].as_str() {
+        Some("string") => value.as_str().is_some(),
+        Some("boolean") => value.is_boolean(),
+        Some("integer") => value.as_f64().is_some_and(|v| {
+            v.is_finite()
+                && exact_integer(value)
+                && property
+                    .get("minimum")
+                    .and_then(Value::as_f64)
+                    .is_none_or(|min| v >= min)
+                && property
+                    .get("maximum")
+                    .and_then(Value::as_f64)
+                    .is_none_or(|max| v <= max)
+        }),
+        Some("array") => {
+            let Some(arr) = value.as_array() else {
+                return Err(rpc_failure(
+                    -32602,
+                    format!("Invalid {key}: expected {}", expected(property)),
+                ));
+            };
+            let min_ok = property
+                .get("minItems")
+                .and_then(Value::as_u64)
+                .is_none_or(|min| arr.len() as u64 >= min);
+            let max_ok = property
+                .get("maxItems")
+                .and_then(Value::as_u64)
+                .is_none_or(|max| arr.len() as u64 <= max);
+            if !min_ok || !max_ok {
+                return Err(rpc_failure(
+                    -32602,
+                    format!("Invalid {key}: expected {}", expected(property)),
+                ));
+            }
+            if let Some(items_schema) = property.get("items") {
+                for item in arr {
+                    validate_value(key, item, items_schema)?;
+                }
+            }
+            true
+        }
+        _ => return Err(rpc_failure(-32603, "Unsupported tool schema")),
+    };
+    if !valid
+        || property
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|v| !v.contains(value))
+    {
+        return Err(rpc_failure(
+            -32602,
+            format!("Invalid {key}: expected {}", expected(property)),
+        ));
+    }
     Ok(())
 }
 
@@ -459,34 +535,7 @@ fn validate_arguments(
         let property = schema["properties"]
             .get(key)
             .ok_or(rpc_failure(-32602, "Unknown tool argument"))?;
-        let valid = match property["type"].as_str() {
-            Some("string") => value.as_str().is_some(),
-            Some("boolean") => value.is_boolean(),
-            Some("integer") => value.as_f64().is_some_and(|v| {
-                v.is_finite()
-                    && exact_integer(value)
-                    && property
-                        .get("minimum")
-                        .and_then(Value::as_f64)
-                        .is_none_or(|min| v >= min)
-                    && property
-                        .get("maximum")
-                        .and_then(Value::as_f64)
-                        .is_none_or(|max| v <= max)
-            }),
-            _ => return Err(rpc_failure(-32603, "Unsupported tool schema")),
-        };
-        if !valid
-            || property
-                .get("enum")
-                .and_then(Value::as_array)
-                .is_some_and(|v| !v.contains(value))
-        {
-            return Err(rpc_failure(
-                -32602,
-                format!("Invalid {key}: expected {}", expected(property)),
-            ));
-        }
+        validate_value(key, value, property)?;
     }
     Ok(())
 }
@@ -498,6 +547,12 @@ fn expected(property: &Value) -> String {
             (Some(min), None) => format!("integer of at least {min}"),
             (None, Some(max)) => format!("integer of at most {max}"),
             (None, None) => "integer".into(),
+        },
+        Some("array") => match (property.get("minItems"), property.get("maxItems")) {
+            (Some(min), Some(max)) => format!("array of {min} to {max} items"),
+            (Some(min), None) => format!("array of at least {min} items"),
+            (None, Some(max)) => format!("array of at most {max} items"),
+            (None, None) => "array".into(),
         },
         Some("boolean") => "boolean".into(),
         _ if property.get("enum").is_some() => format!("one of {}", property["enum"]),
@@ -561,6 +616,9 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
     let jq = str_arg(&args, "jq");
     let compact = str_arg(&args, "view").as_deref() == Some("compact");
     let raw = raw_arg(&args);
+    if name == "search_spans" && raw == RawMode::Resolve && str_arg(&args, "query").is_some() {
+        anyhow::bail!(crate::explore::ExploreError::MetadataQueryWithRaw);
+    }
     if raw == RawMode::Resolve || matches!(name, "files_touched" | "search_content") {
         client.check_raw(RawMode::Resolve)?;
     }
@@ -672,11 +730,60 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
             serde_json::to_value(rt.block_on(client.turns(&trace_id, &f))?)?
         }
         "search_spans" => {
-            let rows = rt.block_on(client.spans(&span_filters(&args)?, raw_arg(&args)))?;
-            if compact {
-                Value::Array(rows.iter().map(crate::explore::compact_span).collect())
+            if let Some(raw_query) = str_arg(&args, "query") {
+                if raw == RawMode::Resolve {
+                    anyhow::bail!(crate::explore::ExploreError::MetadataQueryWithRaw);
+                }
+                let query = crate::explore::validate_search_query(&raw_query)?;
+                let filters = span_filters(&args)?;
+                let limit = filters.limit.unwrap_or(20).clamp(1, 100) as usize;
+                let include_hooks = bool_arg(&args, "include_hooks").unwrap_or(false);
+                let req = crate::explore::ContentSearchRequest {
+                    query,
+                    regex: false,
+                    case_sensitive: false,
+                    trace_id: filters.trace_id.clone(),
+                    session_id: filters.session_id.clone(),
+                    harness: filters.harness.clone(),
+                    cwd: str_arg(&args, "cwd"),
+                    tool_name: filters.tool_name.clone(),
+                    tool_category: filters.tool_category.clone(),
+                    status: filters.status.clone(),
+                    since: filters.since.clone(),
+                    until: filters.until.clone(),
+                    limit,
+                    max_spans: 1000,
+                };
+                rt.block_on(client.search_metadata(
+                    &req,
+                    filters.turn_id.as_deref(),
+                    filters.name.as_deref(),
+                    filters.kind.as_deref(),
+                    filters.offset,
+                    filters.order.as_deref(),
+                    include_hooks,
+                ))?
             } else {
-                serde_json::to_value(rows)?
+                let mut rows = rt.block_on(client.spans(&span_filters(&args)?, raw_arg(&args)))?;
+                if let Some(cwd_sub) = str_arg(&args, "cwd") {
+                    let needle = cwd_sub.to_ascii_lowercase();
+                    rows.retain_mut(|r| {
+                        let keep = r
+                            .resource_attr("gently.cwd")
+                            .is_some_and(|c| c.to_ascii_lowercase().contains(&needle));
+                        if !keep {
+                            if let Some(a) = r.attrs_json.as_mut() {
+                                zeroize::Zeroize::zeroize(a);
+                            }
+                        }
+                        keep
+                    });
+                }
+                if compact {
+                    Value::Array(rows.iter().map(crate::explore::compact_span).collect())
+                } else {
+                    serde_json::to_value(rows)?
+                }
             }
         }
         "trace_stats" => {
@@ -775,36 +882,178 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                 str_arg(&args, "since").as_deref(),
                 str_arg(&args, "until").as_deref(),
             )?;
-            let is_regex = bool_arg(&args, "regex").unwrap_or(false);
+            if let Some(cat) = str_arg(&args, "tool_category") {
+                crate::explore::validate_tool_category(&cat)?;
+            }
+            let normalized_status =
+                crate::explore::normalize_status_filter(str_arg(&args, "status").as_deref())?;
+            let regex_arg = bool_arg(&args, "regex");
+            let is_regex = regex_arg.unwrap_or(false);
             let case_sensitive = bool_arg(&args, "case_sensitive").unwrap_or(false);
-            let source = str_arg(&args, "source");
-            let req = crate::explore::ContentSearchRequest {
-                query: crate::explore::validate_search_query(
-                    &str_arg(&args, "query").unwrap_or_default(),
-                )?,
-                regex: is_regex,
-                case_sensitive,
-                trace_id: str_arg(&args, "trace_id"),
-                session_id: str_arg(&args, "session_id"),
-                harness: str_arg(&args, "harness"),
-                cwd: str_arg(&args, "cwd"),
-                tool_name: str_arg(&args, "tool_name"),
-                tool_category: str_arg(&args, "tool_category"),
-                status: str_arg(&args, "status"),
-                since,
-                until,
-                limit: limit_arg(&args).unwrap_or(20) as usize,
-                max_spans: u32_arg(&args, "max_spans").unwrap_or(200),
+            let mode = str_arg(&args, "mode");
+            let use_semantic = mode.as_deref() == Some("semantic");
+            if !use_semantic
+                && (args.get("shards_only").is_some()
+                    || args.get("rerank").is_some()
+                    || args.get("index_new").is_some())
+            {
+                anyhow::bail!(
+                    crate::semantic_client::SemanticFailure::InvalidModeCombination(
+                        "shards_only, rerank, and index_new are only valid when mode='semantic'",
+                    )
+                );
+            }
+            if mode.as_deref() == Some("literal") && is_regex {
+                anyhow::bail!(
+                    crate::semantic_client::SemanticFailure::InvalidModeCombination(
+                        "mode='literal' cannot be combined with regex=true",
+                    )
+                );
+            }
+            if mode.as_deref() == Some("regex") && regex_arg == Some(false) {
+                anyhow::bail!(
+                    crate::semantic_client::SemanticFailure::InvalidModeCombination(
+                        "mode='regex' cannot be combined with regex=false",
+                    )
+                );
+            }
+            if use_semantic && (is_regex || case_sensitive) {
+                anyhow::bail!(
+                    crate::semantic_client::SemanticFailure::InvalidModeCombination(
+                        "semantic search in mode='semantic' cannot be combined with regex=true or case_sensitive=true",
+                    )
+                );
+            }
+            let batch_queries: Option<Vec<String>> = match args.get("queries") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) => {
+                    anyhow::ensure!(!arr.is_empty(), crate::explore::ExploreError::EmptyQuery);
+                    anyhow::ensure!(arr.len() <= 20, "queries accepts at most 20 queries");
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("queries must contain only strings"))?;
+                        parsed.push(crate::explore::validate_search_query(s)?);
+                    }
+                    Some(parsed)
+                }
+                Some(_) => anyhow::bail!("queries must be an array of 1 to 20 strings"),
             };
-            let use_fts = source.as_deref() != Some("live") && !is_regex && !case_sensitive;
-            if use_fts {
-                if let Some(res) = rt.block_on(client.fts_search(&req))? {
-                    res
+            if let Some(queries) = batch_queries {
+                if use_semantic {
+                    let semantic_client =
+                        crate::semantic_client::SemanticClient::from_config(tools.config)?;
+                    let batch_specs: Vec<crate::semantic::SemanticBatchQuery> = queries
+                        .into_iter()
+                        .map(|query| crate::semantic::SemanticBatchQuery {
+                            id: None,
+                            query,
+                            expected_trace_id: None,
+                            expected_cwd: None,
+                            expected_terms: Vec::new(),
+                            harness: None,
+                            cwd: None,
+                            tool_name: None,
+                            tool_category: None,
+                            status: None,
+                            since: None,
+                            until: None,
+                        })
+                        .collect();
+                    let req = crate::semantic::SemanticBatchRequest {
+                        queries: batch_specs,
+                        trace_id: str_arg(&args, "trace_id"),
+                        session_id: str_arg(&args, "session_id"),
+                        harness: str_arg(&args, "harness"),
+                        cwd: str_arg(&args, "cwd"),
+                        tool_name: str_arg(&args, "tool_name"),
+                        tool_category: str_arg(&args, "tool_category"),
+                        status: normalized_status.clone(),
+                        since,
+                        until,
+                        limit: limit_arg(&args).unwrap_or(20) as usize,
+                        max_spans: u32_arg(&args, "max_spans").unwrap_or(200),
+                        rerank: bool_arg(&args, "rerank").unwrap_or(true),
+                        shards_only: bool_arg(&args, "shards_only").unwrap_or(false),
+                        index_new: bool_arg(&args, "index_new").unwrap_or(false),
+                    };
+                    rt.block_on(crate::semantic::search_semantic_batch(
+                        tools.config,
+                        client,
+                        &semantic_client,
+                        &req,
+                    ))?
                 } else {
-                    rt.block_on(crate::explore::search_content_live(client, &req))?
+                    let req = crate::explore::ContentSearchRequest {
+                        query: queries[0].clone(),
+                        regex: is_regex || mode.as_deref() == Some("regex"),
+                        case_sensitive,
+                        trace_id: str_arg(&args, "trace_id"),
+                        session_id: str_arg(&args, "session_id"),
+                        harness: str_arg(&args, "harness"),
+                        cwd: str_arg(&args, "cwd"),
+                        tool_name: str_arg(&args, "tool_name"),
+                        tool_category: str_arg(&args, "tool_category"),
+                        status: normalized_status.clone(),
+                        since,
+                        until,
+                        limit: limit_arg(&args).unwrap_or(20) as usize,
+                        max_spans: u32_arg(&args, "max_spans").unwrap_or(200),
+                    };
+                    rt.block_on(crate::explore::search_content_live_batch(
+                        client, &req, &queries,
+                    ))?
                 }
             } else {
-                rt.block_on(crate::explore::search_content_live(client, &req))?
+                let query = crate::explore::validate_search_query(
+                    &str_arg(&args, "query").unwrap_or_default(),
+                )?;
+                if use_semantic {
+                    let semantic_client =
+                        crate::semantic_client::SemanticClient::from_config(tools.config)?;
+                    let req = crate::semantic::SemanticSearchRequest {
+                        query,
+                        trace_id: str_arg(&args, "trace_id"),
+                        session_id: str_arg(&args, "session_id"),
+                        harness: str_arg(&args, "harness"),
+                        cwd: str_arg(&args, "cwd"),
+                        tool_name: str_arg(&args, "tool_name"),
+                        tool_category: str_arg(&args, "tool_category"),
+                        status: normalized_status.clone(),
+                        since,
+                        until,
+                        limit: limit_arg(&args).unwrap_or(20) as usize,
+                        max_spans: u32_arg(&args, "max_spans").unwrap_or(200),
+                        rerank: bool_arg(&args, "rerank").unwrap_or(true),
+                        shards_only: bool_arg(&args, "shards_only").unwrap_or(false),
+                        index_new: bool_arg(&args, "index_new").unwrap_or(false),
+                    };
+                    rt.block_on(crate::semantic::search_semantic(
+                        tools.config,
+                        client,
+                        &semantic_client,
+                        &req,
+                    ))?
+                } else {
+                    let req = crate::explore::ContentSearchRequest {
+                        query,
+                        regex: is_regex || mode.as_deref() == Some("regex"),
+                        case_sensitive,
+                        trace_id: str_arg(&args, "trace_id"),
+                        session_id: str_arg(&args, "session_id"),
+                        harness: str_arg(&args, "harness"),
+                        cwd: str_arg(&args, "cwd"),
+                        tool_name: str_arg(&args, "tool_name"),
+                        tool_category: str_arg(&args, "tool_category"),
+                        status: normalized_status.clone(),
+                        since,
+                        until,
+                        limit: limit_arg(&args).unwrap_or(20) as usize,
+                        max_spans: u32_arg(&args, "max_spans").unwrap_or(200),
+                    };
+                    rt.block_on(crate::explore::search_content_live(client, &req))?
+                }
             }
         }
         "compare_turns" => {
@@ -942,6 +1191,8 @@ fn span_filters(args: &Value) -> Result<SpanFilters> {
     if let Some(cat) = str_arg(args, "tool_category").as_deref() {
         crate::explore::validate_tool_category(cat)?;
     }
+    let normalized_status =
+        crate::explore::normalize_status_filter(str_arg(args, "status").as_deref())?;
     Ok(SpanFilters {
         trace_id: str_arg(args, "trace_id"),
         turn_id: str_arg(args, "turn_id"),
@@ -950,7 +1201,7 @@ fn span_filters(args: &Value) -> Result<SpanFilters> {
         tool_name: str_arg(args, "tool_name"),
         tool_category: str_arg(args, "tool_category"),
         name: str_arg(args, "name"),
-        status: str_arg(args, "status"),
+        status: normalized_status,
         kind: str_arg(args, "kind"),
         since,
         until,
@@ -992,7 +1243,7 @@ fn response_fields(tool: Option<&str>) -> Result<Value> {
         },
         "search_spans": {
             "fields": ["span_id", "trace_id", "parent_span_id", "name", "kind", "start_unix_nano", "end_unix_nano", "status", "session_id", "harness", "tool_name", "tool_use_id", "turn_id", "resource_json", "attrs_json", "effective_start_unix_nano", "effective_end_unix_nano"],
-            "notes": ["supports comma lists and * wildcards on tool_name/name, cross-harness tool_category, last/ISO-8601 time bounds, and view=\"compact\""],
+            "notes": ["supports comma lists and * wildcards on tool_name/name, cross-harness tool_category, last/ISO-8601 time bounds, view=\"compact\", and query (direct collector/D1 public span-metadata search returning {indexed, scope, source, query, match_count, matches} without raw decryption; excludes hook:* plumbing by default unless include_hooks=true)"],
             "jq_examples": [
                 "map({name, tool_name, status})",
                 "map(select(.tool_category == \"shell\") | {name, duration_ms})"
@@ -1092,10 +1343,14 @@ fn response_fields(tool: Option<&str>) -> Result<Value> {
             ]
         },
         "search_content": {
-            "fields": ["source", "query", "match_count", "matches"],
-            "notes": ["runs locally against encrypted raw values or optional local FTS5 index (cloud collector never sees query text or plaintext); each match has trace_id, session_id, turn_id, span_id, tool_name, field, snippet, start_iso"],
+            "fields": ["mode", "source", "query", "model_id", "dim", "rerank_model", "low_confidence", "max_rerank_prob", "spans_scanned", "scanned_spans", "shards_searched", "total_shards", "newly_indexed", "unindexed_live_docs", "skipped_short", "skipped_duplicates", "watermark_oldest_iso", "watermark_newest_iso", "coverage_complete", "match_count", "matches", "query_count", "results"],
+            "notes": [
+                "mode='literal'|'regex' runs bounded live local decryption in RAM (returning spans_scanned); mode='semantic' uses local MTPLX 0.6B embeddings + top-20 full-doc reranker confidence gate (low_confidence=true when max rerank_prob < 0.5) and GSV2 age-sealed vector shards (index_new defaults false for read-only MCP calls)",
+                "pass queries=[...] (1-20 strings, mutually exclusive with query) to run a batch against one Touch ID prompt and return {query_count, results}",
+                "every mode requires enabled reader permission and decrypts only in RAM via explicit Touch ID / reader identity (zero plaintext in broker RAM or SQLite)"
+            ],
             "jq_examples": [
-                ".matches | map({trace_id, turn_id, tool_name, start_iso, snippet})"
+                ".matches | map({trace_id, turn_id, doc_kind, cosine_score, rerank_prob, start_iso, snippet})"
             ]
         },
         "compare_turns": {
@@ -1262,21 +1517,24 @@ fn tool_specs() -> Value {
         },
         {
             "name": "search_spans",
-            "description": "Search spans across harnesses with exact, comma-separated, or * wildcard matching on tool_name/name, semantic tool_category, and ISO-8601/relative time bounds; newest first by default.",
+            "description": "Search spans across harnesses with exact, comma-separated, or * wildcard matching on tool_name/name, semantic tool_category, ISO-8601/relative time bounds, or public metadata keyword search via query (uses collector/D1 search_metadata or bounded live public metadata match without raw decryption, excluding hook:* plumbing); newest first by default.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "query": {"type": "string", "description": "search public span metadata (name, tool_name, cwd, model, error_type, mcp_server, agent_type) without raw decryption; cannot be combined with raw=1"},
                 "trace_id": {"type": "string"},
                 "turn_id": {"type": "string", "description": "exact turn id from list_turns"},
                 "session_id": {"type": "string"},
                 "harness": {"type": "string", "description": "filter by harness: claude-code, codex, or antigravity"},
+                "cwd": {"type": "string", "description": "substring filter on workspace directory (sent to D1 in query mode, or applied client-side)"},
                 "tool_name": {"type": "string", "description": "exact tool name, comma-separated list (Bash,run_command), or * wildcard (*edit*)"},
                 "tool_category": {"type": "string", "description": "comma-separated categories: shell, file_read, file_write, search, subagent, web, mcp"},
                 "name": {"type": "string", "description": "span name, comma-separated list, or * wildcard (turn:*)"},
-                "status": {"type": "string", "description": "OTLP status code 0/1/2"},
+                "status": {"type": "string", "description": "OTLP status 0/1/2 or unset/ok/error"},
                 "kind": {"type": "string", "description": "OTLP span kind code"},
+                "include_hooks": {"type": "boolean", "description": "include hook:* and plumbing spans when searching by query (default false)"},
                 "last": {"type": "string", "description": "relative time window such as 30m, 2h, 7d (overrides since)"},
                 "since": {"type": "string", "description": "start lower bound: ISO-8601, duration, or Unix nanoseconds"},
                 "until": {"type": "string", "description": "start upper bound: ISO-8601, duration, or Unix nanoseconds"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "max spans (1..=1000 without query; clamped to 1..=100 when query is set)"},
                 "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "skip N spans for pagination"},
                 "order": {"type": "string", "enum": ["start_desc", "start_asc"], "description": "sort order"},
                 "view": {"type": "string", "enum": ["otlp", "compact"], "description": "otlp (default) or compact (flat attrs, start_iso, duration_ms, tool_category)"},
@@ -1336,12 +1594,16 @@ fn tool_specs() -> Value {
         },
         {
             "name": "search_content",
-            "description": "Search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths locally with bounded snippets. Uses the unlocked broker's ephemeral in-memory FTS5 index when populated (zero plaintext on disk), else performs bounded live local decryption in RAM. The collector never sees search terms or plaintext. For broad cross-session lookups, delegate exploration and synthesis to a lightweight subagent so snippets do not bloat the parent context.",
-            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["query"], "properties": {
-                "query": {"type": "string", "description": "keyword, phrase, or regex pattern (when regex=true)"},
-                "regex": {"type": "boolean", "description": "treat query as a regular expression (forces live local scan)"},
-                "case_sensitive": {"type": "boolean", "description": "case-sensitive match (default false)"},
-                "source": {"type": "string", "enum": ["auto", "live"], "description": "auto (use local FTS5 index if present) or live (bounded live decrypt-and-grep)"},
+            "description": "Search decrypted prompts, replies, tool inputs/outputs, and errors locally in RAM (single batch prompt per call; collector and broker never see raw search terms or plaintext). Accepts query or queries=[...] (1-20 strings in one Touch ID batch). Supports exact literal/regex grep or conceptual mode='semantic' (local MTPLX 0.6B embeddings + GSV2 age-sealed shards + top-20 full-doc rerank confidence gate). For broad cross-session lookups, delegate exploration and synthesis to a lightweight subagent so snippets do not bloat the parent context.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
+                "query": {"type": "string", "description": "keyword, phrase, regex pattern (when regex=true), or natural-language query (when mode='semantic'); mutually exclusive with queries"},
+                "queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20, "description": "1 to 20 queries executed against one local decryption batch; mutually exclusive with query"},
+                "mode": {"type": "string", "enum": ["literal", "regex", "semantic"], "description": "search mode: literal (default), regex, or semantic (MTPLX 0.6B dense + rerank + GSV2 sealed shards)"},
+                "regex": {"type": "boolean", "description": "treat query as a regular expression (literal/regex mode)"},
+                "case_sensitive": {"type": "boolean", "description": "case-sensitive match (literal/regex mode, default false)"},
+                "rerank": {"type": "boolean", "description": "enable top-20 full-doc cross-encoder confidence/abstention scoring in semantic mode (default true)"},
+                "shards_only": {"type": "boolean", "description": "search only age-sealed vector shards in state.db without re-fetching live spans (semantic mode, default false)"},
+                "index_new": {"type": "boolean", "description": "seal newly embedded live spans into vector shards in state.db (semantic mode, default false in MCP to keep tool calls read-only)"},
                 "trace_id": {"type": "string"},
                 "session_id": {"type": "string"},
                 "harness": {"type": "string"},
@@ -1452,10 +1714,19 @@ mod schema_tests {
                 assert!(
                     matches!(
                         property["type"].as_str(),
-                        Some("string" | "integer" | "boolean")
+                        Some("string" | "integer" | "boolean" | "array")
                     ),
                     "add explicit validation for new schema types"
                 );
+                if property["type"].as_str() == Some("array") {
+                    assert!(
+                        matches!(
+                            property["items"]["type"].as_str(),
+                            Some("string" | "integer" | "boolean")
+                        ),
+                        "array schema property must validate items type"
+                    );
+                }
             }
         }
         for (value, valid) in [
@@ -1731,6 +2002,20 @@ mod result_tests {
         ] {
             let text = tool_failure(&failure.into());
             assert_eq!(text, failure.to_string());
+            assert_ne!(text, COLLECTOR_FAILURE);
+        }
+    }
+
+    #[test]
+    fn semantic_failures_reach_the_client_by_name() {
+        use crate::semantic_client::SemanticFailure;
+        for failure in [
+            SemanticFailure::WorkerUnavailable,
+            SemanticFailure::ModelNotCached,
+            SemanticFailure::InvalidModeCombination("semantic mode combination error"),
+            SemanticFailure::LocalReaderRequired,
+        ] {
+            let text = tool_failure(&failure.into());
             assert_ne!(text, COLLECTOR_FAILURE);
         }
     }

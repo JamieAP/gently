@@ -99,9 +99,9 @@ impl QueryBroker {
         cfg: &Config,
         raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
     ) -> Result<()> {
-        // Ensure a crash while holding decrypted identities or the ephemeral
-        // in-memory FTS5 index can never dump plaintext into a core file.
-        let _ = disable_core_dumps();
+        // Ensure a crash while holding decrypted identities can never dump RAM
+        // into a core file.
+        let _ = crate::disable_core_dumps();
         let listener = UnixListener::from_std(self.listener.try_clone()?)?;
         let timeout = Duration::from_secs(cfg.query_timeout_secs.max(1));
         let client = std::sync::Arc::new(crate::collector::CollectorClient::new(
@@ -110,11 +110,6 @@ impl QueryBroker {
             &cfg.tenant_id,
             cfg.query_timeout_secs.max(1),
         )?);
-        let search_index = std::sync::Arc::new(std::sync::Mutex::new(
-            None::<crate::search_index::InMemorySearchIndex>,
-        ));
-        let index_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let index_op_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let mut requests = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -132,9 +127,6 @@ impl QueryBroker {
                     let url = cfg.collector_url.trim_end_matches('/').to_string();
                     let tenant = cfg.tenant_id.clone();
                     let raw_identities = raw_identities.clone();
-                    let search_index = search_index.clone();
-                    let index_epoch = index_epoch.clone();
-                    let index_op_lock = index_op_lock.clone();
                     requests.spawn(async move {
                         let _ = respond(
                             stream,
@@ -142,9 +134,6 @@ impl QueryBroker {
                             &url,
                             &tenant,
                             raw_identities,
-                            search_index,
-                            index_epoch,
-                            index_op_lock,
                             timeout,
                         )
                         .await;
@@ -154,18 +143,6 @@ impl QueryBroker {
             }
         }
     }
-}
-
-fn disable_core_dumps() -> Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    anyhow::ensure!(
-        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } == 0,
-        "failed to disable core dumps"
-    );
-    Ok(())
 }
 
 async fn accept_with_retry<T, F, Fut>(mut accept: F) -> T
@@ -199,8 +176,11 @@ impl Drop for QueryBroker {
     }
 }
 
-async fn read_line(stream: impl tokio::io::AsyncRead + Unpin, cap: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+async fn read_line(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    cap: u64,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     BufReader::new(stream.take(cap + 1))
         .read_until(b'\n', &mut bytes)
         .await?;
@@ -211,18 +191,17 @@ async fn read_line(stream: impl tokio::io::AsyncRead + Unpin, cap: u64) -> Resul
     Ok(bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
+enum ForwardReply {
+    Json(Value),
+    PreEncoded(zeroize::Zeroizing<Vec<u8>>),
+}
+
 async fn respond(
     mut stream: UnixStream,
     client: &crate::collector::CollectorClient,
     url: &str,
     tenant: &str,
     raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
-    search_index: std::sync::Arc<
-        std::sync::Mutex<Option<crate::search_index::InMemorySearchIndex>>,
-    >,
-    index_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    index_op_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     timeout: Duration,
 ) -> Result<()> {
     let read_res = tokio::time::timeout(
@@ -249,55 +228,51 @@ async fn respond(
             return Ok(());
         }
     };
-    let is_fts_index = request
+    let is_long_op = request
         .params
         .iter()
-        .any(|(k, v)| k == "op" && v == "fts_index");
-    let op_timeout = if is_fts_index {
+        .any(|(k, v)| k == "op" && v == "raw_resolve");
+    let op_timeout = if is_long_op {
         timeout.max(Duration::from_secs(120))
     } else {
         timeout
     };
     let peer_pid = stream.peer_cred().ok().and_then(|peer| peer.pid());
-    let response = match tokio::time::timeout(
+    let bytes = match tokio::time::timeout(
         op_timeout,
-        forward(
-            request,
-            peer_pid,
-            client,
-            url,
-            tenant,
-            raw_identities.as_deref(),
-            &search_index,
-            &index_epoch,
-            &index_op_lock,
-        ),
+        forward(request, peer_pid, client, url, tenant, raw_identities),
     )
     .await
     {
-        Ok(Ok(value)) => json!({"result": value}),
+        Ok(Ok(ForwardReply::PreEncoded(raw_bytes))) => raw_bytes,
+        Ok(Ok(ForwardReply::Json(value))) => {
+            let mut buf = zeroize::Zeroizing::new(serde_json::to_vec(&json!({"result": value}))?);
+            buf.push(b'\n');
+            buf
+        }
         // Never forward remote error bodies, request parameters or credentials.
-        Ok(Err(e)) => json!({"error": e.to_string()}),
-        Err(_) => json!({"error": "local query broker operation timed out"}),
+        Ok(Err(e)) => {
+            let mut buf =
+                zeroize::Zeroizing::new(serde_json::to_vec(&json!({"error": e.to_string()}))?);
+            buf.push(b'\n');
+            buf
+        }
+        Err(_) => zeroize::Zeroizing::new(
+            b"{\"error\":\"local query broker operation timed out\"}\n".to_vec(),
+        ),
     };
-    let mut bytes = serde_json::to_vec(&response)?;
-    bytes.push(b'\n');
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&bytes)).await;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn forward(
     request: Request,
     peer_pid: Option<i32>,
     client: &crate::collector::CollectorClient,
     url: &str,
     tenant: &str,
-    raw_identities: Option<&gently_raw::ReaderIdentities>,
-    search_index: &std::sync::Mutex<Option<crate::search_index::InMemorySearchIndex>>,
-    index_epoch: &std::sync::atomic::AtomicU64,
-    index_op_lock: &tokio::sync::Mutex<()>,
-) -> Result<Value> {
+    raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
+) -> Result<ForwardReply> {
     anyhow::ensure!(
         request.collector_url.trim_end_matches('/') == url,
         "query collector differs from watcher's collector"
@@ -307,68 +282,9 @@ async fn forward(
         "query tenant differs from watcher tenant"
     );
     if request.params.as_slice() == [("op".to_owned(), "resolver_status".to_owned())] {
-        return Ok(resolver_status(raw_identities.is_some()));
-    }
-    if request.params.as_slice() == [("op".to_owned(), "fts_status".to_owned())] {
-        let guard = search_index
-            .lock()
-            .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
-        return match guard.as_ref() {
-            Some(idx) => idx.status(tenant, raw_identities.is_some()),
-            None => Ok(crate::search_index::empty_status(raw_identities.is_some())),
-        };
-    }
-    if request.params.as_slice() == [("op".to_owned(), "fts_clear".to_owned())] {
-        // Bump epoch BEFORE clearing so any concurrent fts_index build observes
-        // the clear and aborts instead of repopulating plaintext into RAM.
-        index_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        {
-            let mut guard = search_index
-                .lock()
-                .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
-            *guard = None;
-        }
-        tracing::info!(
-            peer_pid = peer_pid.unwrap_or(-1),
-            outcome = "cleared",
-            "local query broker ephemeral fts index"
-        );
-        return Ok(json!({"cleared": true, "ephemeral": true}));
-    }
-    if request
-        .params
-        .iter()
-        .any(|(k, v)| k == "op" && v == "fts_index")
-    {
-        let result = handle_fts_index(
-            &request.params,
-            client,
-            tenant,
-            raw_identities,
-            search_index,
-            index_epoch,
-            index_op_lock,
-        )
-        .await;
-        tracing::info!(
-            peer_pid = peer_pid.unwrap_or(-1),
-            outcome = if result.is_ok() { "granted" } else { "failed" },
-            "local query broker ephemeral fts index build"
-        );
-        return result;
-    }
-    if request
-        .params
-        .iter()
-        .any(|(k, v)| k == "op" && v == "fts_search")
-    {
-        let result = handle_fts_search(&request.params, tenant, raw_identities, search_index);
-        tracing::info!(
-            peer_pid = peer_pid.unwrap_or(-1),
-            outcome = if result.is_ok() { "granted" } else { "failed" },
-            "local query broker ephemeral fts search"
-        );
-        return result;
+        return Ok(ForwardReply::Json(resolver_status(
+            raw_identities.is_some(),
+        )));
     }
     if request
         .params
@@ -392,7 +308,7 @@ async fn forward(
         if ops_raw_resolve(&request.params) {
             let result = async {
                 let object = client.fetch_raw(&reference.1).await?;
-                resolve_raw(client, object, raw_identities).await
+                resolve_raw(client, object, tenant, &reference.1, raw_identities).await
             }
             .await;
             // Audit every broker-mediated decryption attempt with the calling
@@ -405,7 +321,9 @@ async fn forward(
             return result;
         }
         let object = client.fetch_raw(&reference.1).await?;
-        return serde_json::to_value(object).context("invalid ciphertext response");
+        return serde_json::to_value(object)
+            .context("invalid ciphertext response")
+            .map(ForwardReply::Json);
     }
     validate_read_query(&request.params)?;
     let params: Vec<_> = request
@@ -413,320 +331,29 @@ async fn forward(
         .iter()
         .map(|(k, v)| (k.as_str(), v.clone()))
         .collect();
-    client.query(&params).await
-}
-
-fn param_value<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    params
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
-}
-
-async fn handle_fts_index(
-    params: &[(String, String)],
-    client: &crate::collector::CollectorClient,
-    tenant: &str,
-    raw_identities: Option<&gently_raw::ReaderIdentities>,
-    search_index: &std::sync::Mutex<Option<crate::search_index::InMemorySearchIndex>>,
-    index_epoch: &std::sync::atomic::AtomicU64,
-    index_op_lock: &tokio::sync::Mutex<()>,
-) -> Result<Value> {
-    let identities = raw_identities.context("raw reader is unavailable")?;
-    let mut seen_keys = std::collections::BTreeSet::new();
-    for (key, _) in params {
-        anyhow::ensure!(
-            matches!(
-                key.as_str(),
-                "op" | "harness" | "cwd" | "since" | "until" | "limit" | "rebuild"
-            ) && seen_keys.insert(key.as_str()),
-            "unsupported query parameter"
-        );
-    }
-    anyhow::ensure!(seen_keys.contains("op"), "unsupported query parameter");
-
-    let _op_guard = index_op_lock
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("in-memory index build already in progress"))?;
-
-    let limit = match param_value(params, "limit") {
-        Some(raw) => raw
-            .parse::<u32>()
-            .map_err(|_| anyhow::anyhow!("unsupported query parameter"))?
-            .clamp(1, 500),
-        None => 50,
-    };
-    let rebuild = match param_value(params, "rebuild") {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(_) => anyhow::bail!("unsupported query parameter"),
-    };
-
-    let start_epoch = index_epoch.load(std::sync::atomic::Ordering::SeqCst);
-
-    let mut trace_params: Vec<(&str, String)> = vec![
-        ("op", "traces".into()),
-        ("limit", limit.to_string()),
-        ("order", "last_activity_desc".into()),
-    ];
-    for key in ["harness", "cwd", "since", "until"] {
-        if let Some(val) = param_value(params, key).filter(|s| !s.is_empty()) {
-            trace_params.push((key, val.to_string()));
-        }
-    }
-    let traces_val = client.query(&trace_params).await?;
-    let traces: Vec<crate::query_client::TraceSummary> =
-        serde_json::from_value(traces_val).context("invalid traces response")?;
-
-    {
-        anyhow::ensure!(
-            index_epoch.load(std::sync::atomic::Ordering::SeqCst) == start_epoch,
-            "in-memory search index was cleared during build"
-        );
-        let mut guard = search_index
-            .lock()
-            .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
-        if rebuild || guard.is_none() {
-            *guard = Some(crate::search_index::InMemorySearchIndex::new()?);
-        }
-    }
-
-    let mut traces_indexed = 0usize;
-    let mut spans_indexed = 0usize;
-    let mut raw_skipped = 0usize;
-    let mut capped = false;
-
-    for trace in &traces {
-        anyhow::ensure!(
-            index_epoch.load(std::sync::atomic::Ordering::SeqCst) == start_epoch,
-            "in-memory search index was cleared during build"
-        );
-        let already_capped = {
-            let guard = search_index
-                .lock()
-                .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
-            guard.as_ref().is_some_and(|i| i.is_capped())
-        };
-        if already_capped {
-            capped = true;
-            break;
-        }
-        let mut rows = match fetch_trace_rows_for_index(client, &trace.trace_id).await {
-            Ok(rows) => rows,
-            Err(_) => continue,
-        };
-        // Reject collector rows that carry prohibited unencrypted raw fields.
-        for row in &rows {
-            for blob in [row.attrs_json.as_deref(), row.resource_json.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                crate::query_client::validate_public_attributes(blob)?;
-            }
-        }
-        let mut refs = std::collections::BTreeSet::new();
-        for row in &rows {
-            if let Ok(found) = crate::local_raw::row_references(row) {
-                for r in found {
-                    refs.insert(r);
-                }
-            }
-        }
-        let mut payloads = std::collections::BTreeMap::new();
-        let mut trace_payload_bytes = 0usize;
-        for r in refs {
-            if trace_payload_bytes >= crate::search_index::MAX_INDEX_TEXT_BYTES {
-                capped = true;
-                break;
-            }
-            match client.fetch_raw(&r).await {
-                Ok(object) => match resolve_raw_payload(client, object, Some(identities)).await {
-                    Ok(payload) => {
-                        if payload.context.tenant_id == tenant && payload.context.raw_ref == r {
-                            let added: usize = payload.fields.values().map(String::len).sum();
-                            trace_payload_bytes = trace_payload_bytes.saturating_add(added);
-                            payloads.insert(r, payload);
-                        } else {
-                            raw_skipped += 1;
-                        }
-                    }
-                    Err(_) => raw_skipped += 1,
-                },
-                Err(_) => raw_skipped += 1,
-            }
-        }
-        for row in &mut rows {
-            if let Ok(found) = crate::local_raw::row_references(row) {
-                for r in found {
-                    if let Some(payload) = payloads.get(&r) {
-                        let _ = crate::local_raw::resolve_payload(tenant, row, payload);
-                    }
-                }
-            }
-        }
-        let (added, hit_cap) = {
-            let mut guard = search_index
-                .lock()
-                .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
-            anyhow::ensure!(
-                index_epoch.load(std::sync::atomic::Ordering::SeqCst) == start_epoch,
-                "in-memory search index was cleared during build"
-            );
-            let idx = guard
-                .as_mut()
-                .context("in-memory search index was cleared during build")?;
-            idx.upsert_trace(tenant, trace.cwd.as_deref(), &rows)?
-        };
-        spans_indexed += added;
-        traces_indexed += 1;
-        if hit_cap {
-            capped = true;
-            break;
-        }
-    }
-
-    if spans_indexed == 0 && raw_skipped > 0 {
-        anyhow::bail!("raw reader could not resolve indexed objects");
-    }
-
-    let (total_spans, total_traces, approx_text_bytes) = {
-        let mut guard = search_index
-            .lock()
-            .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
-        anyhow::ensure!(
-            index_epoch.load(std::sync::atomic::Ordering::SeqCst) == start_epoch,
-            "in-memory search index was cleared during build"
-        );
-        let idx = guard
-            .as_mut()
-            .context("in-memory search index was cleared during build")?;
-        idx.mark_indexed_now()?;
-        let (ts, tt) = idx.counts(tenant)?;
-        (ts, tt, idx.approx_text_bytes())
-    };
-
-    Ok(json!({
-        "ephemeral": true,
-        "storage": "broker_memory_only",
-        "traces_indexed": traces_indexed,
-        "spans_indexed": spans_indexed,
-        "total_spans": total_spans,
-        "total_traces": total_traces,
-        "approx_text_bytes": approx_text_bytes,
-        "capped": capped,
-        "raw_skipped": raw_skipped,
-    }))
-}
-
-async fn fetch_trace_rows_for_index(
-    client: &crate::collector::CollectorClient,
-    trace_id: &str,
-) -> Result<Vec<crate::query_client::SpanRow>> {
-    let mut rows = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _ in 0..250 {
-        let mut params = vec![
-            ("op", "trace".to_string()),
-            ("trace_id", trace_id.to_string()),
-            ("page", "1".to_string()),
-            ("limit", "100".to_string()),
-        ];
-        if let Some(c) = &cursor {
-            params.push(("cursor", c.clone()));
-        }
-        let val: Value = client.query(&params).await?;
-        if let Ok(page) = serde_json::from_value::<crate::query_client::TracePage>(val.clone()) {
-            rows.extend(page.rows);
-            if page.complete
-                || page.next_cursor.is_none()
-                || rows.len() >= crate::search_index::MAX_INDEXED_SPANS
-            {
-                break;
-            }
-            cursor = page.next_cursor;
-        } else {
-            let legacy: Vec<crate::query_client::SpanRow> = serde_json::from_value(val)?;
-            rows.extend(legacy);
-            break;
-        }
-    }
-    Ok(rows)
-}
-
-fn handle_fts_search(
-    params: &[(String, String)],
-    tenant: &str,
-    raw_identities: Option<&gently_raw::ReaderIdentities>,
-    search_index: &std::sync::Mutex<Option<crate::search_index::InMemorySearchIndex>>,
-) -> Result<Value> {
-    anyhow::ensure!(raw_identities.is_some(), "raw reader is unavailable");
-    let mut seen_keys = std::collections::BTreeSet::new();
-    for (key, _) in params {
-        anyhow::ensure!(
-            matches!(
-                key.as_str(),
-                "op" | "query"
-                    | "trace_id"
-                    | "session_id"
-                    | "harness"
-                    | "cwd"
-                    | "tool_name"
-                    | "tool_category"
-                    | "status"
-                    | "since"
-                    | "until"
-                    | "limit"
-            ) && seen_keys.insert(key.as_str()),
-            "unsupported query parameter"
-        );
-    }
-    anyhow::ensure!(seen_keys.contains("op"), "unsupported query parameter");
-    let query = crate::explore::validate_search_query(param_value(params, "query").unwrap_or(""))?;
-    let limit = match param_value(params, "limit") {
-        Some(raw) => raw
-            .parse::<usize>()
-            .map_err(|_| anyhow::anyhow!("unsupported query parameter"))?
-            .clamp(1, 100),
-        None => 20,
-    };
-    let req = crate::explore::ContentSearchRequest {
-        query,
-        regex: false,
-        case_sensitive: false,
-        trace_id: param_value(params, "trace_id").map(str::to_string),
-        session_id: param_value(params, "session_id").map(str::to_string),
-        harness: param_value(params, "harness").map(str::to_string),
-        cwd: param_value(params, "cwd").map(str::to_string),
-        tool_name: param_value(params, "tool_name").map(str::to_string),
-        tool_category: param_value(params, "tool_category").map(str::to_string),
-        status: param_value(params, "status").map(str::to_string),
-        since: param_value(params, "since").map(str::to_string),
-        until: param_value(params, "until").map(str::to_string),
-        limit,
-        max_spans: 0,
-    };
-    let guard = search_index
-        .lock()
-        .map_err(|_| anyhow::anyhow!("in-memory search index lock poisoned"))?;
-    match guard.as_ref() {
-        Some(idx) => idx.search(tenant, &req),
-        None => Ok(json!({
-            "indexed": false,
-            "ephemeral": true,
-            "storage": "broker_memory_only",
-        })),
-    }
+    client.query(&params).await.map(ForwardReply::Json)
 }
 
 async fn resolve_raw_payload(
     client: &crate::collector::CollectorClient,
-    object: Option<gently_raw::RawObject>,
-    raw_identities: Option<&gently_raw::ReaderIdentities>,
+    object: gently_raw::RawObject,
+    expected_tenant: &str,
+    expected_ref: &str,
+    raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
 ) -> Result<gently_raw::RawPayload> {
-    let object = object.context("ciphertext object was not found")?;
+    anyhow::ensure!(
+        object.context.tenant_id == expected_tenant && object.context.raw_ref == expected_ref,
+        "ciphertext object namespace or reference mismatch"
+    );
     let identities = raw_identities.context("raw reader is unavailable")?;
-    let mut payloads = gently_raw::open_all(&[&object], identities)
-        .map_err(|_| anyhow::anyhow!("raw reader could not resolve this object"))?;
+    let identities_first = identities.clone();
+    let object_for_open = object.clone();
+    let mut payloads = tokio::task::spawn_blocking(move || {
+        gently_raw::open_all(&[&object_for_open], &identities_first)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("raw reader task failed"))?
+    .map_err(|_| anyhow::anyhow!("raw reader could not resolve this object"))?;
     let manifest_payload = payloads.pop().context("raw reader returned no payload")?;
     if let Some(manifest) = gently_raw::chunk_manifest(&manifest_payload)? {
         anyhow::ensure!(
@@ -735,15 +362,30 @@ async fn resolve_raw_payload(
         );
         let mut objects = Vec::with_capacity(manifest.chunks.len());
         for chunk in &manifest.chunks {
-            let object = client
+            let chunk_obj = client
                 .fetch_raw(&chunk.raw_ref)
                 .await?
                 .context("raw chunk set is incomplete")?;
-            objects.push(object);
+            anyhow::ensure!(
+                chunk_obj.context.tenant_id == manifest_payload.context.tenant_id
+                    && chunk_obj.context.device_id == manifest_payload.context.device_id
+                    && chunk_obj.context.key_epoch == manifest_payload.context.key_epoch
+                    && chunk_obj.context.session_id == manifest_payload.context.session_id
+                    && chunk_obj.context.harness == manifest_payload.context.harness
+                    && chunk_obj.context.event == manifest_payload.context.event
+                    && chunk_obj.context.raw_ref == chunk.raw_ref,
+                "raw chunk context does not match manifest"
+            );
+            objects.push(chunk_obj);
         }
-        let refs: Vec<&gently_raw::RawObject> = objects.iter().collect();
-        let chunks = gently_raw::open_all(&refs, identities)
-            .map_err(|_| anyhow::anyhow!("raw reader could not resolve every chunk"))?;
+        let identities_chunks = identities.clone();
+        let chunks = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&gently_raw::RawObject> = objects.iter().collect();
+            gently_raw::open_all(&refs, &identities_chunks)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("raw reader task failed"))?
+        .map_err(|_| anyhow::anyhow!("raw reader could not resolve every chunk"))?;
         Ok(gently_raw::assemble_chunked(&manifest_payload, &chunks)?)
     } else {
         Ok(manifest_payload)
@@ -753,15 +395,36 @@ async fn resolve_raw_payload(
 async fn resolve_raw(
     client: &crate::collector::CollectorClient,
     object: Option<gently_raw::RawObject>,
-    raw_identities: Option<&gently_raw::ReaderIdentities>,
-) -> Result<Value> {
-    let payload = resolve_raw_payload(client, object, raw_identities).await?;
-    let response = serde_json::to_value(payload).context("invalid raw reader response")?;
+    expected_tenant: &str,
+    expected_ref: &str,
+    raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
+) -> Result<ForwardReply> {
+    let Some(object) = object else {
+        return Ok(ForwardReply::Json(Value::Null));
+    };
+    let payload = resolve_raw_payload(
+        client,
+        object,
+        expected_tenant,
+        expected_ref,
+        raw_identities,
+    )
+    .await?;
+    #[derive(Serialize)]
+    struct RawResultEnvelope<'a> {
+        result: &'a gently_raw::RawPayload,
+    }
+    let mut encoded = zeroize::Zeroizing::new(
+        serde_json::to_vec(&RawResultEnvelope { result: &payload })
+            .context("invalid raw reader response")?,
+    );
+    drop(payload);
     anyhow::ensure!(
-        serde_json::to_vec(&response)?.len() <= gently_raw::MAX_CHUNKED_BYTES,
+        encoded.len() <= gently_raw::MAX_CHUNKED_BYTES,
         "raw resolution exceeds the 8 MiB response limit"
     );
-    Ok(response)
+    encoded.push(b'\n');
+    Ok(ForwardReply::PreEncoded(encoded))
 }
 
 /// What a watcher answers for an op it does not relay; an older watcher
@@ -785,7 +448,7 @@ fn validate_read_query(params: &[(String, String)]) -> Result<()> {
         ops.len() == 1
             && matches!(
                 ops[0].1.as_str(),
-                "traces" | "trace" | "turns" | "spans" | "stats" | "usage"
+                "traces" | "trace" | "turns" | "spans" | "search_metadata" | "stats" | "usage"
             ),
         UNSUPPORTED_OPERATION
     );
@@ -816,6 +479,8 @@ fn validate_read_query(params: &[(String, String)]) -> Result<()> {
                     | "device_id"
                     | "has_errors"
                     | "min_turns"
+                    | "query"
+                    | "include_hooks"
             ),
             "unsupported query parameter"
         );
@@ -913,7 +578,16 @@ impl Reply {
 
 fn relayed<T: for<'de> Deserialize<'de>>(reply: Reply) -> Result<T> {
     match reply {
-        Reply::Error(error) => Err(restored(&error).context(QueryFailure::WatcherRelayed)),
+        Reply::Error(error) => match error.as_str() {
+            "raw reader is unavailable" => Err(QueryFailure::ReaderUnavailable.into()),
+            "raw reader could not resolve this object"
+            | "raw reader could not resolve every chunk" => Err(QueryFailure::RawDecrypt.into()),
+            "raw event exceeds the 8 MiB resolution limit"
+            | "raw resolution exceeds the 8 MiB response limit" => {
+                Err(QueryFailure::RawBudget.into())
+            }
+            other => Err(restored(other).context(QueryFailure::WatcherRelayed)),
+        },
         Reply::Result(result) => serde_json::from_value(result)
             .map_err(|_| anyhow::anyhow!("invalid local query response"))
             .context(QueryFailure::WatcherRelayed),

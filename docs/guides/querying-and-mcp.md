@@ -36,38 +36,22 @@ See the [CLI reference](../reference/cli.md) for every command and flag.
 | Query | Default | Supported ordering |
 | --- | --- | --- |
 | Trace list (`traces` / `list_traces`) | 50 summaries, newest start first | `start_desc`, `start_asc`, `last_activity`, `last_activity_desc`, `last_activity_asc` |
-| Turn list (`turns` / `list_turns`) | 100 turns, oldest start first | `start_asc`, `start_desc` |
+| Turn list (`turns` / `list_turns`) | 1,000 turns, oldest start first | `start_asc`, `start_desc` |
 | Span search (`spans` / `search_spans`) | 50 spans, newest start first | `start_desc`, `start_asc` |
 | Trace / turn pages (`get_trace_page` / `get_turn`) | 100 rows per cursor page, trace position order | Fixed order (cursor-paginated) |
 | Single trace (`trace` / `get_trace`) | All rows assembled across pages | Fixed order |
 | Tool stats (`stats` / `trace_stats`) | All tool groups, largest span count first | Fixed order |
-| Token usage (`usage` / `token_usage`) | 20 groups, largest `total_tokens` first | `tokens`, `input`, `cache_read`, `cache_write`, `output`, `calls`, `cost`, `time` |
+| Token usage (`usage` / `token_usage`) | 20 groups, largest `total_tokens` first | `tokens`, `calls`, `input`, `cache_read`, `cache_write`, `output`, `reasoning`, `prompt_max`, `over_200k`, `key`, `cost` |
 
-CLI trace-list, turn-list, and span-search limits cap at 1,000. Missing or
-non-positive CLI limits use the default. MCP accepts only schema-valid integer
-limits from 1 to 1,000 (1 to 100 for paged trace/turn reads); out-of-range
-values produce `-32602`. Trace and turn reads support cursor pagination
-(`--cursor` / `--page-limit`, `get_trace_page`, `get_turn`); trace lists and
-span searches use bounded windows without cursors. Equal ordering keys do not
-have a defined tie-breaker.
+CLI trace-list, turn-list, and span-search limits cap at 1,000 (`search_spans(query=...)` and `search_content` cap at 100). Missing or non-positive CLI limits use the default. MCP accepts only schema-valid integer limits from 1 to 1,000 (1 to 100 for paged trace/turn reads and `search_content`); out-of-range values produce `-32602`. Trace and turn reads support cursor pagination (`--cursor` / `--page-limit`, `get_trace_page`, `get_turn`); trace lists, span searches, and metadata searches also accept `offset` (`0..=10,000`).
 
-Text filters use exact matches. `since` and `until` are inclusive bounds on raw
-`start_unix_nano`, supplied as decimal strings. Keep nanosecond values as strings
-instead of JavaScript numbers. For trace summaries, these filters select span
-rows **before** grouping by trace: counts and bounds then describe only matching
-rows, not necessarily the entire session. `last_activity` is the greatest raw
-end, or start for a row without an end, among those rows; it is not ingestion time.
+Exact text filters (`harness`, `session_id`, `trace_id`, `turn_id`) match exact values; `tool_name` and `name` accept exact names, comma-separated lists, or `*` wildcards; and `cwd`/`model` use case-insensitive substring matching. CLI flags and MCP tools accept Unix nanoseconds, relative windows (`--last`/`last`, e.g., `2h`, `7d`), or ISO-8601 dates/timestamps for `since` and `until` (direct Worker queries expect decimal Unix nanosecond strings). For trace summaries, these filters select span rows **before** grouping by trace: counts and bounds then describe only matching rows, not necessarily the entire session. `last_activity` is the greatest raw end, or start for a row without an end, among those rows; it is not ingestion time.
 
 Start filtering and ordering use the stored timestamp text. Use the canonical,
 equal-length decimal timestamps produced by the hooks; values with different
 digit lengths or leading zeros do not have reliable numeric ordering here.
 
-MCP uses string values for `status` and `kind`, such as `"2"` and `"3"`, and
-integer values for `limit`. CLI flags use the equivalent text arguments.
-Unknown CLI/direct-Worker ordering values fall back to descending start order.
-MCP rejects ordering values outside its advertised enum with `-32602`.
-Unparseable `status` or `kind` filters are ignored, so use numeric codes rather
-than labels such as `error`.
+CLI flags and MCP tools normalize `status` (`0`/`unset`, `1`/`ok`, `2`/`error`), and `kind` accepts OTLP codes (`1` internal, `3` tool/client). Direct Worker `op=spans` and `op=search_metadata` normalize `status` (`0`/`unset`, `1`/`ok`, `2`/`error`) and reject invalid status values with HTTP 400. Unknown CLI/direct-Worker ordering values fall back to descending start order; MCP rejects ordering values outside its advertised enum with `-32602`.
 
 ## Read attributes from JSON
 
@@ -136,24 +120,26 @@ watchers to enable this; the bundled local launchers pass the flag.
 | `get_trace_page` | `trace_id?` / `session_id?`, `cursor?`, `limit?` (1-100), `view?`, `raw?`, `jq?` | One page `{rows, next_cursor, complete}` |
 | `list_turns` | `trace_id?` / `session_id?`, `last?`, `since?`, `until?`, `limit?` (1-1000), `order?`, `jq?` | Turns with span, tool and error counts |
 | `get_turn` | `trace_id?` / `session_id?`, `turn_id?` / `ordinal?`, `cursor?`, `limit?` (1-100), `view?`, `raw?`, `jq?` | One turn as a page `{rows, next_cursor, complete}` (`ordinal` accepts `1..N` or negative like `-1` for latest) |
-| `search_spans` | `trace_id?`, `turn_id?`, `session_id?`, `harness?`, `tool_name?` (exact, comma list, or `*` wildcard), `tool_category?`, `name?`, `status?`, `kind?`, `last?`, `since?`, `until?`, `limit?`, `offset?`, `order?`, `view?`, `raw?`, `jq?` | Matching span rows |
+| `search_spans` | `query?`, `trace_id?`, `turn_id?`, `session_id?`, `harness?`, `cwd?`, `tool_name?` (exact, comma list, or `*` wildcard), `tool_category?`, `name?`, `status?`, `kind?`, `include_hooks?`, `last?`, `since?`, `until?`, `limit?`, `offset?`, `order?`, `view?`, `raw?`, `jq?` | Matching span rows (or direct collector/D1 public span-metadata matches when `query` is set, excluding `hook:*` plumbing by default; cannot combine `query` with `raw=1`) |
 | `list_errors` | `trace_id?`, `turn_id?`, `session_id?`, `harness?`, `tool_name?`, `tool_category?`, `last?`, `since?`, `until?`, `limit?` (1-200), `raw?`, `jq?` | Failure-first `status=2` spans with decoded fields and truncated previews when `raw=1` |
 | `get_span_context` | `trace_id?` / `session_id?`, `span_id`, `window?` (0-20, default 3), `raw?`, `jq?` | Target span with ancestor chain and neighboring spans in compact decoded form |
 | `list_subagents` | `trace_id?` / `session_id?`, `jq?` | Subagents in a trace with type, status, duration, and span/tool/error counts |
 | `files_touched` | `trace_id?` / `session_id?`, `turn_id?`, `ordinal?`, `jq?` | File paths read, written, or searched (extracted locally from decrypted tool inputs) |
-| `search_content` | `query`, `regex?`, `case_sensitive?`, `source?` (`auto` \| `live`), `trace_id?`, `session_id?`, `harness?`, `cwd?`, `tool_name?`, `tool_category?`, `status?`, `last?`, `since?`, `until?`, `limit?`, `max_spans?`, `jq?` | Local fuzzy/regex search over decrypted content with bounded snippets (uses unlocked broker's ephemeral in-memory FTS5 index when populated, else bounded live RAM decryption; zero plaintext on disk; collector stays blind) |
+| `search_content` | `query?`, `queries?` (`1–20`), `mode?`, `regex?`, `case_sensitive?`, `rerank?`, `shards_only?`, `index_new?`, `trace_id?`, `session_id?`, `harness?`, `cwd?`, `tool_name?`, `tool_category?`, `status?`, `last?`, `since?`, `until?`, `limit?`, `max_spans?`, `jq?` | Bounded live local decryption (`literal`/`regex`) or MTPLX `0.6B` semantic search (`mode="semantic"`) + `GSV2` age-sealed shards (`shards_only=true`) in RAM (single Touch ID batch for `query` or `queries=[...]`) |
 | `compare_turns` | `trace_id?` / `session_id?`, `turn_a`, `turn_b`, `jq?` | Side-by-side duration, tool, error, and token diff between two turns (by `turn_id` or ordinal) |
 | `trace_stats` | `trace_id?` / `session_id?`, `turn_id?`, `jq?` | Per-tool counts, errors, and mean duration |
 | `token_usage` | `group_by?`, `last_days?`, `last?`, `since?`, `until?`, `harness?`, `session_id?`, `trace_id?`, `turn_id?`, `model?`, `agent?`, `cwd?`, `order?`, `limit?` (1-1000, default 20), `jq?` | Token usage rollup `{group_by, groups, totals, truncated, recorded, pricing?, note?}` |
 | `response_fields` | `tool?`, `jq?` | Common response fields and filter examples |
-| `span_attr_keys` | Same filters as `search_spans`, plus `jq?` | `span_attrs`, `resource_attrs`, and `spans_scanned` |
+| `span_attr_keys` | Same filters as `search_spans` (except `query`, `cwd`, `include_hooks`, `view`, `raw`), plus `jq?` | `span_attrs`, `resource_attrs`, and `spans_scanned` |
 
-### Local content search and ephemeral in-memory FTS5 index
+### Local content search and direct collector metadata search
 
-`gently search` and MCP `search_content` search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths **strictly in local RAM** (requiring `resolve_raw_values` permission and an unlocked reader; zero plaintext is ever written to disk, and the cloud collector never sees search terms or plaintext).
+`gently search` and MCP `search_content` search decrypted prompts, replies, tool inputs/outputs, errors, and touched file paths **strictly in local RAM** via bounded live decryption (requiring `resolve_raw_values` permission and an enabled reader identity; one batch unwrap prompt per call — including `queries=[...]` batches; zero plaintext is cached in any index or written to disk, and the cloud collector never sees search terms or plaintext).
 
-- **Live mode (default when unindexed, or with `--live` / `--regex`):** narrows candidate spans by metadata filters and decrypts up to `max_spans` spans in memory, returning bounded snippets.
-- **Ephemeral broker FTS5 index (`gently index`):** builds a RAM-only SQLite FTS5 index inside the unlocked local query watcher (`scripts/collector-local` or `gently export --watch --serve-queries --identity-fd <fd>`, using `Connection::open_in_memory()`, `PRAGMA temp_store = MEMORY`, `PRAGMA secure_delete = ON`, core dumps disabled, hard cap of 25,000 spans / 64 MiB text). Zero bytes are written to disk, access stays gated on the unlocked raw reader + `resolve_raw_values`, and the index is automatically destroyed on stopping the watcher, logout, or crash. Inspect with `gently index --status` or wipe immediately with `gently index --clear`.
+- **Raw content search (`gently search` / MCP `search_content`):** narrows candidate non-hook spans by metadata filters and decrypts up to `max_spans` spans in memory as one batch (or runs `1–20` `queries=[...]` against one decrypt pass), returning bounded snippets.
+- **Local semantic search + age-sealed vector shards (`gently search --semantic` / MCP `search_content(mode="semantic")` / `gently semantic eval`):** embeds queries and full cleaned documents (`clean_semantic_text` strips ANSI and harness wrapper XML tags without truncating prompts or assistant replies on disk, applying only a 60k-char safety ceiling in sealed `GSV2` shards; note `mtplx.retrieval`'s 0.6B checkpoints embed/rerank within their 8,192-token window) via a standalone local MTPLX `0.6B` worker (`./scripts/semantic-local` over an owner-only `0600` Unix socket `~/.gently/semantic.sock`, or loopback `GENTLY_SEMANTIC_URL`). `Qwen3-Embedding-0.6B-4bit-DWQ` scores dense cosine similarity and `Qwen3-Reranker-0.6B-4bit` (`top-20` full-doc rerank with `QUERY_INSTRUCTION` and soft per-trace diversity `<=3` across unfiltered sessions) sets `low_confidence: true` when `max_rerank_prob < 0.5`. Telemetry plumbing (`hook:*`, `PreInvocation`, `PostInvocation`, `PostToolBatch`, `model_request`, `MessageDisplay`, `CwdChanged`, `Notification`, `session`) and trivial `<16`-char fragments are excluded before indexing. `gently semantic index` defaults to `--scope canonical` (`turn:*` + `status=2`, alongside `turns` and non-plumbing `all`), omits `--max-spans` by default for incremental full-history backfill tracked with a 24h closed-turn lookback via `semantic_watermarks` (`gently-store` v4), and seals `<=512`-doc (and `<4 MiB`) `GSV2` `fp16` shards into `state.db` (`gently semantic status|compact|clear|eval`). `gently semantic eval <SUITE_JSON>` evaluates a benchmark suite in one Touch ID prompt and omits plaintext snippets by default (`--include-snippets` to inspect). Initial `gently semantic index` runs with a local reader unwrap up to `25,000` `age` header stanzas in one hardware-reader session while streaming payloads (and assembling >256 KiB chunked raw objects cleanly) and zeroizing keys in `512`-doc chunks (keeping `MAX_BATCH_OBJECTS = 1024` on query paths and zero cross-call key caching). Hybrid queries combine all time-overlapping sealed shards with unindexed canonical turns/errors at or above the watermark in a single Touch ID prompt (`index_new` defaults to `false` in MCP so calls stay read-only unless `index_new=true` is opted in; if an optional unindexed live delta exceeds the query `RawBudget`, a single fallback prompt decrypts sealed shards only). Zero plaintext or unencrypted embeddings ever touch disk or sit in broker RAM.
+- **Direct public span-metadata search (`gently search --metadata` / MCP `search_spans(query=...)`):** queries the collector/D1 `op=search_metadata` endpoint directly across 100% of stored traces without raw decryption or any persistent broker index (default-excluding `hook:*` and lifecycle plumbing). Searchable attributes are restricted to allowlisted public metadata (`name`, `tool_name`, `tool_category`, `cwd`, `harness`, `session_id`, `turn_id`, `status`, `model`, `error_type`, `mcp_server`, `agent_type`, `event`, plus safe close reason enums). When talking to an un-upgraded collector (`QueryNotFound`) or older query watcher (`UnsupportedQueryOperation`), the client automatically falls back to bounded local metadata matching.
+- **Unified harness projection:** Claude Code, Codex, and Antigravity normalize prompts, replies, subagent turns (`gently.agent_id` on inferred subagent turns), and receipt refs consistently — when `capture_raw_values = true`, Antigravity extracts `gently.assistant` from bounded tail reads of its transcript JSONL (`transcriptPath`) and suppresses stale `lastUserInput` on reactive `SYSTEM_MESSAGE` wakeups; all harnesses omit duplicate semantic `.raw_ref` fields already carried on canonical turns or open tool spans.
 
 ### Self-documented workflows
 
@@ -255,7 +241,7 @@ access through `env` is unavailable; full compatibility with every standalone
 
 No filter or a blank filter returns the payload unchanged. Zero emitted values
 become `[]`; one becomes that JSON value; multiple become a JSON array. MCP wraps
-the resulting JSON as pretty-printed text in a `content` block. Filter parse,
+the resulting compact JSON text in a `content` block. Filter parse,
 compile, or execution errors return a tool-call error.
 
 ## Raw values
@@ -267,8 +253,9 @@ separate opt-ins, disabled by default. No public raw-content hashes are emitted.
 Permission and request are separate. The configuration setting
 (`resolve_raw_values`/`GENTLY_RESOLVE_RAW_VALUES`, or the MCP registration's
 `--resolve-raw-values`) is the permission. Every call must also request raw
-values: `raw: 1` on `get_trace`, `get_trace_page`, `get_turn` and `search_spans`,
-or `--raw` on `gently trace` and `gently spans`. Without it nothing is decrypted,
+values: `raw: 1` on `session_overview`, `get_trace`, `get_trace_page`, `get_turn`,
+`list_errors`, `get_span_context`, and `search_spans`, or `--raw` on `gently trace`
+and `gently spans`. Without it nothing is decrypted,
 including on an enabled reader; `span_attr_keys` and `whoami` never decrypt.
 Requesting raw values without permission fails with "not enabled for raw
 resolution" before any query. A whole-trace raw read stops at 8 MiB of assembled

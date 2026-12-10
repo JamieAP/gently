@@ -18,6 +18,7 @@ mod outbox;
 pub mod private_fs;
 mod quarantine;
 mod raw_objects;
+mod semantic_shards;
 mod space;
 mod transcripts;
 
@@ -26,6 +27,10 @@ pub use health::{CaptureHealth, CaptureOutcome, Health};
 pub use open_spans::{OpenSpan, OpenTools};
 pub use quarantine::{QuarantineReason, QuarantineSummary};
 pub use raw_objects::RawObjectStats;
+pub use semantic_shards::{
+    SemanticModelStats, SemanticShardRecord, SemanticShardStats, SemanticWatermark,
+    DEFAULT_PARTIAL_SHARD_MAX_SEALED_BYTES,
+};
 pub use space::{AutoVacuum, StorageStats};
 pub use transcripts::TranscriptCursor;
 
@@ -79,26 +84,107 @@ impl Store {
             private_fs::harden_existing_file(sidecar)?;
         }
         let conn = rusqlite::Connection::open(path)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        let has_legacy_plaintext: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'raw_values')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_legacy_plaintext {
+            return Err(StoreError::IncompatibleSchema);
+        }
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let tables: i64 = conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
             [],
             |r| r.get(0),
         )?;
-        if version != SCHEMA_VERSION && (version != 0 || tables != 0) {
+        let has_raw_objects: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raw_objects')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_v4_tables: bool = conn.query_row(
+            "SELECT count(*) = 15 FROM sqlite_master
+             WHERE type = 'table'
+               AND name IN (
+                 'open_spans', 'outbox', 'counters', 'turn_ordinals', 'quarantine',
+                 'raw_objects', 'raw_object_dependencies', 'capture_health', 'turn_starts',
+                 'transcript_cursors', 'usage_backfill', 'health',
+                 'semantic_shards', 'semantic_shard_spans', 'semantic_watermarks'
+               )",
+            [],
+            |r| r.get(0),
+        )?;
+        let fresh = version == 0 && tables == 0;
+        let migrates_v2_or_v3 = (version == 2 || version == 3) && has_raw_objects;
+        if version != SCHEMA_VERSION && !fresh && !migrates_v2_or_v3 {
             return Err(StoreError::IncompatibleSchema);
         }
-        if version == 0 && tables == 0 {
+        if fresh {
             // Only takes effect before the first table exists. Existing files
             // keep their mode until an explicit `gently state compact`, since
             // converting needs a full VACUUM that must not run on a hook path.
             conn.pragma_update(None, "auto_vacuum", 2)?;
         }
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
+        let journal_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("WAL") {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if !(version == SCHEMA_VERSION && has_v4_tables) {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let tx_legacy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'raw_values')",
+                [],
+                |r| r.get(0),
+            )?;
+            if tx_legacy {
+                return Err(StoreError::IncompatibleSchema);
+            }
+            let tx_ver: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let tx_tables: i64 = tx.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx_raw: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raw_objects')",
+                [],
+                |r| r.get(0),
+            )?;
+            if tx_ver != SCHEMA_VERSION
+                && !(tx_ver == 0 && tx_tables == 0)
+                && !((tx_ver == 2 || tx_ver == 3) && tx_raw)
+            {
+                return Err(StoreError::IncompatibleSchema);
+            }
+            if tx_ver == 3 {
+                // v4 replaces GSV1 truncated/header-prefixed shards with pure full-doc GSV2 shards.
+                let has_spans: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shard_spans')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_spans {
+                    tx.execute("DELETE FROM semantic_shard_spans", [])?;
+                }
+                let has_shards: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shards')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_shards {
+                    tx.execute("DELETE FROM semantic_shards", [])?;
+                }
+            }
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
         for sidecar in &sidecars {
             private_fs::harden_existing_file(sidecar)?;
         }
@@ -152,7 +238,7 @@ impl Store {
     }
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS open_spans (
@@ -240,6 +326,43 @@ CREATE TABLE IF NOT EXISTS health (
   last_ok_unix_nano INTEGER,
   last_error TEXT,
   consecutive_failures INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS semantic_shards (
+  tenant_id TEXT NOT NULL,
+  shard_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  key_epoch INTEGER NOT NULL,
+  span_count INTEGER NOT NULL,
+  min_start_unix_nano INTEGER NOT NULL,
+  max_start_unix_nano INTEGER NOT NULL,
+  sealed_blob BLOB NOT NULL,
+  created_unix_nano INTEGER NOT NULL,
+  updated_unix_nano INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, shard_id)
+);
+CREATE INDEX IF NOT EXISTS semantic_shards_lookup
+  ON semantic_shards (tenant_id, model_id, dim, max_start_unix_nano DESC);
+CREATE TABLE IF NOT EXISTS semantic_shard_spans (
+  tenant_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  span_id TEXT NOT NULL,
+  shard_id TEXT NOT NULL,
+  raw_refs_key TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, model_id, dim, span_id)
+);
+CREATE INDEX IF NOT EXISTS semantic_shard_spans_by_shard
+  ON semantic_shard_spans (tenant_id, shard_id);
+CREATE TABLE IF NOT EXISTS semantic_watermarks (
+  tenant_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  last_indexed_start_unix_nano INTEGER NOT NULL,
+  oldest_indexed_start_unix_nano INTEGER NOT NULL,
+  indexed_docs INTEGER NOT NULL DEFAULT 0,
+  updated_unix_nano INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, model_id, dim)
 );
 "#;
 
@@ -333,6 +456,70 @@ mod tests {
             Store::open(&path).is_err(),
             "a plaintext development schema must not be silently reused"
         );
+    }
+
+    #[test]
+    fn v2_encrypted_store_migrates_in_place_to_v3_and_rejects_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let v2_path = dir.path().join("v2.db");
+        let conn = rusqlite::Connection::open(&v2_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 2;
+             CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, span_json TEXT NOT NULL, created_unix_nano INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE raw_objects (tenant_id TEXT NOT NULL, raw_ref TEXT NOT NULL, object_json TEXT NOT NULL, created_unix_nano INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0, rejected_status INTEGER, rejected_unix_nano INTEGER, PRIMARY KEY (tenant_id, raw_ref));
+             INSERT INTO outbox (span_json, created_unix_nano) VALUES ('{\"ok\":true}', 42);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let migrated = Store::open(&v2_path).unwrap();
+        assert_eq!(migrated.outbox_len().unwrap(), 1);
+        assert_eq!(migrated.semantic_shard_stats("personal").unwrap().shards, 0);
+        let ver: i64 = migrated
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let v1_path = dir.path().join("v1.db");
+        let conn = rusqlite::Connection::open(&v1_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 1; CREATE TABLE outbox (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(matches!(
+            Store::open(&v1_path),
+            Err(StoreError::IncompatibleSchema)
+        ));
+
+        // v3 store migrates cleanly to v4, dropping stale v3 shards while preserving raw_objects.
+        let v3_path = dir.path().join("v3.db");
+        let conn = rusqlite::Connection::open(&v3_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 3;
+             CREATE TABLE raw_objects (tenant_id TEXT NOT NULL, raw_ref TEXT NOT NULL, object_json TEXT NOT NULL, created_unix_nano INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0, rejected_status INTEGER, rejected_unix_nano INTEGER, PRIMARY KEY (tenant_id, raw_ref));
+             CREATE TABLE semantic_shards (tenant_id TEXT NOT NULL, shard_id TEXT NOT NULL, model_id TEXT NOT NULL, dim INTEGER NOT NULL, key_epoch INTEGER NOT NULL, span_count INTEGER NOT NULL, min_start_unix_nano INTEGER NOT NULL, max_start_unix_nano INTEGER NOT NULL, sealed_blob BLOB NOT NULL, created_unix_nano INTEGER NOT NULL, updated_unix_nano INTEGER NOT NULL, PRIMARY KEY (tenant_id, shard_id));
+             CREATE TABLE semantic_shard_spans (tenant_id TEXT NOT NULL, model_id TEXT NOT NULL, dim INTEGER NOT NULL, span_id TEXT NOT NULL, shard_id TEXT NOT NULL, raw_refs_key TEXT NOT NULL, PRIMARY KEY (tenant_id, model_id, dim, span_id));
+             INSERT INTO raw_objects (tenant_id, raw_ref, object_json, created_unix_nano) VALUES ('personal', 'ref1', '{}', 100);
+             INSERT INTO semantic_shards VALUES ('personal', 'old-sh', 'm', 1024, 1, 1, 10, 20, X'00', 10, 20);
+             INSERT INTO semantic_shard_spans VALUES ('personal', 'm', 1024, 'sp1', 'old-sh', 'rk1');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let v4 = Store::open(&v3_path).unwrap();
+        assert_eq!(v4.raw_objects_len().unwrap(), 1);
+        assert_eq!(v4.semantic_shard_stats("personal").unwrap().shards, 0);
+        assert_eq!(
+            v4.semantic_watermark_get("personal", "m", 1024).unwrap(),
+            None
+        );
+        let ver4: i64 = v4
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver4, SCHEMA_VERSION);
     }
 
     #[test]

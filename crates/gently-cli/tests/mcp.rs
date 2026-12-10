@@ -507,6 +507,30 @@ fn mcp_exploration_tools_end_to_end() {
                     spans_json.clone()
                 };
                 serde_json::json!({"rows": rows, "next_cursor": null, "complete": true}).to_string()
+            } else if first.contains("op=search_metadata") {
+                serde_json::json!({
+                    "indexed": true,
+                    "scope": "span_metadata_only",
+                    "source": "collector_metadata",
+                    "query": "run_command",
+                    "match_count": 1,
+                    "matches": [{
+                        "trace_id": "22222222222222222222222222222222",
+                        "session_id": "mcp-sess",
+                        "turn_id": "turn-1",
+                        "span_id": "sp-err",
+                        "harness": "claude-code",
+                        "name": "run_command",
+                        "tool_name": "run_command",
+                        "tool_category": "shell",
+                        "status": "error",
+                        "status_code": 2,
+                        "cwd": "/repo/gently",
+                        "start_iso": "2023-11-14T22:13:20.000Z",
+                        "snippet": "run_command shell /repo/gently claude-code error"
+                    }]
+                })
+                .to_string()
             } else if first.contains("op=spans") {
                 serde_json::json!([spans_json[1]]).to_string()
             } else {
@@ -558,6 +582,36 @@ fn mcp_exploration_tools_end_to_end() {
             "search_content",
             serde_json::json!({"query": "wrangler"}),
         ),
+        (
+            10,
+            "search_spans",
+            serde_json::json!({"query": "run_command"}),
+        ),
+        (
+            11,
+            "search_spans",
+            serde_json::json!({"query": "run_command", "raw": 1}),
+        ),
+        (
+            12,
+            "search_spans",
+            serde_json::json!({"query": "wrangler", "limit": 1}),
+        ),
+        (
+            13,
+            "search_content",
+            serde_json::json!({"query": "wrangler", "shards_only": true}),
+        ),
+        (
+            14,
+            "search_content",
+            serde_json::json!({"query": "wrangler", "mode": "literal", "regex": true}),
+        ),
+        (
+            15,
+            "search_spans",
+            serde_json::json!({"query": "wrangler", "last": "7日"}),
+        ),
     ] {
         input += &format!(
             "{}\n",
@@ -587,7 +641,7 @@ fn mcp_exploration_tools_end_to_end() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(rows.len(), 9); // init + 8 calls
+    assert_eq!(rows.len(), 15); // init + 14 calls
 
     let parse_text = |idx: usize| -> serde_json::Value {
         assert_eq!(
@@ -642,4 +696,73 @@ fn mcp_exploration_tools_end_to_end() {
         .as_str()
         .unwrap()
         .contains("not enabled for raw resolution"));
+
+    // search_spans(query=...) searches public span metadata directly via op=search_metadata
+    let meta_search = parse_text(9);
+    assert_eq!(meta_search["scope"], "span_metadata_only");
+    assert_eq!(meta_search["source"], "collector_metadata");
+    assert_eq!(meta_search["match_count"], 1);
+    assert_eq!(meta_search["matches"][0]["span_id"], "sp-err");
+
+    // search_spans(query=..., raw=1) fails explicitly
+    assert_eq!(rows[10]["result"]["isError"], true);
+    assert!(rows[10]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be combined with raw=1"));
+
+    // search_spans(query=..., limit=1) in live fallback scans window > 1 without starving
+    let limited_meta = parse_text(11);
+    assert_eq!(limited_meta["scope"], "span_metadata_only");
+
+    // search_content rejects semantic flags outside mode='semantic' and contradictory mode/regex
+    assert_eq!(rows[12]["result"]["isError"], true);
+    assert_eq!(rows[13]["result"]["isError"], true);
+
+    // search_content with non-ASCII time bound returns structured error without crashing server
+    assert_eq!(rows[14]["result"]["isError"], true);
+    assert!(rows[14]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("invalid time bound"));
+}
+
+#[test]
+fn search_content_validates_query_and_queries_bounds_and_exclusivity() {
+    let dir = tempfile::tempdir().unwrap();
+    let too_many: Vec<String> = (0..21).map(|i| format!("query-{i}")).collect();
+    let mut input = handshake();
+    for (id, args) in [
+        (2, serde_json::json!({})),
+        (3, serde_json::json!({"query": "one", "queries": ["two"]})),
+        (4, serde_json::json!({"queries": []})),
+        (5, serde_json::json!({"queries": [123]})),
+        (6, serde_json::json!({"queries": too_many})),
+        (7, serde_json::json!({"queries": [], "mode": "literal"})),
+        (8, serde_json::json!({"queries": [123], "mode": "literal"})),
+    ] {
+        input += &format!(
+            "{}\n",
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"search_content","arguments":args}})
+        );
+    }
+    let out = Command::cargo_bin("gently")
+        .unwrap()
+        .arg("mcp")
+        .env("GENTLY_STATE_DIR", dir.path())
+        .env("GENTLY_COLLECTOR_URL", "http://127.0.0.1:9")
+        .env("GENTLY_TOKEN", "t")
+        .write_stdin(input)
+        .assert()
+        .success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 8);
+    for (idx, row) in rows.iter().enumerate().skip(1) {
+        assert_eq!(row["error"]["code"], -32602, "row {idx}: {row}");
+    }
 }

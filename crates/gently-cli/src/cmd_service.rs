@@ -74,7 +74,7 @@ impl Drop for Request {
 }
 
 pub fn run(command: ServiceCommand) -> Result<()> {
-    disable_core_dumps()?;
+    crate::disable_core_dumps()?;
     match command {
         ServiceCommand::Install => install(),
         ServiceCommand::InstallReminder {
@@ -108,7 +108,7 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                     std::env::remove_var("GENTLY_TOKEN");
                     std::env::remove_var("GENTLY_READ_TOKEN");
                     // No descendants inherit the controller's launch environment.
-                    disable_core_dumps()?;
+                    crate::disable_core_dumps()?;
                     rt.block_on(controller(&cfg))
                 }
                 ServiceCommand::Broker => {
@@ -116,7 +116,7 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                         !cfg.read_token.is_empty() && cfg.token.is_empty(),
                         "broker requires only a read credential"
                     );
-                    disable_core_dumps()?;
+                    crate::disable_core_dumps()?;
                     cfg.ensure_state_dir()?;
                     let _lock = lock(&cfg.runtime_dir().join("query.lock"))?;
                     rt.block_on(async {
@@ -133,26 +133,11 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                 }
                 ServiceCommand::Status => rt.block_on(client(&cfg, "status")),
                 ServiceCommand::Unlock => rt.block_on(client(&cfg, "unlock")),
-                ServiceCommand::Lock => {
-                    let _ = crate::search_index::remove_legacy_disk_index(&cfg.state_dir);
-                    rt.block_on(client(&cfg, "lock"))
-                }
+                ServiceCommand::Lock => rt.block_on(client(&cfg, "lock")),
                 _ => unreachable!(),
             }
         }
     }
-}
-
-fn disable_core_dumps() -> Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    ensure!(
-        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } == 0,
-        "cannot disable core dumps"
-    );
-    Ok(())
 }
 
 fn lock(path: &Path) -> Result<std::fs::File> {
@@ -589,6 +574,8 @@ mod tests {
             raw_manifest: None,
             raw_trust: None,
             raw_identity: None,
+            semantic_socket: None,
+            semantic_url: None,
         }
     }
     #[test]

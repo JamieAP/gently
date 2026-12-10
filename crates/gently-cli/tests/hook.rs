@@ -179,7 +179,7 @@ fn raw_capture_encrypts_public_only_and_binds_open_tool_input_to_completed_span(
         if payload.fields.contains_key("gently.tool_input") {
             assert!(payload.bindings["gently.tool_input"].contains(&tool_id));
         }
-        fields.extend(payload.fields);
+        fields.extend(payload.fields.clone());
     }
     assert_eq!(fields["gently.prompt"], "private prompt fixture");
     assert_eq!(
@@ -2050,4 +2050,189 @@ fn status_says_how_to_turn_usage_capture_on() {
         "{off}"
     );
     assert!(status(Some("1")).contains("on (Claude transcripts"));
+}
+
+#[test]
+fn antigravity_transcript_assistant_continuation_and_deduped_receipt_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = enrollment(dir.path());
+    let transcript = dir.path().join("transcript.jsonl");
+    let full_transcript = dir.path().join("transcript_full.jsonl");
+
+    // Write Turn 1 transcript before Turn 1 Stop, then append Turn 2 before Turn 2 hooks.
+    let turn1_compact = [
+        serde_json::json!({"type":"USER_INPUT","step_index":10,"content":"Explain SQLite schema v4"}),
+        serde_json::json!({"type":"PLANNER_RESPONSE","step_index":11,"content":"Truncated","truncated_fields":["content"]}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let full_lines = [
+        serde_json::json!({"type":"PLANNER_RESPONSE","step_index":11,"content":"SQLite schema v4 adds semantic_watermarks cleanly."}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, format!("{turn1_compact}\n")).unwrap();
+    std::fs::write(&full_transcript, format!("{full_lines}\n")).unwrap();
+
+    let tp = transcript.display().to_string();
+    let run_agy = |payload: serde_json::Value| {
+        Command::cargo_bin("gently")
+            .unwrap()
+            .args(["hook", "--harness", "antigravity"])
+            .env("GENTLY_STATE_DIR", dir.path())
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env("GENTLY_CAPTURE_RAW_VALUES", "1")
+            .env("GENTLY_RAW_MANIFEST", dir.path().join("manifest.json"))
+            .env("GENTLY_RAW_TRUST", dir.path().join("trust.json"))
+            .env_remove("GENTLY_RAW_IDENTITY")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .write_stdin(payload.to_string())
+            .assert()
+            .success()
+            .stdout(predicates::str::is_empty());
+    };
+
+    run_agy(
+        serde_json::json!({"hookEventName":"SessionStart","conversationId":"ag-tr","rootConversationId":"ag-tr","cwd":"/workspace/demo","transcriptPath":tp}),
+    );
+    // Turn 1: real USER_INPUT at step 10 -> initialNumSteps = 11 -> keeps prompt
+    run_agy(
+        serde_json::json!({"hookEventName":"PreInvocation","conversationId":"ag-tr","rootConversationId":"ag-tr","invocationNum":0,"initialNumSteps":11,"transcriptPath":tp,"lastUserInput":"Explain SQLite schema v4"}),
+    );
+    run_agy(
+        serde_json::json!({"hookEventName":"PreToolUse","conversationId":"ag-tr","rootConversationId":"ag-tr","stepIdx":11,"toolCall":{"id":"call_1","name":"run_command","args":{"CommandLine":"echo ok"}}}),
+    );
+    run_agy(
+        serde_json::json!({"hookEventName":"PostToolUse","conversationId":"ag-tr","rootConversationId":"ag-tr","stepIdx":11,"error":"","result":"ok","toolCall":{"id":"call_1","name":"run_command","args":{"CommandLine":"echo ok"}}}),
+    );
+    run_agy(
+        serde_json::json!({"hookEventName":"Stop","conversationId":"ag-tr","rootConversationId":"ag-tr","executionNum":0,"terminationReason":"NO_TOOL_CALL","error":"","transcriptPath":tp}),
+    );
+
+    // Append Turn 2 entries (SYSTEM_MESSAGE at step 20 -> continuation wakeup).
+    let turn2_compact = [
+        serde_json::json!({"type":"SYSTEM_MESSAGE","step_index":20,"content":"Background job finished"}),
+        serde_json::json!({"type":"PLANNER_RESPONSE","step_index":21,"content":"Background task status reported cleanly."}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, format!("{turn1_compact}\n{turn2_compact}\n")).unwrap();
+    run_agy(
+        serde_json::json!({"hookEventName":"PreInvocation","conversationId":"ag-tr","rootConversationId":"ag-tr","invocationNum":0,"initialNumSteps":21,"transcriptPath":tp,"lastUserInput":"Explain SQLite schema v4"}),
+    );
+    run_agy(
+        serde_json::json!({"hookEventName":"Stop","conversationId":"ag-tr","rootConversationId":"ag-tr","executionNum":0,"terminationReason":"NO_TOOL_CALL","error":"","transcriptPath":tp}),
+    );
+
+    let spans = queued_spans(dir.path());
+    let turn1_close = spans
+        .iter()
+        .rfind(|s| s["name"] == "turn:1" && span_attr(s, "gently.event") == Some("Stop"))
+        .unwrap();
+    assert_eq!(span_attr(turn1_close, "gently.prompt.bytes"), Some("24"));
+    assert!(span_attr(turn1_close, "gently.prompt.raw_ref").is_some());
+    assert!(span_attr(turn1_close, "gently.assistant.bytes").is_some());
+    let t1_assistant_ref = span_attr(turn1_close, "gently.assistant.raw_ref").unwrap();
+
+    // Continuation turn 2 suppresses stale lastUserInput while capturing wakeup reply.
+    let turn2_close = spans
+        .iter()
+        .rfind(|s| s["name"] == "turn:2" && span_attr(s, "gently.event") == Some("Stop"))
+        .unwrap();
+    assert_eq!(
+        span_attr(turn2_close, "gently.turn_trigger"),
+        Some("continuation")
+    );
+    assert_eq!(span_attr(turn2_close, "gently.prompt.bytes"), None);
+    assert_eq!(span_attr(turn2_close, "gently.prompt.raw_ref"), None);
+    assert!(span_attr(turn2_close, "gently.assistant.raw_ref").is_some());
+
+    // Canonical receipts keep hook_payload.raw_ref without duplicating semantic raw_refs.
+    for receipt_name in [
+        "hook:PreInvocation",
+        "hook:PreToolUse",
+        "hook:PostToolUse",
+        "hook:Stop",
+    ] {
+        let receipt = spans.iter().find(|s| s["name"] == receipt_name).unwrap();
+        assert!(
+            span_attr(receipt, "gently.hook_payload.raw_ref").is_some(),
+            "{receipt_name} missing hook_payload.raw_ref"
+        );
+        for dup_key in [
+            "gently.prompt.raw_ref",
+            "gently.assistant.raw_ref",
+            "gently.tool_input.raw_ref",
+            "gently.tool_response.raw_ref",
+        ] {
+            assert_eq!(
+                span_attr(receipt, dup_key),
+                None,
+                "{receipt_name} duplicated {dup_key}"
+            );
+        }
+    }
+
+    // Decrypt turn:1 assistant raw object and verify full untruncated content.
+    let db = rusqlite::Connection::open(runtime(dir.path()).join("state.db")).unwrap();
+    let obj_json: String = db
+        .query_row(
+            "SELECT object_json FROM raw_objects WHERE tenant_id='personal' AND raw_ref=?1",
+            [t1_assistant_ref],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let obj: gently_raw::RawObject = serde_json::from_str(&obj_json).unwrap();
+    let opened = gently_raw::open(
+        &obj,
+        &obj.context,
+        &ReaderIdentities::from_native(vec![identity]),
+    )
+    .unwrap();
+    assert_eq!(
+        opened.fields["gently.assistant"],
+        "SQLite schema v4 adds semantic_watermarks cleanly."
+    );
+
+    // Metadata-only mode (GENTLY_CAPTURE_RAW_VALUES=0) MUST NOT read Antigravity transcripts.
+    let meta_dir = tempfile::tempdir().unwrap();
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["hook", "--harness", "antigravity"])
+        .env("GENTLY_STATE_DIR", meta_dir.path())
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env("GENTLY_CAPTURE_RAW_VALUES", "0")
+        .env_remove("GENTLY_TOKEN")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .write_stdin(
+            serde_json::json!({
+                "hookEventName": "Stop",
+                "conversationId": "ag-meta-only",
+                "rootConversationId": "ag-meta-only",
+                "executionNum": 0,
+                "terminationReason": "NO_TOOL_CALL",
+                "error": "",
+                "transcriptPath": tp,
+            })
+            .to_string(),
+        )
+        .assert()
+        .success()
+        .stdout(predicates::str::is_empty());
+    let meta_spans = queued_spans(meta_dir.path());
+    let stop_turn = meta_spans
+        .iter()
+        .find(|s| s["name"] == "turn:0")
+        .expect("turn:0 close span");
+    assert_eq!(span_attr(stop_turn, "gently.assistant.bytes"), None);
+    assert_eq!(span_attr(stop_turn, "gently.assistant.raw_ref"), None);
 }

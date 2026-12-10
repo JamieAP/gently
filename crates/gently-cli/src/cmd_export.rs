@@ -46,6 +46,9 @@ fn run_mode(
 ) -> Result<()> {
     #[cfg(not(unix))]
     anyhow::ensure!(!serve_queries, "local query sockets require Unix");
+    #[cfg(unix)]
+    let claimed_identity_file = identity_fd.map(claim_identity_fd).transpose()?;
+    let _ = crate::disable_core_dumps();
     let cfg = Config::load()?;
     cfg.ensure_state_dir()?;
     crate::logging::init_file_log(&cfg.runtime_dir().join("export.log"));
@@ -58,10 +61,16 @@ fn run_mode(
         identity_fd.is_none() || serve_queries,
         "--identity-fd requires --watch --serve-queries"
     );
-    let raw_identities = identity_fd
-        .map(load_identities_from_fd)
+    #[cfg(unix)]
+    let raw_identities = claimed_identity_file
+        .map(load_identities_from_claimed_file)
         .transpose()?
         .map(std::sync::Arc::new);
+    #[cfg(not(unix))]
+    let raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>> = {
+        let _ = identity_fd;
+        None
+    };
 
     let lock_path = cfg.runtime_dir().join("export.lock");
     let lock = gently_store::private_fs::open_private_file(&lock_path, false)
@@ -143,7 +152,7 @@ fn run_mode(
                 cfg.export_batch,
                 raw_sync.as_ref(),
                 interval,
-                tokio::signal::ctrl_c(),
+                wait_for_shutdown_signal(),
             );
             #[cfg(unix)]
             if let Some(broker) = broker {
@@ -276,17 +285,53 @@ fn now_nanos() -> u64 {
         .unwrap_or(0)
 }
 
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
+
 #[cfg(unix)]
-fn load_identities_from_fd(fd: i32) -> Result<gently_raw::ReaderIdentities> {
+fn claim_identity_fd(fd: i32) -> Result<std::fs::File> {
     use std::os::fd::FromRawFd;
-    let duplicate = unsafe { libc::dup(fd) };
     anyhow::ensure!(
-        duplicate >= 0,
-        "cannot duplicate inherited reader identity descriptor"
+        fd >= 3,
+        "inherited reader identity descriptor must be private"
     );
-    // The duplicate is owned here; the supervisor's original descriptor stays
-    // open and the encrypted identity is consumed only in this process.
-    let file = unsafe { std::fs::File::from_raw_fd(duplicate) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    anyhow::ensure!(
+        flags >= 0,
+        "inherited reader identity descriptor is invalid"
+    );
+    let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    anyhow::ensure!(
+        unsafe { libc::fstat(fd, &mut stat) } == 0,
+        "cannot inspect inherited reader identity descriptor"
+    );
+    let mode = stat.st_mode & libc::S_IFMT;
+    anyhow::ensure!(
+        (mode == libc::S_IFREG || mode == libc::S_IFIFO)
+            && stat.st_uid == unsafe { libc::geteuid() },
+        "inherited reader identity descriptor must be an owned file or pipe"
+    );
+    // Take ownership directly before logging/config opens new descriptors so fd
+    // cannot collide and is closed cleanly right after reading.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn load_identities_from_claimed_file(file: std::fs::File) -> Result<gently_raw::ReaderIdentities> {
     gently_raw::load_identities_from_reader(file)
         .map_err(|_| anyhow::anyhow!("cannot unlock inherited reader identity"))
 }

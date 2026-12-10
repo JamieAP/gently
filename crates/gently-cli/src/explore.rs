@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 const MAX_SNIPPET_CHARS: usize = 240;
@@ -39,6 +40,47 @@ pub enum ExploreError {
     InvalidRegex,
     #[error("query must not be empty")]
     EmptyQuery,
+    #[error("query searches public span metadata only and cannot be combined with raw=1; use search_content to search decrypted content")]
+    MetadataQueryWithRaw,
+    #[error("invalid tool_category: expected one of shell, file_read, file_write, search, subagent, web, mcp")]
+    InvalidToolCategory,
+    #[error("invalid status: expected 0/unset, 1/ok, or 2/error")]
+    InvalidStatus,
+}
+
+pub(crate) fn is_telemetry_plumbing(name: &str) -> bool {
+    name.starts_with("hook:")
+        || matches!(
+            name,
+            "PreInvocation"
+                | "PostInvocation"
+                | "PostToolBatch"
+                | "model_request"
+                | "MessageDisplay"
+                | "CwdChanged"
+                | "Notification"
+        )
+}
+
+pub(crate) fn normalize_status_filter(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "unset" => "0",
+        "1" | "ok" => "1",
+        "2" | "error" => "2",
+        _ => anyhow::bail!(ExploreError::InvalidStatus),
+    };
+    Ok(Some(normalized.to_string()))
+}
+
+pub(crate) fn zeroize_rows(rows: &mut [SpanRow]) {
+    for row in rows {
+        if let Some(blob) = row.attrs_json.as_mut() {
+            blob.zeroize();
+        }
+    }
 }
 
 pub fn now_unix_nanos() -> u128 {
@@ -89,10 +131,13 @@ pub fn parse_time_bound(raw: &str, is_until: bool, now_nanos: u128) -> Result<St
 
 pub fn parse_relative_window(raw: &str, now_nanos: u128) -> Result<String> {
     let trimmed = raw.trim();
-    if trimmed.len() < 2 {
+    if !trimmed.is_ascii() || trimmed.len() < 2 {
         return Err(ExploreError::InvalidTimeBound.into());
     }
     let (num, unit) = trimmed.split_at(trimmed.len() - 1);
+    if !num.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ExploreError::InvalidTimeBound.into());
+    }
     let count: u128 = num
         .parse()
         .ok()
@@ -121,7 +166,13 @@ fn parse_iso8601_nanos(raw: &str, is_until: bool) -> Result<String> {
     else {
         return Err(ExploreError::InvalidTimeBound.into());
     };
-    if y.len() != 4 || m.len() != 2 || d.len() != 2 {
+    if y.len() != 4
+        || m.len() != 2
+        || d.len() != 2
+        || !y.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+        || !d.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(ExploreError::InvalidTimeBound.into());
     }
     let year: i64 = y.parse().map_err(|_| ExploreError::InvalidTimeBound)?;
@@ -159,16 +210,18 @@ fn parse_iso8601_nanos(raw: &str, is_until: bool) -> Result<String> {
     let mut tparts = hms.split(':');
     let hour: u32 = tparts
         .next()
-        .filter(|s| s.len() == 2)
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse().ok())
         .ok_or(ExploreError::InvalidTimeBound)?;
     let minute: u32 = tparts
         .next()
-        .filter(|s| s.len() == 2)
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse().ok())
         .ok_or(ExploreError::InvalidTimeBound)?;
     let second: u32 = match tparts.next() {
-        Some(s) if s.len() == 2 => s.parse().map_err(|_| ExploreError::InvalidTimeBound)?,
+        Some(s) if s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().map_err(|_| ExploreError::InvalidTimeBound)?
+        }
         None => 0,
         _ => return Err(ExploreError::InvalidTimeBound.into()),
     };
@@ -191,16 +244,19 @@ fn split_timezone(raw: &str) -> Result<(&str, i64)> {
     if let Some(clock) = raw.strip_suffix(['Z', 'z']) {
         return Ok((clock, 0));
     }
-    if raw.len() >= 6 {
+    if raw.is_ascii() && raw.len() >= 6 {
         let sign_pos = raw.len() - 6;
         let sign = raw.as_bytes()[sign_pos];
         if (sign == b'+' || sign == b'-') && raw.as_bytes()[sign_pos + 3] == b':' {
-            let hh: i64 = raw[sign_pos + 1..sign_pos + 3]
-                .parse()
-                .map_err(|_| ExploreError::InvalidTimeBound)?;
-            let mm: i64 = raw[sign_pos + 4..sign_pos + 6]
-                .parse()
-                .map_err(|_| ExploreError::InvalidTimeBound)?;
+            let hh_str = &raw[sign_pos + 1..sign_pos + 3];
+            let mm_str = &raw[sign_pos + 4..sign_pos + 6];
+            if !hh_str.bytes().all(|b| b.is_ascii_digit())
+                || !mm_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(ExploreError::InvalidTimeBound.into());
+            }
+            let hh: i64 = hh_str.parse().map_err(|_| ExploreError::InvalidTimeBound)?;
+            let mm: i64 = mm_str.parse().map_err(|_| ExploreError::InvalidTimeBound)?;
             if hh > 23 || mm > 59 {
                 return Err(ExploreError::InvalidTimeBound.into());
             }
@@ -657,6 +713,7 @@ pub async fn session_overview(
     trace_id: &str,
     raw: RawMode,
 ) -> Result<Value> {
+    client.check_raw(raw)?;
     let turns = client
         .turns(
             trace_id,
@@ -676,24 +733,21 @@ pub async fn session_overview(
     // Assemble the full trace in metadata-only mode so large sessions (thousands
     // of spans with big tool outputs) never hit the 8 MiB raw budget.
     let rows = client.trace(trace_id, RawMode::Metadata).await?;
-    // When raw=1 is requested, selectively resolve only prompt/turn/stop spans
-    // so prompt and response previews work even on large sessions.
-    let raw_preview_rows = if raw == RawMode::Resolve {
+    // When raw=1 is requested, query only canonical turn/Stop spans so
+    // hook_payload blobs on hook receipts do not waste RawBudget or limit=200.
+    let mut raw_preview_rows = if raw == RawMode::Resolve {
         client
             .spans(
                 &SpanFilters {
                     trace_id: Some(trace_id.to_string()),
-                    name: Some(
-                        "turn:*,hook:UserPromptSubmit,hook:PreInvocation,hook:Stop,Stop".into(),
-                    ),
+                    name: Some("turn:*,Stop".into()),
                     limit: Some(200),
                     order: Some("start_asc".into()),
                     ..Default::default()
                 },
                 RawMode::Resolve,
             )
-            .await
-            .unwrap_or_default()
+            .await?
     } else {
         Vec::new()
     };
@@ -730,6 +784,7 @@ pub async fn session_overview(
             }
         }
     }
+    zeroize_rows(&mut raw_preview_rows);
 
     for row in &rows {
         if session_id.is_none() {
@@ -922,7 +977,7 @@ pub async fn list_errors(
     if filters.limit.is_none() {
         filters.limit = Some(50);
     }
-    let rows = client.spans(&filters, raw).await?;
+    let mut rows = client.spans(&filters, raw).await?;
     let items: Vec<Value> = rows
         .iter()
         .map(|row| {
@@ -956,6 +1011,9 @@ pub async fn list_errors(
             obj
         })
         .collect();
+    if raw == RawMode::Resolve {
+        zeroize_rows(&mut rows);
+    }
     Ok(json!({
         "count": items.len(),
         "errors": items,
@@ -969,7 +1027,8 @@ pub async fn get_span_context(
     window: usize,
     raw: RawMode,
 ) -> Result<Value> {
-    let rows = client.trace(trace_id, raw).await?;
+    client.check_raw(raw)?;
+    let rows = client.trace(trace_id, RawMode::Metadata).await?;
     let idx = rows
         .iter()
         .position(|r| r.span_id == span_id)
@@ -999,14 +1058,23 @@ pub async fn get_span_context(
 
     let start = idx.saturating_sub(window);
     let end = (idx + window + 1).min(rows.len());
-    let before: Vec<Value> = rows[start..idx].iter().map(compact_span).collect();
-    let after: Vec<Value> = rows[idx + 1..end].iter().map(compact_span).collect();
+    let mut slice = rows[start..end].to_vec();
+    if raw == RawMode::Resolve {
+        client.resolve_rows(&mut slice, raw).await?;
+    }
+    let rel_idx = idx - start;
+    let before: Vec<Value> = slice[..rel_idx].iter().map(compact_span).collect();
+    let span = compact_span(&slice[rel_idx]);
+    let after: Vec<Value> = slice[rel_idx + 1..].iter().map(compact_span).collect();
+    if raw == RawMode::Resolve {
+        zeroize_rows(&mut slice);
+    }
 
     Ok(json!({
         "trace_id": trace_id,
         "ancestors": ancestors,
         "before": before,
-        "span": compact_span(&rows[idx]),
+        "span": span,
         "after": after,
     }))
 }
@@ -1081,13 +1149,30 @@ pub async fn files_touched(
     trace_id: &str,
     turn_id: Option<&str>,
 ) -> Result<Value> {
+    client.check_raw(RawMode::Resolve)?;
     let rows = match turn_id {
-        Some(tid) => client.turn(trace_id, tid, RawMode::Resolve).await?,
-        None => client.trace(trace_id, RawMode::Resolve).await?,
+        Some(tid) => client.turn(trace_id, tid, RawMode::Metadata).await?,
+        None => client.trace(trace_id, RawMode::Metadata).await?,
     };
+    let mut tool_rows = Vec::new();
+    for row in rows {
+        if row.tool_name.is_some()
+            && !crate::local_raw::row_references_for_fields(&row, Some(&["gently.tool_input"]))?
+                .is_empty()
+        {
+            tool_rows.push(row);
+        }
+    }
+    client
+        .resolve_rows_for_fields(
+            &mut tool_rows,
+            RawMode::Resolve,
+            Some(&["gently.tool_input"]),
+        )
+        .await?;
     let mut by_path: BTreeMap<String, (BTreeSet<&'static str>, BTreeSet<String>, u64)> =
         BTreeMap::new();
-    for row in &rows {
+    for row in &tool_rows {
         for (path, action, tool) in extract_span_files(row) {
             let entry = by_path.entry(path).or_default();
             entry.0.insert(action);
@@ -1095,6 +1180,7 @@ pub async fn files_touched(
             entry.2 += 1;
         }
     }
+    zeroize_rows(&mut tool_rows);
     let files: Vec<Value> = by_path
         .into_iter()
         .map(|(path, (actions, tools, count))| {
@@ -1215,10 +1301,7 @@ pub struct ContentSearchRequest {
 }
 
 enum Matcher {
-    Literal {
-        needle: String,
-        case_sensitive: bool,
-    },
+    LiteralCaseSensitive(String),
     Regex(Regex),
 }
 
@@ -1236,15 +1319,15 @@ impl Matcher {
                 .build()
                 .map_err(|_| ExploreError::InvalidRegex)?;
             Ok(Self::Regex(re))
+        } else if case_sensitive {
+            Ok(Self::LiteralCaseSensitive(q.to_string()))
         } else {
-            Ok(Self::Literal {
-                needle: if case_sensitive {
-                    q.to_string()
-                } else {
-                    q.to_lowercase()
-                },
-                case_sensitive,
-            })
+            let re = RegexBuilder::new(&regex::escape(q))
+                .case_insensitive(true)
+                .size_limit(2 * 1024 * 1024)
+                .build()
+                .map_err(|_| ExploreError::InvalidRegex)?;
+            Ok(Self::Regex(re))
         }
     }
 
@@ -1254,35 +1337,50 @@ impl Matcher {
                 let m = re.find(haystack)?;
                 (m.start(), m.end())
             }
-            Self::Literal {
-                needle,
-                case_sensitive: true,
-            } => {
+            Self::LiteralCaseSensitive(needle) => {
                 let pos = haystack.find(needle.as_str())?;
                 (pos, pos + needle.len())
-            }
-            Self::Literal {
-                needle,
-                case_sensitive: false,
-            } => {
-                let lower = haystack.to_lowercase();
-                let pos = lower.find(needle.as_str())?;
-                // Map back safely using char offset (handles Unicode case expansion).
-                let char_start = lower[..pos].chars().count();
-                let char_len = needle.chars().count();
-                let start = haystack
-                    .char_indices()
-                    .nth(char_start)
-                    .map_or(0, |(i, _)| i);
-                let end = haystack
-                    .char_indices()
-                    .nth(char_start + char_len)
-                    .map_or(haystack.len(), |(i, _)| i);
-                (start, end)
             }
         };
         Some(extract_centered_snippet(haystack, start_byte, end_byte))
     }
+}
+
+fn sanitize_snippet_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c == '\n' || c == '\r' || c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn extract_centered_snippet(text: &str, start_byte: usize, end_byte: usize) -> String {
@@ -1310,33 +1408,23 @@ fn extract_centered_snippet(text: &str, start_byte: usize, end_byte: usize) -> S
     if take_after < suffix_chars.len() {
         snippet.push('…');
     }
-    snippet
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\r' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    sanitize_snippet_controls(&snippet)
 }
 
-/// Bounded local decrypt-and-grep over matching spans (raw values stay encrypted on the collector).
-pub async fn search_content_live(
+pub(crate) async fn collect_candidate_spans(
     client: &QueryClient,
     req: &ContentSearchRequest,
-) -> Result<Value> {
-    client.check_raw(RawMode::Resolve)?;
-    let matcher = Matcher::build(&req.query, req.regex, req.case_sensitive)?;
-    let max_spans = req.max_spans.clamp(1, MAX_SEARCH_SPANS);
-
-    // When cwd is specified without trace_id, resolve matching traces first.
+    max_spans: u32,
+) -> Result<Vec<SpanRow>> {
+    // Always gather metadata rows first so multi-trace queries can batch raw
+    // decryption into a single reader prompt instead of one per trace.
+    let cwd_filter = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mut candidate_rows = Vec::new();
-    if let Some(cwd) = req.cwd.as_deref().filter(|_| req.trace_id.is_none()) {
+    if let Some(cwd) = cwd_filter.filter(|_| req.trace_id.is_none()) {
         let matching_traces = client
             .traces(&TraceFilters {
                 cwd: Some(cwd.to_string()),
+                session_id: req.session_id.clone(),
                 harness: req.harness.clone(),
                 since: req.since.clone(),
                 until: req.until.clone(),
@@ -1354,6 +1442,7 @@ pub async fn search_content_live(
                 .spans(
                     &SpanFilters {
                         trace_id: Some(t.trace_id),
+                        session_id: req.session_id.clone(),
                         harness: req.harness.clone(),
                         tool_name: req.tool_name.clone(),
                         tool_category: req.tool_category.clone(),
@@ -1364,7 +1453,7 @@ pub async fn search_content_live(
                         order: Some("start_desc".into()),
                         ..Default::default()
                     },
-                    RawMode::Resolve,
+                    RawMode::Metadata,
                 )
                 .await?;
             remaining = remaining.saturating_sub(rows.len() as u32);
@@ -1386,15 +1475,98 @@ pub async fn search_content_live(
                     order: Some("start_desc".into()),
                     ..Default::default()
                 },
-                RawMode::Resolve,
+                RawMode::Metadata,
             )
             .await?;
+        if let Some(cwd_sub) = cwd_filter {
+            let needle = cwd_sub.to_ascii_lowercase();
+            candidate_rows.retain(|row| {
+                row.resource_attr("gently.cwd")
+                    .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+            });
+        }
     }
+    candidate_rows.retain(|row| !is_telemetry_plumbing(&row.name));
+    Ok(candidate_rows)
+}
 
-    let mut matches = Vec::new();
+/// Bounded local decrypt-and-grep over matching spans (raw values stay encrypted on the collector).
+pub async fn search_content_live(
+    client: &QueryClient,
+    req: &ContentSearchRequest,
+) -> Result<Value> {
+    client.check_raw(RawMode::Resolve)?;
+    let matcher = Matcher::build(&req.query, req.regex, req.case_sensitive)?;
+    let limit = req.limit.clamp(1, 100);
+    let max_spans = req.max_spans.clamp(1, MAX_SEARCH_SPANS);
+    let mut candidate_rows = collect_candidate_spans(client, req, max_spans).await?;
+    client
+        .resolve_rows(&mut candidate_rows, RawMode::Resolve)
+        .await?;
+
     let scanned = candidate_rows.len();
-    for row in &candidate_rows {
-        if matches.len() >= req.limit {
+    let matches = scan_resolved_rows(&candidate_rows, &matcher, limit);
+    zeroize_rows(&mut candidate_rows);
+
+    Ok(json!({
+        "mode": if req.regex { "regex" } else { "literal" },
+        "source": "live",
+        "query": req.query,
+        "spans_scanned": scanned,
+        "match_count": matches.len(),
+        "matches": matches,
+    }))
+}
+
+/// Search multiple literal/regex queries against one shared batch decrypt in RAM.
+pub async fn search_content_live_batch(
+    client: &QueryClient,
+    req: &ContentSearchRequest,
+    queries: &[String],
+) -> Result<Value> {
+    client.check_raw(RawMode::Resolve)?;
+    let mut matchers = Vec::with_capacity(queries.len());
+    for q in queries {
+        let trimmed = validate_search_query(q)?;
+        matchers.push((
+            trimmed.clone(),
+            Matcher::build(&trimmed, req.regex, req.case_sensitive)?,
+        ));
+    }
+    let limit = req.limit.clamp(1, 100);
+    let max_spans = req.max_spans.clamp(1, MAX_SEARCH_SPANS);
+    let mut candidate_rows = collect_candidate_spans(client, req, max_spans).await?;
+    client
+        .resolve_rows(&mut candidate_rows, RawMode::Resolve)
+        .await?;
+
+    let scanned = candidate_rows.len();
+    let results: Vec<Value> = matchers
+        .iter()
+        .map(|(q, matcher)| {
+            let matches = scan_resolved_rows(&candidate_rows, matcher, limit);
+            json!({
+                "query": q,
+                "match_count": matches.len(),
+                "matches": matches,
+            })
+        })
+        .collect();
+    zeroize_rows(&mut candidate_rows);
+
+    Ok(json!({
+        "mode": if req.regex { "regex" } else { "literal" },
+        "source": "live",
+        "spans_scanned": scanned,
+        "query_count": results.len(),
+        "results": results,
+    }))
+}
+
+fn scan_resolved_rows(candidate_rows: &[SpanRow], matcher: &Matcher, limit: usize) -> Vec<Value> {
+    let mut matches = Vec::new();
+    for row in candidate_rows {
+        if matches.len() >= limit {
             break;
         }
         let attrs = decode_otlp_kv(row.attrs_json.as_deref());
@@ -1421,48 +1593,140 @@ pub async fn search_content_live(
             }
         }
     }
-
-    Ok(json!({
-        "source": "live",
-        "query": req.query,
-        "spans_scanned": scanned,
-        "match_count": matches.len(),
-        "matches": matches,
-    }))
+    matches
 }
 
 fn compare_nanos(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
-/// Extract searchable plaintext fields from a resolved span for local FTS5 indexing.
-pub fn extract_searchable_text(row: &SpanRow) -> String {
+/// Extract allowlisted public span metadata for direct metadata search.
+/// Never reads prohibited raw fields or file paths.
+pub fn extract_public_span_metadata(row: &SpanRow, fallback_cwd: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    let mut push_nonempty = |val: &str| {
+        if !val.is_empty() {
+            parts.push(val.to_string());
+        }
+    };
+    push_nonempty(&row.name);
+    if let Some(tool) = &row.tool_name {
+        push_nonempty(tool);
+        push_nonempty(tool_category(tool));
+    }
+    if let Some(cwd) = row.resource_attr("gently.cwd").as_deref().or(fallback_cwd) {
+        push_nonempty(cwd);
+    }
+    if let Some(harness) = &row.harness {
+        push_nonempty(harness);
+    }
+    if let Some(session_id) = &row.session_id {
+        push_nonempty(session_id);
+    }
+    if let Some(turn_id) = &row.turn_id {
+        push_nonempty(turn_id);
+    }
+    push_nonempty(status_label(row.status));
+
     let attrs = decode_otlp_kv(row.attrs_json.as_deref());
-    let mut chunks = Vec::new();
     for key in [
-        "gently.prompt",
-        "gently.assistant",
-        "gently.assistant_message",
-        "gently.response",
-        "gently.tool_input",
-        "gently.tool_response",
-        "gently.tool_output",
-        "gently.tool_error",
-        "gently.error",
-        "gently.error_details",
-        "gently.reason",
-        "gently.compact_summary",
         "gently.model",
+        "gently.error_type",
+        "gently.mcp_server",
+        "gently.agent_type",
+        "gently.agent_id",
+        "gently.event",
+        "gently.termination_reason",
+        "gently.turn_trigger",
+        "gently.source",
+        "gently.trigger",
+        "gently.permission_mode",
+        "gently.settled_by",
+        "gently.effort",
     ] {
         if let Some(s) = attrs
             .get(key)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            chunks.push(s.to_string());
+            parts.push(s.to_string());
         }
     }
-    chunks.join("\n")
+    if let Some(reason) = attrs.get("gently.reason").and_then(Value::as_str) {
+        if matches!(
+            reason,
+            "clear"
+                | "logout"
+                | "prompt_input_exit"
+                | "bypass_permissions_disabled"
+                | "other"
+                | "exit"
+                | "shutdown"
+        ) {
+            parts.push(reason.to_string());
+        }
+    }
+    parts.join("\n")
+}
+
+/// Match already-fetched metadata rows locally against public span metadata only.
+pub fn search_span_metadata_live(
+    rows: &[SpanRow],
+    query: &str,
+    regex: bool,
+    case_sensitive: bool,
+    limit: usize,
+) -> Result<Value> {
+    let matcher = Matcher::build(query, regex, case_sensitive)?;
+    let mut matches = Vec::new();
+    for row in rows {
+        for blob in [row.attrs_json.as_deref(), row.resource_json.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            crate::query_client::validate_public_attributes(blob)?;
+        }
+        if matches.len() >= limit.clamp(1, 100) {
+            break;
+        }
+        let haystack = extract_public_span_metadata(row, None);
+        if let Some(snippet) = matcher.find_snippet(&haystack) {
+            matches.push(json!({
+                "trace_id": row.trace_id,
+                "session_id": row.session_id,
+                "turn_id": row.turn_id,
+                "span_id": row.span_id,
+                "harness": row.harness,
+                "name": row.name,
+                "tool_name": row.tool_name,
+                "tool_category": row.tool_name.as_deref().map(tool_category),
+                "status": status_label(row.status),
+                "status_code": row.status,
+                "cwd": row.resource_attr("gently.cwd"),
+                "start_iso": format_iso_utc(&row.start_unix_nano),
+                "snippet": snippet,
+            }));
+        }
+    }
+    Ok(json!({
+        "indexed": false,
+        "scope": "span_metadata_only",
+        "source": "live_span_metadata",
+        "query": query,
+        "spans_scanned": rows.len(),
+        "match_count": matches.len(),
+        "matches": matches,
+    }))
+}
+
+/// Bounded live search over public span metadata (no raw decryption key needed).
+pub async fn search_span_metadata_for_request(
+    client: &QueryClient,
+    req: &ContentSearchRequest,
+) -> Result<Value> {
+    let max_spans = req.max_spans.clamp(1, MAX_SEARCH_SPANS);
+    let rows = collect_candidate_spans(client, req, max_spans).await?;
+    search_span_metadata_live(&rows, &req.query, req.regex, req.case_sensitive, req.limit)
 }
 
 /// Ensure a tool_category string is valid before sending it onward.
@@ -1486,7 +1750,7 @@ pub fn validate_tool_category(raw: &str) -> Result<()> {
             && items
                 .iter()
                 .all(|c| ALLOWED.contains(&c.to_ascii_lowercase().as_str())),
-        "invalid tool_category"
+        ExploreError::InvalidToolCategory
     );
     Ok(())
 }
@@ -1603,5 +1867,302 @@ mod tests {
             .find_snippet("Fixed RUSTSEC-2026-0620 cleanly")
             .unwrap()
             .contains("RUSTSEC-2026-0620"));
+    }
+
+    #[tokio::test]
+    async fn explore_raw_helpers_minimize_decryption_scope_and_batch_cwd_search() {
+        use gently_raw::{Manifest, OwnerKey, RawContext, Recipient, TrustPin, VerifiedManifest};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = gently_raw::generate_device_identity();
+        let id_path = dir.path().join("reader.age");
+        std::fs::write(
+            &id_path,
+            age::secrecy::ExposeSecret::expose_secret(&identity.to_string()),
+        )
+        .unwrap();
+
+        let owner = OwnerKey::generate();
+        let manifest = Manifest {
+            version: 1,
+            tenant_id: "personal".into(),
+            key_epoch: 1,
+            expires_unix_secs: 4_102_444_800,
+            readers: vec![Recipient {
+                device_id: "reader".into(),
+                key_id: "k1".into(),
+                recipient: identity.to_public().to_string(),
+            }],
+        };
+        let pin = TrustPin {
+            tenant_id: "personal".into(),
+            owner_verify_key_b64: owner.verification_key_b64(),
+            min_epoch: 1,
+            manifest_digest: gently_raw::manifest_digest(&manifest).unwrap(),
+        };
+        let verified =
+            VerifiedManifest::verify(&gently_raw::sign_manifest(manifest, &owner).unwrap(), &pin)
+                .unwrap();
+
+        let seal_for = |raw_ref: &str, sess: &str, field: &str, val: &str, span_id: &str| {
+            serde_json::to_string(
+                &gently_raw::seal(
+                    &verified,
+                    RawContext {
+                        tenant_id: "personal".into(),
+                        device_id: "writer".into(),
+                        key_epoch: 1,
+                        raw_ref: raw_ref.into(),
+                        session_id: sess.into(),
+                        harness: "codex".into(),
+                        event: "PostToolUse".into(),
+                    },
+                    BTreeMap::from([(field.into(), val.into())]),
+                    BTreeMap::from([(field.into(), vec![span_id.into()])]),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let r_prompt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let r_in = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let r_out = "cccccccccccccccccccccccccccccccc";
+        let r_t2 = "dddddddddddddddddddddddddddddddd";
+        let mut raw_map = std::collections::HashMap::new();
+        raw_map.insert(
+            r_prompt,
+            seal_for(r_prompt, "s1", "gently.prompt", "needle prompt", "sp-p"),
+        );
+        raw_map.insert(
+            r_in,
+            seal_for(
+                r_in,
+                "s1",
+                "gently.tool_input",
+                r#"{"file_path":"/repo/a.rs"}"#,
+                "sp-tool",
+            ),
+        );
+        raw_map.insert(
+            r_out,
+            seal_for(
+                r_out,
+                "s1",
+                "gently.tool_response",
+                "ignored resp",
+                "sp-tool",
+            ),
+        );
+        raw_map.insert(
+            r_t2,
+            seal_for(r_t2, "s2", "gently.prompt", "second trace needle", "sp-2"),
+        );
+
+        let res_json = json!([
+            {"key":"gently.tenant_id","value":{"stringValue":"personal"}},
+            {"key":"gently.device_id","value":{"stringValue":"writer"}},
+            {"key":"gently.cwd","value":{"stringValue":"/repo/gently"}}
+        ])
+        .to_string();
+        let trace1_rows = json!({
+            "rows": [
+                {
+                    "span_id": "sp-p", "trace_id": "tr-1", "parent_span_id": null, "name": "turn:1",
+                    "kind": 1, "start_unix_nano": "100", "end_unix_nano": "200", "status": 1,
+                    "session_id": "s1", "harness": "codex", "tool_name": null, "tool_use_id": null,
+                    "turn_id": "t1", "resource_json": res_json,
+                    "attrs_json": json!([{"key":"gently.prompt.raw_ref","value":{"stringValue":r_prompt}}]).to_string()
+                },
+                {
+                    "span_id": "sp-tool", "trace_id": "tr-1", "parent_span_id": "sp-p", "name": "tool:Read",
+                    "kind": 3, "start_unix_nano": "150", "end_unix_nano": "160", "status": 1,
+                    "session_id": "s1", "harness": "codex", "tool_name": "Read", "tool_use_id": "tu-1",
+                    "turn_id": "t1", "resource_json": res_json,
+                    "attrs_json": json!([
+                        {"key":"gently.tool_input.raw_ref","value":{"stringValue":r_in}},
+                        {"key":"gently.tool_response.raw_ref","value":{"stringValue":r_out}}
+                    ]).to_string()
+                },
+                {
+                    "span_id": "sp-tail", "trace_id": "tr-1", "parent_span_id": "sp-p", "name": "Stop",
+                    "kind": 1, "start_unix_nano": "190", "end_unix_nano": "200", "status": 1,
+                    "session_id": "s1", "harness": "codex", "tool_name": null, "tool_use_id": null,
+                    "turn_id": "t1", "resource_json": res_json, "attrs_json": "[]"
+                }
+            ],
+            "next_cursor": null,
+            "complete": true
+        })
+        .to_string();
+        let trace2_rows = json!([{
+            "span_id": "sp-2", "trace_id": "tr-2", "parent_span_id": null, "name": "turn:1",
+            "kind": 1, "start_unix_nano": "300", "end_unix_nano": "400", "status": 1,
+            "session_id": "s2", "harness": "codex", "tool_name": null, "tool_use_id": null,
+            "turn_id": "t2", "resource_json": res_json,
+            "attrs_json": json!([{"key":"gently.prompt.raw_ref","value":{"stringValue":r_t2}}]).to_string()
+        }])
+        .to_string();
+        let traces_json = json!([
+            {"trace_id":"tr-1","session_id":"s1","harness":"codex","cwd":"/repo/gently","span_count":3},
+            {"trace_id":"tr-2","session_id":"s2","harness":"codex","cwd":"/repo/gently","span_count":1}
+        ])
+        .to_string();
+
+        let trace1_rows_list = serde_json::to_string(
+            serde_json::from_str::<serde_json::Value>(&trace1_rows).unwrap()["rows"]
+                .as_array()
+                .unwrap(),
+        )
+        .unwrap();
+        let fetched_refs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fetched_srv = fetched_refs.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let raw_requests = Arc::new(AtomicUsize::new(0));
+        let raw_req_srv = raw_requests.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..32 {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut hdr = String::new();
+                while reader.read_line(&mut hdr).unwrap_or(0) > 0 && hdr != "\r\n" {
+                    hdr.clear();
+                }
+                if req_line.contains("/stop") {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    break;
+                }
+                let body = if let Some(rest) = req_line.split("/v1/raw-values/").nth(1) {
+                    let r = rest.split(['?', ' ']).next().unwrap();
+                    raw_req_srv.fetch_add(1, Ordering::Relaxed);
+                    fetched_srv.lock().unwrap().push(r.to_string());
+                    raw_map.get(r).cloned().unwrap()
+                } else if req_line.contains("op=traces") {
+                    traces_json.clone()
+                } else if req_line.contains("op=trace") {
+                    trace1_rows.clone()
+                } else if req_line.contains("op=spans") && req_line.contains("trace_id=tr-1") {
+                    trace1_rows_list.clone()
+                } else if req_line.contains("op=spans") && req_line.contains("trace_id=tr-2") {
+                    trace2_rows.clone()
+                } else {
+                    json!([]).to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cfg = crate::config::Config {
+            collector_url: base.clone(),
+            token: "t".into(),
+            read_token: String::new(),
+            state_dir,
+            prefer_quic: false,
+            export_batch: 64,
+            export_timeout_secs: 5,
+            query_timeout_secs: 5,
+            stale_export_warning_hours: 0,
+            capture_raw_values: false,
+            capture_usage: false,
+            tenant_id: "personal".into(),
+            device_id: "writer".into(),
+            sync_raw_values: false,
+            resolve_raw_values: true,
+            raw_manifest: None,
+            raw_trust: None,
+            raw_identity: Some(id_path),
+            semantic_socket: None,
+            semantic_url: None,
+        };
+        let client = QueryClient::new(&cfg).unwrap();
+
+        // 1. get_span_context(window=0, raw=1) fetches ONLY sp-tail (no raw refs), not sp-p or sp-tool!
+        let ctx = get_span_context(&client, "tr-1", "sp-tail", 0, RawMode::Resolve)
+            .await
+            .unwrap();
+        assert_eq!(ctx["span"]["span_id"], "sp-tail");
+        assert!(fetched_refs.lock().unwrap().is_empty());
+
+        // 2. files_touched fetches ONLY gently.tool_input (r_in), NOT r_prompt or r_out!
+        let ft = files_touched(&client, "tr-1", None).await.unwrap();
+        assert_eq!(ft["total_files"], 1);
+        assert_eq!(ft["files"][0]["path"], "/repo/a.rs");
+        assert_eq!(fetched_refs.lock().unwrap().as_slice(), &[r_in.to_string()]);
+
+        // 3. search_content_live with cwd scans multiple traces and finds hit cleanly.
+        let search = search_content_live(
+            &client,
+            &ContentSearchRequest {
+                query: "second trace needle".into(),
+                regex: false,
+                case_sensitive: false,
+                trace_id: None,
+                session_id: None,
+                harness: None,
+                cwd: Some("gently".into()),
+                tool_name: None,
+                tool_category: None,
+                status: None,
+                since: None,
+                until: None,
+                limit: 10,
+                max_spans: 50,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(search["match_count"], 1);
+        assert_eq!(search["matches"][0]["trace_id"], "tr-2");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(base.trim_start_matches("http://")).map(|mut s| {
+            let _ = write!(s, "GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        });
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn time_bounds_reject_non_ascii_and_bad_tz_without_panic_and_matcher_handles_unicode_expansion()
+    {
+        let now: u128 = 1_765_300_000_000_000_000;
+        for bad in [
+            "é",
+            "7日",
+            "2025-01-01T12:00:00+-5:-9",
+            "2025-01-01T12:00:00+é:00",
+        ] {
+            assert!(
+                parse_time_bound(bad, false, now).is_err(),
+                "expected err for {bad}"
+            );
+        }
+        let m = Matcher::build("needle", false, false).unwrap();
+        // U+0130 ('İ') expands to two chars on to_lowercase(); snippet extraction must not panic or shift.
+        let snip = m
+            .find_snippet("prefix \u{0130}\u{0130}\u{0130} NEEDLE suffix")
+            .unwrap();
+        assert!(snip.contains("NEEDLE"));
     }
 }

@@ -140,6 +140,8 @@ pub struct Config {
     pub raw_manifest: Option<PathBuf>,
     pub raw_trust: Option<PathBuf>,
     pub raw_identity: Option<PathBuf>,
+    pub semantic_socket: Option<PathBuf>,
+    pub semantic_url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -165,6 +167,8 @@ struct FileConfig {
     raw_manifest: Option<PathBuf>,
     raw_trust: Option<PathBuf>,
     raw_identity: Option<PathBuf>,
+    semantic_socket: Option<PathBuf>,
+    semantic_url: Option<String>,
 }
 
 impl Config {
@@ -221,6 +225,38 @@ impl Config {
             raw_manifest: env_path("GENTLY_RAW_MANIFEST", file.raw_manifest),
             raw_trust: env_path("GENTLY_RAW_TRUST", file.raw_trust),
             raw_identity: env_path("GENTLY_RAW_IDENTITY", file.raw_identity),
+            semantic_socket: {
+                let env_sock = std::env::var_os("GENTLY_SEMANTIC_SOCKET").filter(|v| !v.is_empty());
+                let env_url = std::env::var("GENTLY_SEMANTIC_URL")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                anyhow::ensure!(
+                    !(env_sock.is_some() && env_url.is_some()),
+                    "set either GENTLY_SEMANTIC_SOCKET or GENTLY_SEMANTIC_URL, not both"
+                );
+                if env_url.is_some() {
+                    None
+                } else {
+                    env_sock.map(PathBuf::from).or(file.semantic_socket)
+                }
+            },
+            semantic_url: {
+                let env_sock = std::env::var_os("GENTLY_SEMANTIC_SOCKET").filter(|v| !v.is_empty());
+                if env_sock.is_some() {
+                    None
+                } else {
+                    let raw = env_or_trimmed(
+                        "GENTLY_SEMANTIC_URL",
+                        file.semantic_url.unwrap_or_default(),
+                    );
+                    if raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(raw)
+                    }
+                }
+            },
             prefer_quic: file.prefer_quic.unwrap_or(DEFAULT_PREFER_QUIC),
             export_batch: file.export_batch.unwrap_or(DEFAULT_EXPORT_BATCH),
             export_timeout_secs: file
@@ -240,7 +276,7 @@ impl Config {
         Ok(cfg)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         anyhow::ensure!(
             valid_id(&self.tenant_id) && valid_id(&self.device_id),
             "tenant_id and device_id must be 1–64 ASCII letters, digits, underscores or hyphens"
@@ -261,6 +297,7 @@ impl Config {
             ("raw_manifest", self.raw_manifest.as_deref()),
             ("raw_trust", self.raw_trust.as_deref()),
             ("raw_identity", self.raw_identity.as_deref()),
+            ("semantic_socket", self.semantic_socket.as_deref()),
         ] {
             anyhow::ensure!(
                 path.is_none_or(std::path::Path::is_absolute),
@@ -269,6 +306,9 @@ impl Config {
         }
         if !self.collector_url.is_empty() {
             validate_collector_url(&self.collector_url)?;
+        }
+        if let Some(semantic_url) = self.semantic_url.as_deref() {
+            crate::semantic_client::validate_semantic_url(semantic_url)?;
         }
         Ok(())
     }
@@ -378,6 +418,14 @@ fn env_path(key: &str, fallback: Option<PathBuf>) -> Option<PathBuf> {
 fn env_or(key: &str, fallback: String) -> String {
     std::env::var(key)
         .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or(fallback)
+}
+
+fn env_or_trimmed(key: &str, fallback: String) -> String {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or(fallback)
 }

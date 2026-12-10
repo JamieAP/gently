@@ -155,8 +155,11 @@ gently turns TRACE_ID                        # list turns with span/tool/error c
 gently trace TRACE_ID --waterfall            # render timeline + integrity checks
 gently trace TRACE_ID --turn -1              # inspect the latest turn (1-based or negative ordinal)
 gently spans --tool-category shell --last 2h # cross-harness semantic category & wildcard span search
-gently search "wrangler" --last 7d           # local search over decrypted prompts, tool I/O, and errors
-gently index --last 30d                      # build ephemeral in-memory FTS5 index in unlocked broker (zero disk plaintext)
+gently search "wrangler" --last 7d           # local regex/literal search over decrypted prompts, tool I/O, and errors
+gently search "mutex deadlock fix" --semantic --last 30d  # local MTPLX 0.6B semantic search + GSV2 shards
+gently semantic index                        # seal 512-doc GSV2 canonical shards inside state.db
+gently semantic eval suite.json --shards-only  # evaluate a query suite against sealed shards in 1 Touch ID prompt
+gently search "wrangler" --metadata            # direct public span-metadata search across collector/D1 (no decryption needed)
 gently stats                                 # per-tool counts, errors, and average duration
 gently usage                                 # token usage rollups (Claude Code & Codex)
 ```
@@ -180,10 +183,10 @@ For saved or piped JSON without a collector or token: `gently waterfall < trace.
 | | `get_trace` / `get_trace_page` | Read a full trace or bounded cursor page (`1–100` rows), accepting `trace_id`, prefix, or `session_id` |
 | | `get_span_context` | Inspect one span with its ancestor chain and neighboring spans before/after |
 | | `compare_turns` | Side-by-side duration, tool, error, and token diff between two turns |
-| **Search & debugging** | `search_content` | Local fuzzy/regex search over decrypted prompts, replies, tool I/O, errors, and touched files (uses unlocked broker's ephemeral in-memory FTS5 index or bounded live RAM decrypt-and-grep; zero plaintext on disk; collector stays blind) |
+| **Search & debugging** | `search_content` | Bounded live local decryption & literal, regex, or MTPLX `0.6B` semantic (`mode="semantic"`) search (single `query` or `1–20` `queries` batch) in RAM + `GSV2` sealed shards (`shards_only=true`) |
 | | `list_errors` | Failure-first view of `status=2` spans with decoded fields and truncated input/error previews |
 | | `files_touched` | Extract read/written/searched file paths locally across Claude, Codex, and Antigravity tool inputs |
-| | `search_spans` | Cross-harness span search with `tool_category`, comma lists, `*` wildcards, ISO-8601/`last` bounds, and `view="compact"` |
+| | `search_spans` | Cross-harness span search with `query` (direct collector/D1 public span-metadata search), `tool_category`, comma lists, `*` wildcards, ISO-8601/`last` bounds, and `view="compact"` |
 | **Analytics & schema** | `trace_stats` / `token_usage` | Per-tool rollups and Claude Code / Codex token & cost breakdowns |
 | | `response_fields` / `span_attr_keys` | Inspect JSON response fields, `jq` examples, and recorded attribute keys |
 

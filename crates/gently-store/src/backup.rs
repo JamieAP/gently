@@ -86,15 +86,36 @@ fn snapshot(source: &Connection, destination: &Path) -> Result<Connection> {
 
 fn validate_encrypted_schema(connection: &Connection) -> Result<()> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let valid: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_objects')
-        AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='raw_values')",
-        [],
-        |row| row.get(0),
-    )?;
-    match (version, valid) {
-        (SCHEMA_VERSION, true) => Ok(()),
-        _ => Err(StoreError::InvalidBackup),
+    let valid: bool = match version {
+        2 => connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_objects')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='raw_values')",
+            [],
+            |row| row.get(0),
+        )?,
+        3 => connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_objects')
+            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shards')
+            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shard_spans')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='raw_values')",
+            [],
+            |row| row.get(0),
+        )?,
+        SCHEMA_VERSION => connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_objects')
+            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shards')
+            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_shard_spans')
+            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_watermarks')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='raw_values')",
+            [],
+            |row| row.get(0),
+        )?,
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidBackup)
     }
 }
 
@@ -583,6 +604,23 @@ mod tests {
         store
             .raw_object_quarantine("synthetic", &context.raw_ref, 409)
             .unwrap();
+        let (shard, shard_spans) = (
+            crate::SemanticShardRecord {
+                tenant_id: "synthetic".into(),
+                shard_id: "00112233445566778899aabbccddeeff".into(),
+                model_id: "qwen3-embed-0.6b".into(),
+                dim: 1024,
+                key_epoch: 1,
+                span_count: 1,
+                min_start_unix_nano: 10,
+                max_start_unix_nano: 10,
+                sealed_blob: gently_raw::seal_blob(&verified, b"synthetic-shard-payload").unwrap(),
+                created_unix_nano: 10,
+                updated_unix_nano: 10,
+            },
+            vec![("0123456789abcdef".into(), context.raw_ref.clone())],
+        );
+        store.semantic_shard_put(&shard, &shard_spans).unwrap();
         let backup = dir.path().join("backup.db");
         store.backup(&backup, "synthetic", "writer").unwrap();
         assert!(!std::fs::read(&backup)
@@ -592,6 +630,10 @@ mod tests {
         let dest = dir.path().join("restored.db");
         Store::restore_backup(&backup, &dest, "synthetic", "writer").unwrap();
         let restored = Store::open(&dest).unwrap();
+        assert_eq!(
+            restored.semantic_shard_stats("synthetic").unwrap().shards,
+            1
+        );
         let recovered = restored
             .raw_object_get("synthetic", &context.raw_ref)
             .unwrap()
