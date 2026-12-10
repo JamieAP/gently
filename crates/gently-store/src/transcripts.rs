@@ -58,9 +58,17 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET offset = excluded.offset,
                session_id = COALESCE(NULLIF(excluded.session_id, ''), transcript_cursors.session_id),
-               agent_id = COALESCE(transcript_cursors.agent_id, excluded.agent_id),
-               file_id = excluded.file_id, updated_unix_nano = excluded.updated_unix_nano,
-               agent_type = COALESCE(transcript_cursors.agent_type, excluded.agent_type)
+               agent_id = CASE
+                 WHEN transcript_cursors.file_id IS excluded.file_id
+                   THEN COALESCE(transcript_cursors.agent_id, excluded.agent_id)
+                 ELSE excluded.agent_id
+               END,
+               agent_type = CASE
+                 WHEN transcript_cursors.file_id IS excluded.file_id
+                   THEN COALESCE(transcript_cursors.agent_type, excluded.agent_type)
+                 ELSE excluded.agent_type
+               END,
+               file_id = excluded.file_id, updated_unix_nano = excluded.updated_unix_nano
              WHERE file_id IS NOT excluded.file_id OR offset < excluded.offset",
             rusqlite::params![
                 cursor.path,
@@ -107,8 +115,18 @@ impl Store {
                (path, session_id, agent_id, agent_type, file_id, offset, updated_unix_nano)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET offset = excluded.offset,
+               session_id = COALESCE(NULLIF(excluded.session_id, ''), transcript_cursors.session_id),
+               agent_id = CASE
+                 WHEN transcript_cursors.file_id IS excluded.file_id
+                   THEN COALESCE(excluded.agent_id, transcript_cursors.agent_id)
+                 ELSE excluded.agent_id
+               END,
                file_id = excluded.file_id, updated_unix_nano = excluded.updated_unix_nano,
-               agent_type = COALESCE(excluded.agent_type, agent_type)",
+               agent_type = CASE
+                 WHEN transcript_cursors.file_id IS excluded.file_id
+                   THEN COALESCE(excluded.agent_type, transcript_cursors.agent_type)
+                 ELSE excluded.agent_type
+               END",
             rusqlite::params![
                 cursor.path,
                 session_id,

@@ -338,6 +338,26 @@ describe("metadata ingest plaintext guards", () => {
     expect((await postSpans(badSpan)).status).toBe(400);
     const overflow = otlp([{ key: "gently.usage.input_tokens", value: { stringValue: "9223372036854775807" } }]);
     expect((await postSpans(overflow)).status).toBe(400);
+    // Reject dual intValue+stringValue bypass, intValue-only usage tokens, invalid timestamps,
+    // non-string stringValue, multi-prefixed raw keys, and reason with sibling fields.
+    for (const payload of [
+      otlp([{ key: "gently.usage.input_tokens", value: { intValue: 0, stringValue: "9223372036854775807" } }]),
+      otlp([{ key: "gently.usage.input_tokens", value: { intValue: 100 } }]),
+      otlp([{ key: "gently.tool_name", value: { stringValue: { nested: 1 } } }]),
+      otlp([{ key: "gently.hook.prompt", value: { stringValue: "secret" } }]),
+      otlp([{ key: "gently.session_title", value: { stringValue: "secret" } }]),
+      otlp([{ key: "gently.command_name", value: { stringValue: "secret" } }]),
+      otlp([{ key: "gently.reason", value: { stringValue: "shutdown", bytesValue: "c2VjcmV0" } }]),
+      otlp([{ key: "gently.turn_id", value: { stringValue: "t".repeat(257) } }]),
+    ]) {
+      expect((await postSpans(payload)).status).toBe(400);
+    }
+    const badStart = otlp();
+    (badStart.resourceSpans[0].scopeSpans[0].spans[0] as unknown as Record<string, unknown>).startTimeUnixNano = "1" + "0".repeat(128);
+    expect((await postSpans(badStart)).status).toBe(400);
+    const badEnd = otlp();
+    (badEnd.resourceSpans[0].scopeSpans[0].spans[0] as unknown as Record<string, unknown>).endTimeUnixNano = "";
+    expect((await postSpans(badEnd)).status).toBe(400);
 
     for (const badCat of ["toString", "constructor", "__proto__"]) {
       expect((await SELF.fetch(`https://x/v1/query?tenant_id=personal&op=spans&tool_category=${badCat}`, { headers: headers() })).status).toBe(400);

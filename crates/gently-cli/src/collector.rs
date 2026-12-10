@@ -3,6 +3,7 @@ use anyhow::Result;
 use gently_export::ExportError;
 use gently_raw::RawObject;
 use serde::de::DeserializeOwned;
+use zeroize::Zeroizing;
 
 /// The collector reported (HTTP 409) that a trace changed while it was being
 /// read page by page. The whole read can be repeated.
@@ -32,20 +33,24 @@ impl std::fmt::Display for QueryNotFound {
 impl std::error::Error for QueryNotFound {}
 
 pub struct CollectorClient {
-    base: String,
-    token: String,
+    base_url: reqwest::Url,
+    token: Zeroizing<String>,
     tenant: String,
     client: reqwest::Client,
 }
 impl CollectorClient {
     pub fn new(base: &str, token: &str, tenant: &str, timeout: u64) -> Result<Self> {
-        let url =
-            reqwest::Url::parse(base).map_err(|_| anyhow::anyhow!("invalid collector URL"))?;
+        let mut base_url = crate::config::validate_and_parse_collector_url(base)?;
+        anyhow::ensure!(crate::config::valid_id(tenant), "invalid tenant id");
+        if base_url.path().ends_with('/') {
+            let trimmed = base_url.path().trim_end_matches('/').to_string();
+            base_url.set_path(&trimmed);
+        }
         let mut builder = reqwest::Client::builder()
             .user_agent(gently_export::USER_AGENT)
             .timeout(std::time::Duration::from_secs(timeout))
             .redirect(reqwest::redirect::Policy::none());
-        if url.host_str().is_some_and(|host| {
+        if base_url.host_str().is_some_and(|host| {
             host == "localhost"
                 || host
                     .trim_matches(['[', ']'])
@@ -55,21 +60,39 @@ impl CollectorClient {
             builder = builder.no_proxy();
         }
         Ok(Self {
-            base: base.trim_end_matches('/').into(),
-            token: token.into(),
+            base_url,
+            token: Zeroizing::new(token.into()),
             tenant: tenant.into(),
             client: builder
                 .build()
                 .map_err(|_| anyhow::anyhow!("cannot construct collector client"))?,
         })
     }
+
+    fn endpoint_url(&self, suffix: &str) -> reqwest::Url {
+        let mut url = self.base_url.clone();
+        let prefix = url.path().trim_end_matches('/');
+        let joined = format!("{prefix}/{suffix}");
+        url.set_path(&joined);
+        url
+    }
+
+    fn auth_header(&self) -> Result<reqwest::header::HeaderValue> {
+        let header = Zeroizing::new(format!("Bearer {}", self.token.as_str()));
+        let mut value = reqwest::header::HeaderValue::from_str(&header)
+            .map_err(|_| anyhow::anyhow!("invalid collector token header"))?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
     pub async fn query<T: DeserializeOwned>(&self, params: &[(&str, String)]) -> Result<T> {
+        let auth = self.auth_header()?;
         let response = self
             .client
-            .get(format!("{}/v1/query", self.base))
+            .get(self.endpoint_url("v1/query"))
             .query(&[("tenant_id", &self.tenant)])
             .query(params)
-            .bearer_auth(&self.token)
+            .header(reqwest::header::AUTHORIZATION, auth)
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("collector query transport failed"))?;
@@ -97,11 +120,12 @@ impl CollectorClient {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid raw reference"
         );
+        let auth = self.auth_header()?;
         let response = self
             .client
-            .get(format!("{}/v1/raw-values/{reference}", self.base))
+            .get(self.endpoint_url(&format!("v1/raw-values/{reference}")))
             .query(&[("tenant_id", &self.tenant)])
-            .bearer_auth(&self.token)
+            .header(reqwest::header::AUTHORIZATION, auth)
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("ciphertext download transport failed"))?;
@@ -127,11 +151,12 @@ impl CollectorClient {
         if object.context.tenant_id != self.tenant || object.validate().is_err() {
             return Err(ExportError::Rejected(422));
         }
+        let auth = self.auth_header().map_err(|_| ExportError::Rejected(400))?;
         let response = self
             .client
-            .post(format!("{}/v1/raw-values", self.base))
+            .post(self.endpoint_url("v1/raw-values"))
             .query(&[("tenant_id", &self.tenant)])
-            .bearer_auth(&self.token)
+            .header(reqwest::header::AUTHORIZATION, auth)
             .json(object)
             .send()
             .await
@@ -316,5 +341,22 @@ pub(crate) mod tests {
         let error = client.fetch_raw(&"a".repeat(32)).await.err().unwrap();
         assert!(!error.to_string().contains("synthetic-secret"));
         task.join().unwrap();
+    }
+
+    #[test]
+    fn collector_client_rejects_unsafe_urls_and_invalid_tenants() {
+        for bad in [
+            "http://collector.example",
+            "https://collector.example ",
+            "https://user@collector.example",
+            "https://collector.example?a=b",
+            "https://collector.example#frag",
+        ] {
+            assert!(
+                CollectorClient::new(bad, "tok", "personal", 2).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(CollectorClient::new("https://collector.example", "tok", "../bad", 2).is_err());
     }
 }

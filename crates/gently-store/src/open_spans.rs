@@ -105,7 +105,7 @@ impl Store {
         let mut statement = self.conn.prepare(
             "SELECT span_id FROM open_spans
              WHERE logical_key = ?1 AND
-               (session_id = ?2 OR substr(session_id, 1, length(?3)) = ?3)
+               (session_id = ?2 OR (?3 != '' AND substr(session_id, 1, length(?3)) = ?3))
              LIMIT 2",
         )?;
         let mut rows = statement.query(rusqlite::params![
@@ -142,7 +142,7 @@ impl Store {
             ),
             OpenTools::InScope(scope) => ("session_id = ?1", vec![scope]),
             OpenTools::InScopes { root, child_prefix } => (
-                "(session_id = ?1 OR substr(session_id, 1, length(?2)) = ?2)",
+                "(session_id = ?1 OR (?2 != '' AND substr(session_id, 1, length(?2)) = ?2))",
                 vec![root, child_prefix],
             ),
         };
@@ -181,7 +181,7 @@ impl Store {
     /// Remove and return the open span for `(session, logical_key)`, if any.
     pub fn take_open(&self, session_id: &str, logical_key: &str) -> Result<Option<OpenSpan>> {
         self.conn
-            .query_row(
+            .query_one(
                 "DELETE FROM open_spans WHERE session_id = ?1 AND logical_key = ?2
                  RETURNING session_id, logical_key, span_id, parent_span_id, name, kind, start_unix_nano, attrs_json",
                 rusqlite::params![session_id, logical_key],
@@ -195,7 +195,7 @@ impl Store {
     /// original parent. SQLite performs the minimum atomically across hooks.
     pub fn reopen_provisional(&self, s: &OpenSpan) -> Result<OpenSpan> {
         self.conn
-            .query_row(
+            .query_one(
                 "INSERT INTO open_spans
                  (session_id, logical_key, span_id, parent_span_id, name, kind, start_unix_nano, attrs_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -222,7 +222,7 @@ impl Store {
     /// Increment and return the next turn index for a session, and mark it as
     /// the current turn (used to parent tool spans). Starts at 1.
     pub fn next_turn_index(&self, session_id: &str) -> Result<u64> {
-        let n: i64 = self.conn.query_row(
+        let n: i64 = self.conn.query_one(
             "INSERT INTO counters (session_id, turn_index, current_turn) VALUES (?1, 1, 1)
              ON CONFLICT(session_id) DO UPDATE SET
                turn_index = turn_index + 1,

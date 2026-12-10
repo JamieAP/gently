@@ -510,39 +510,35 @@ impl SemanticClient {
                 if !status.is_success() {
                     return Err(map_http_status_err(status, &raw_bytes));
                 }
-                let json_resp: Value = serde_json::from_slice(&raw_bytes)
+                #[derive(Deserialize)]
+                struct HttpRerankItem {
+                    index: u64,
+                    relevance_score: f64,
+                }
+                #[derive(Deserialize)]
+                struct HttpRerankResp {
+                    model: Option<String>,
+                    results: Vec<HttpRerankItem>,
+                }
+                let json_resp: HttpRerankResp = serde_json::from_slice(&raw_bytes)
                     .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
                 let model_id = normalize_http_rerank_model(
-                    json_resp
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("qwen3-rerank-0.6b"),
+                    json_resp.model.as_deref().unwrap_or("qwen3-rerank-0.6b"),
                 );
-                let results = json_resp
-                    .get("results")
-                    .and_then(Value::as_array)
-                    .context("missing rerank results")?;
                 ensure!(
-                    results.len() == documents.len(),
+                    json_resp.results.len() == documents.len(),
                     "rerank score count mismatch"
                 );
                 let mut scores = vec![0.0f32; documents.len()];
                 let mut seen = vec![false; documents.len()];
-                for item in results {
-                    let idx_u64 = item
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .context("missing rerank index")?;
-                    let idx = usize::try_from(idx_u64).context("rerank index overflow")?;
+                for item in json_resp.results {
+                    let idx = usize::try_from(item.index).context("rerank index overflow")?;
                     ensure!(
                         idx < documents.len() && !seen[idx],
                         "invalid or duplicate rerank index"
                     );
                     seen[idx] = true;
-                    let score = item
-                        .get("relevance_score")
-                        .and_then(Value::as_f64)
-                        .context("missing relevance_score")? as f32;
+                    let score = item.relevance_score as f32;
                     ensure!(score.is_finite(), "non-finite rerank score");
                     scores[idx] = score;
                 }
@@ -559,7 +555,7 @@ impl SemanticClient {
 
     #[cfg(unix)]
     async fn uds_call_raw<T: Serialize>(&self, payload: &T) -> Result<Zeroizing<Vec<u8>>> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let Transport::Unix(path) = &self.transport else {
             unreachable!();
@@ -571,8 +567,7 @@ impl SemanticClient {
             anyhow::Error::new(SemanticFailure::UnsafeSocket)
                 .context(format!("unsafe semantic socket at {}: {e}", path.display()))
         })?;
-        let mut encoded = Zeroizing::new(serde_json::to_vec(payload)?);
-        encoded.push(b'\n');
+        let encoded = Zeroizing::new(serde_json::to_vec(payload)?);
 
         let mut stream = tokio::time::timeout(
             Duration::from_secs(5),
@@ -594,6 +589,10 @@ impl SemanticClient {
                 .await
                 .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
             stream
+                .write_all(b"\n")
+                .await
+                .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
+            stream
                 .flush()
                 .await
                 .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
@@ -602,12 +601,34 @@ impl SemanticClient {
                 .await
                 .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
             let mut line = Zeroizing::new(Vec::new());
-            BufReader::new(stream.take(MAX_RESPONSE_BYTES as u64 + 1))
-                .read_until(b'\n', &mut line)
-                .await
-                .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
+            let mut scratch = Zeroizing::new([0u8; 8192]);
+            let mut saw_newline = false;
+            while line.len() <= MAX_RESPONSE_BYTES {
+                let n = stream
+                    .read(&mut *scratch)
+                    .await
+                    .map_err(|_| anyhow::Error::new(SemanticFailure::WorkerFailed))?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(pos) = scratch[..n].iter().position(|&b| b == b'\n') {
+                    let remaining = MAX_RESPONSE_BYTES.saturating_sub(line.len());
+                    ensure!(
+                        pos < remaining,
+                        anyhow::Error::new(SemanticFailure::WorkerFailed)
+                    );
+                    line.extend_from_slice(&scratch[..=pos]);
+                    saw_newline = true;
+                    break;
+                }
+                ensure!(
+                    line.len().saturating_add(n) <= MAX_RESPONSE_BYTES,
+                    anyhow::Error::new(SemanticFailure::WorkerFailed)
+                );
+                line.extend_from_slice(&scratch[..n]);
+            }
             ensure!(
-                line.len() <= MAX_RESPONSE_BYTES && line.last() == Some(&b'\n'),
+                saw_newline && line.len() <= MAX_RESPONSE_BYTES,
                 anyhow::Error::new(SemanticFailure::WorkerFailed)
             );
             #[derive(Deserialize)]

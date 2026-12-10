@@ -417,6 +417,87 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("lock path", result.stderr)
         self.assertEqual(target.read_text(), "keep")
 
+    def test_supervisor_lock_and_env_hardening(self):
+        import fcntl
+        import importlib.util
+        import signal
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location(
+            "collector_supervise",
+            REPO / "scripts" / "collector-supervise.py",
+        )
+        sup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sup)
+
+        runtime_dir = self.home / ".gently/tenants/personal/devices/fixture-host"
+        runtime_dir.mkdir(parents=True)
+        proc = subprocess.Popen(["sleep", "5"])
+        try:
+            with open(runtime_dir / "collector.lock", "w+") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                f.write(f"{proc.pid}\n")
+                f.flush()
+                setup = {
+                    "state_dir": str(self.home / ".gently"),
+                    "tenant_id": "personal",
+                    "device_id": "fixture-host",
+                }
+                with mock.patch("os.kill") as mocked_kill:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        sup.acquire_supervisor_lock(setup, replace=True)
+                    self.assertIn("refusing --replace", str(ctx.exception))
+                    mocked_kill.assert_not_called()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=2)
+
+        with mock.patch("os.killpg", side_effect=PermissionError("denied")):
+            dummy = type("Child", (), {"pid": 999999})()
+            sup.signal_group(dummy, signal.SIGTERM)
+
+        with mock.patch.dict(os.environ, {"GENTLY_HOSTS": "secret", "GENTLY_RAW_IDENTITY": "AGE-SECRET"}, clear=False):
+            seen_envs = []
+
+            def fake_run(cmd, env=None, **_kwargs):
+                seen_envs.append(dict(env or {}))
+                return type("Res", (), {
+                    "returncode": 0,
+                    "stdout": json.dumps({
+                        "collector_url": "http://127.0.0.1:8787",
+                        "state_dir": str(self.home / ".gently"),
+                        "tenant_id": "personal",
+                        "device_id": "fixture-host",
+                    }),
+                })()
+
+            with mock.patch.object(sup.subprocess, "run", side_effect=fake_run):
+                sup.public_setup("gently")
+            self.assertNotIn("GENTLY_HOSTS", seen_envs[0])
+            self.assertNotIn("GENTLY_RAW_IDENTITY", seen_envs[0])
+
+        key_file = self.root / "reader.key"
+        key_file.write_text("AGE-SECRET-KEY-TEST\n")
+        os.chmod(key_file, 0o600)
+        with mock.patch.dict(os.environ, {"GENTLY_BROKER_IDENTITY": str(key_file)}, clear=False):
+            fd = sup.broker_identity_descriptor()
+            self.assertIsNotNone(fd)
+            self.assertGreaterEqual(fd, 3)
+            os.close(fd)
+
+        euid = os.geteuid()
+        with mock.patch("pathlib.Path.exists", return_value=False):
+            with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} grep /usr/bin/python3 collector-supervise.py\n")):
+                self.assertFalse(sup._pid_is_collector_supervisor(12345))
+            with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 -u -c collector-supervise.py\n")):
+                self.assertFalse(sup._pid_is_collector_supervisor(12345))
+            with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 other.py collector-supervise.py\n")):
+                self.assertFalse(sup._pid_is_collector_supervisor(12345))
+            with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 other.py /repo/scripts/collector-supervise.py\n")):
+                self.assertFalse(sup._pid_is_collector_supervisor(12345))
+            with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} /usr/bin/python3 -u /tmp/repo with spaces/scripts/collector-supervise.py node\n")):
+                self.assertTrue(sup._pid_is_collector_supervisor(12345))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -268,6 +268,54 @@ fn owner_enrollment_uses_inherited_identity_and_resumes_the_same_reader() {
     );
     assert!(resumed_signed.manifest.key_epoch > first_signed.manifest.key_epoch);
 
+    // Repeating the EXACT same retained resume request must hit the cache on second attempt.
+    let repeated_resume = request(&second_socket, "workspace-fixture", Some(&retained));
+    let (repeated_signed, _) = verify_handoff(
+        &repeated_resume,
+        "workspace-fixture",
+        &owner.verification_key_b64(),
+        &owner_reader,
+    );
+    assert_eq!(
+        repeated_signed.manifest.key_epoch,
+        resumed_signed.manifest.key_epoch
+    );
+
+    // Resuming with the newer epoch-2 manifest advances max_epochs to 3 and replaces the cache key;
+    // re-presenting the older epoch-1 manifest must then fail rollback protection.
+    let newer_retained = json!({
+        "manifest": resumed["manifest"],
+        "trust": resumed["trust"],
+        "encrypted_identity_b64": resumed["encrypted_identity_b64"],
+    });
+    let advanced = request(&second_socket, "workspace-fixture", Some(&newer_retained));
+    let (advanced_signed, _) = verify_handoff(
+        &advanced,
+        "workspace-fixture",
+        &owner.verification_key_b64(),
+        &owner_reader,
+    );
+    assert!(advanced_signed.manifest.key_epoch > resumed_signed.manifest.key_epoch);
+
+    let mut rb_cmd = Command::new(assert_cmd::cargo::cargo_bin!("gently"));
+    rb_cmd
+        .args([
+            "raw",
+            "enrollment",
+            "request",
+            "--socket",
+            second_socket.to_str().unwrap(),
+            "--tenant",
+            "workspace-fixture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut rb_child = rb_cmd.spawn().unwrap();
+    serde_json::to_writer(rb_child.stdin.as_mut().unwrap(), &retained).unwrap();
+    drop(rb_child.stdin.take());
+    assert!(!rb_child.wait_with_output().unwrap().status.success());
+
     // Repeat request with DIFFERENT retained state on the same live service must
     // not blindly return the earlier cached enrollment entry.
     let mismatch = json!({

@@ -514,12 +514,16 @@ fn install() -> Result<()> {
         !std::fs::symlink_metadata(parent)?.file_type().is_symlink(),
         "LaunchAgents cannot be a symlink"
     );
-    if path.exists() {
-        private_fs::harden_existing_file(&path)?;
-        ensure!(
-            std::fs::read_to_string(&path)?.contains("<!-- Gently managed login service -->"),
-            "refusing to replace an unmanaged registration"
-        );
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            private_fs::harden_existing_file(&path)?;
+            ensure!(
+                std::fs::read_to_string(&path)?.contains("<!-- Gently managed login service -->"),
+                "refusing to replace an unmanaged registration"
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     private_fs::write_private_file(&path, plist(&std::env::current_exe()?, &cfg))?;
     println!("Installed locked-at-login service. Run gently service start, then unlock through your secret provider.");

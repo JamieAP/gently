@@ -335,6 +335,7 @@ impl PriceTable {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
+        const MAX_RATE_USD_PER_M: f64 = 1_000_000_000.0;
         let table: Self = serde_json::from_str(text)?;
         for (model, rates) in &table.usd_per_million_tokens {
             let all = [
@@ -345,8 +346,9 @@ impl PriceTable {
                 rates.output,
             ];
             anyhow::ensure!(
-                all.iter().all(|rate| rate.is_finite() && *rate >= 0.0),
-                "rates for {model} must be finite and not negative"
+                all.iter()
+                    .all(|rate| rate.is_finite() && *rate >= 0.0 && *rate <= MAX_RATE_USD_PER_M),
+                "rates for {model} must be finite, non-negative and at most {MAX_RATE_USD_PER_M}"
             );
         }
         Ok(table)
@@ -405,12 +407,15 @@ pub fn priced_request(filters: &UsageFilters) -> UsageFilters {
 /// has no figure at all, never a partial one, and says how much it left out.
 fn priced(metrics: UsageMetrics, rates: Option<&Rates>) -> UsageMetrics {
     match rates {
-        Some(rates) => UsageMetrics {
-            estimated_usd: Some(cost(&metrics, rates)),
-            unpriced_calls: Some(0),
-            unpriced_tokens: Some(0),
-            ..metrics
-        },
+        Some(rates) => {
+            let usd = cost(&metrics, rates);
+            UsageMetrics {
+                estimated_usd: usd.is_finite().then_some(usd),
+                unpriced_calls: Some(0),
+                unpriced_tokens: Some(0),
+                ..metrics
+            }
+        }
         None => UsageMetrics {
             estimated_usd: None,
             unpriced_calls: Some(metrics.calls),
@@ -423,10 +428,16 @@ fn priced(metrics: UsageMetrics, rates: Option<&Rates>) -> UsageMetrics {
 /// The totals of a weighted report: a figure only when every group has one.
 fn priced_totals(totals: UsageMetrics, groups: &[UsageGroup]) -> UsageMetrics {
     let sum = |part: fn(&UsageMetrics) -> Option<u64>| {
-        groups.iter().map(|g| part(&g.metrics)).sum::<Option<u64>>()
+        groups.iter().try_fold(0u64, |acc, g| {
+            part(&g.metrics).map(|v| acc.saturating_add(v))
+        })
     };
     UsageMetrics {
-        estimated_usd: groups.iter().map(|g| g.metrics.estimated_usd).sum(),
+        estimated_usd: groups
+            .iter()
+            .map(|g| g.metrics.estimated_usd)
+            .sum::<Option<f64>>()
+            .filter(|v| v.is_finite()),
         unpriced_calls: sum(|m| m.unpriced_calls),
         unpriced_tokens: sum(|m| m.unpriced_tokens),
         ..totals
@@ -443,7 +454,7 @@ pub fn weigh(
 ) -> Result<UsageReport> {
     anyhow::ensure!(!by_model.truncated, UsageFailure::TooManyToPrice);
     let mut unpriced_models = Vec::new();
-    let mut unpriced_calls = 0;
+    let mut unpriced_calls: u64 = 0;
     let keep_model = filters.group_by.iter().any(|d| d == "model");
     let mut folded: Vec<UsageGroup> = Vec::new();
     for mut group in by_model.groups {
@@ -455,7 +466,7 @@ pub fn weigh(
             .to_string();
         let rates = prices.rates(&model);
         if rates.is_none() {
-            unpriced_calls += group.metrics.calls;
+            unpriced_calls = unpriced_calls.saturating_add(group.metrics.calls);
             if !unpriced_models.contains(&model) {
                 unpriced_models.push(model);
             }
@@ -500,9 +511,12 @@ pub fn price_table(state_dir: &Path, explicit: Option<&Path>) -> Result<Option<P
         Some(path) => PriceTable::load(path).map(Some),
         None => {
             let default = state_dir.join(PRICES_FILE);
-            match default.is_file() {
-                true => PriceTable::load(&default).map(Some),
-                false => Ok(None),
+            match std::fs::symlink_metadata(&default) {
+                Ok(_) => PriceTable::load(&default).map(Some),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(anyhow::Error::new(error)
+                    .context(format!("cannot inspect price table {}", default.display()))
+                    .context(UsageFailure::Prices)),
             }
         }
     }
@@ -547,27 +561,41 @@ fn merge(a: &UsageMetrics, b: &UsageMetrics) -> UsageMetrics {
         }
     };
     UsageMetrics {
-        calls: a.calls + b.calls,
-        reported_calls: a.reported_calls + b.reported_calls,
-        error_calls: a.error_calls + b.error_calls,
-        input_tokens: a.input_tokens + b.input_tokens,
-        cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
-        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
-        cache_write_5m_tokens: a.cache_write_5m_tokens + b.cache_write_5m_tokens,
-        cache_write_1h_tokens: a.cache_write_1h_tokens + b.cache_write_1h_tokens,
-        output_tokens: a.output_tokens + b.output_tokens,
-        reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
-        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+        calls: a.calls.saturating_add(b.calls),
+        reported_calls: a.reported_calls.saturating_add(b.reported_calls),
+        error_calls: a.error_calls.saturating_add(b.error_calls),
+        input_tokens: a.input_tokens.saturating_add(b.input_tokens),
+        cache_read_tokens: a.cache_read_tokens.saturating_add(b.cache_read_tokens),
+        cache_write_tokens: a.cache_write_tokens.saturating_add(b.cache_write_tokens),
+        cache_write_5m_tokens: a
+            .cache_write_5m_tokens
+            .saturating_add(b.cache_write_5m_tokens),
+        cache_write_1h_tokens: a
+            .cache_write_1h_tokens
+            .saturating_add(b.cache_write_1h_tokens),
+        output_tokens: a.output_tokens.saturating_add(b.output_tokens),
+        reasoning_tokens: a.reasoning_tokens.saturating_add(b.reasoning_tokens),
+        prompt_tokens: a.prompt_tokens.saturating_add(b.prompt_tokens),
         prompt_tokens_max: a.prompt_tokens_max.max(b.prompt_tokens_max),
-        calls_over_100k: a.calls_over_100k + b.calls_over_100k,
-        calls_over_200k: a.calls_over_200k + b.calls_over_200k,
-        calls_over_500k: a.calls_over_500k + b.calls_over_500k,
+        calls_over_100k: a.calls_over_100k.saturating_add(b.calls_over_100k),
+        calls_over_200k: a.calls_over_200k.saturating_add(b.calls_over_200k),
+        calls_over_500k: a.calls_over_500k.saturating_add(b.calls_over_500k),
         first: earliest(&a.first, &b.first, true),
         last: earliest(&a.last, &b.last, false),
         // A figure only if both halves have one: never a partial sum.
-        estimated_usd: a.estimated_usd.zip(b.estimated_usd).map(|(x, y)| x + y),
-        unpriced_calls: a.unpriced_calls.zip(b.unpriced_calls).map(|(x, y)| x + y),
-        unpriced_tokens: a.unpriced_tokens.zip(b.unpriced_tokens).map(|(x, y)| x + y),
+        estimated_usd: a
+            .estimated_usd
+            .zip(b.estimated_usd)
+            .map(|(x, y)| x + y)
+            .filter(|v| v.is_finite()),
+        unpriced_calls: a
+            .unpriced_calls
+            .zip(b.unpriced_calls)
+            .map(|(x, y)| x.saturating_add(y)),
+        unpriced_tokens: a
+            .unpriced_tokens
+            .zip(b.unpriced_tokens)
+            .map(|(x, y)| x.saturating_add(y)),
     }
 }
 
@@ -600,7 +628,10 @@ fn sort(groups: &mut [UsageGroup], order: &str, dimensions: &[String]) {
             "prompt_max" => (false, m.prompt_tokens_max.unwrap_or(0) as f64),
             "over_200k" => (false, m.calls_over_200k as f64),
             "key" => (false, 0.0),
-            _ => (false, (m.prompt_tokens + m.output_tokens) as f64),
+            _ => (
+                false,
+                m.prompt_tokens.saturating_add(m.output_tokens) as f64,
+            ),
         }
     };
     groups.sort_by(|a, b| {
@@ -1186,6 +1217,23 @@ mod tests {
             let link = dir.path().join("link-prices.json");
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert!(PriceTable::load(&link).is_err());
+
+            let dangling = dir.path().join(PRICES_FILE);
+            std::os::unix::fs::symlink(dir.path().join("missing-target.json"), &dangling).unwrap();
+            assert!(price_table(dir.path(), None).is_err());
         }
+
+        assert!(PriceTable::parse(
+            r#"{"usd_per_million_tokens":{"huge":{"input":1e308,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}}}"#
+        )
+        .is_err());
+        let max_metrics = UsageMetrics {
+            calls: u64::MAX,
+            input_tokens: u64::MAX,
+            ..Default::default()
+        };
+        let merged = merge(&max_metrics, &max_metrics);
+        assert_eq!(merged.calls, u64::MAX);
+        assert_eq!(merged.input_tokens, u64::MAX);
     }
 }

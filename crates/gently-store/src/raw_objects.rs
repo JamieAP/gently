@@ -60,6 +60,7 @@ impl Store {
             if chunk.context.raw_ref.is_empty()
                 || chunk.context.tenant_id != manifest.context.tenant_id
                 || chunk.context.device_id != manifest.context.device_id
+                || chunk.context.key_epoch != manifest.context.key_epoch
                 || chunk.context.raw_ref == manifest.context.raw_ref
                 || chunk.context.session_id != manifest.context.session_id
                 || chunk.context.harness != manifest.context.harness
@@ -69,17 +70,63 @@ impl Store {
                 return Err(StoreError::InvalidRawObject);
             }
         }
-        self.conn.execute_batch("SAVEPOINT raw_chunked_put")?;
-        let res = (|| -> Result<()> {
-            for chunk in chunks {
-                self.insert_raw_object(chunk, false)?;
+        struct SavepointGuard<'a>(&'a rusqlite::Connection, bool);
+        impl Drop for SavepointGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.execute_batch(
+                        "ROLLBACK TO SAVEPOINT raw_chunked_put; RELEASE SAVEPOINT raw_chunked_put",
+                    );
+                }
             }
-            self.insert_raw_object(manifest, false)?;
+        }
+        let immediate_tx = if self.conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?)
+        } else {
+            None
+        };
+        self.conn.execute_batch("SAVEPOINT raw_chunked_put")?;
+        let mut guard = SavepointGuard(&self.conn, true);
+        let manifest_existed = self
+            .raw_object_get(&manifest.context.tenant_id, &manifest.context.raw_ref)?
+            .is_some();
+        for chunk in chunks {
+            self.insert_raw_object(chunk, false)?;
+        }
+        self.insert_raw_object(manifest, false)?;
+        let expected_refs: Vec<&str> = chunks.iter().map(|c| c.context.raw_ref.as_str()).collect();
+        let mut dep_stmt = self.conn.prepare(
+            "SELECT chunk_ref FROM raw_object_dependencies
+             WHERE tenant_id = ?1 AND manifest_ref = ?2
+             ORDER BY chunk_index ASC, chunk_ref ASC",
+        )?;
+        let existing_deps: Vec<String> = dep_stmt
+            .query_map(
+                rusqlite::params![manifest.context.tenant_id, manifest.context.raw_ref],
+                |r| r.get(0),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(dep_stmt);
+        if manifest_existed {
+            let matches = existing_deps.len() == expected_refs.len()
+                && existing_deps
+                    .iter()
+                    .zip(expected_refs.iter())
+                    .all(|(a, b)| a.as_str() == *b);
+            if !matches {
+                return Err(StoreError::RawObjectConflict);
+            }
+        } else {
+            if !existing_deps.is_empty() {
+                return Err(StoreError::RawObjectConflict);
+            }
             for (index, chunk) in chunks.iter().enumerate() {
                 self.conn.execute(
                     "INSERT INTO raw_object_dependencies (tenant_id, manifest_ref, chunk_ref, chunk_index)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(tenant_id, manifest_ref, chunk_ref) DO NOTHING",
+                     VALUES (?1, ?2, ?3, ?4)",
                     rusqlite::params![
                         manifest.context.tenant_id,
                         manifest.context.raw_ref,
@@ -88,21 +135,14 @@ impl Store {
                     ],
                 )?;
             }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                self.conn
-                    .execute_batch("RELEASE SAVEPOINT raw_chunked_put")?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch(
-                    "ROLLBACK TO SAVEPOINT raw_chunked_put; RELEASE SAVEPOINT raw_chunked_put",
-                );
-                Err(err)
-            }
         }
+        guard.1 = false;
+        self.conn
+            .execute_batch("RELEASE SAVEPOINT raw_chunked_put")?;
+        if let Some(tx) = immediate_tx {
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// Cache remotely fetched ciphertext without scheduling another upload.
@@ -193,7 +233,9 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         for raw_ref in raw_refs {
             tx.execute(
-                "UPDATE raw_objects SET synced = 1 WHERE tenant_id = ?1 AND raw_ref = ?2",
+                "UPDATE raw_objects
+                 SET synced = 1, rejected_status = NULL, rejected_unix_nano = NULL
+                 WHERE tenant_id = ?1 AND raw_ref = ?2",
                 rusqlite::params![tenant_id, raw_ref],
             )?;
         }
@@ -569,5 +611,58 @@ mod tests {
         );
         assert_eq!(store.raw_object_get("personal", m_ref).unwrap(), None);
         assert_eq!(store.raw_objects_len().unwrap(), 1);
+    }
+
+    #[test]
+    fn chunked_put_enforces_key_epoch_immutable_dependencies_and_mark_synced_clears_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let c1_ref = "88888888888888888888888888888888";
+        let c2_ref = "99999999999999999999999999999999";
+        let m_ref = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut c1_bad_epoch = object("personal", c1_ref, "chunk 1");
+        c1_bad_epoch.context.key_epoch = 2;
+        let manifest = object("personal", m_ref, "manifest");
+        assert!(matches!(
+            store.raw_object_put_chunked(&[c1_bad_epoch], &manifest),
+            Err(crate::StoreError::InvalidRawObject)
+        ));
+
+        let c1 = object("personal", c1_ref, "chunk 1");
+        let c2 = object("personal", c2_ref, "chunk 2");
+        store
+            .raw_object_put_chunked(&[c1.clone(), c2.clone()], &manifest)
+            .unwrap();
+        // Idempotent exact replay succeeds.
+        store
+            .raw_object_put_chunked(&[c1.clone(), c2.clone()], &manifest)
+            .unwrap();
+        // Swapped order or subset/superset of existing manifest returns RawObjectConflict cleanly.
+        assert!(matches!(
+            store.raw_object_put_chunked(&[c2, c1.clone()], &manifest),
+            Err(crate::StoreError::RawObjectConflict)
+        ));
+        assert!(matches!(
+            store.raw_object_put_chunked(&[c1], &manifest),
+            Err(crate::StoreError::RawObjectConflict)
+        ));
+
+        // raw_objects_mark_synced clears rejected_status & rejected_unix_nano.
+        store
+            .raw_object_quarantine("personal", c1_ref, 413)
+            .unwrap();
+        assert_eq!(
+            store
+                .raw_objects_stats("personal")
+                .unwrap()
+                .quarantined_objects,
+            1
+        );
+        store
+            .raw_objects_mark_synced("personal", &[c1_ref.to_string()])
+            .unwrap();
+        let stats = store.raw_objects_stats("personal").unwrap();
+        assert_eq!(stats.quarantined_objects, 0);
+        assert_eq!(stats.last_rejection_status, None);
     }
 }

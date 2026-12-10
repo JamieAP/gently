@@ -156,30 +156,17 @@ pub(crate) fn unwrap_file_keys(
     files: &[Vec<Stanza>],
     timeout: Duration,
 ) -> Result<Vec<UnwrappedKey>> {
-    let mut estimated_capacity = plugin
-        .identities
-        .iter()
-        .map(|id| 32usize.saturating_add(id.len()))
-        .sum::<usize>()
-        .saturating_add(64);
-    for stanzas in files {
-        for stanza in stanzas {
-            if SE_STANZA_TAGS.contains(&stanza.tag.as_str()) {
-                estimated_capacity = estimated_capacity.saturating_add(128 + stanza.body.len() * 2);
-            }
-        }
-    }
-    let mut request = Zeroizing::new(Vec::with_capacity(
-        estimated_capacity.min(MAX_SESSION_REQUEST),
-    ));
+    let mut exact_capacity = 8usize; // "-> done\n\n"
     for identity in &plugin.identities {
-        write_stanza(&mut request, "add-identity", &[identity.as_str()], &[]);
-        if request.len() > MAX_SESSION_REQUEST {
+        // "-> add-identity " + identity + "\n\n"
+        exact_capacity = exact_capacity.saturating_add(18 + identity.len());
+        if exact_capacity > MAX_SESSION_REQUEST {
             return Err(Error::Oversized("secure enclave session request"));
         }
     }
     for (index, stanzas) in files.iter().enumerate() {
         let mut forwarded = 0usize;
+        let idx_len = index.checked_ilog10().map(|d| d as usize + 1).unwrap_or(1);
         for stanza in stanzas {
             if !SE_STANZA_TAGS.contains(&stanza.tag.as_str()) {
                 continue;
@@ -190,21 +177,49 @@ pub(crate) fn unwrap_file_keys(
                     "ciphertext header exceeds secure enclave stanza limit",
                 ));
             }
+            let arg_bytes: usize = stanza.args.iter().map(String::len).sum();
             if stanza.args.len() > MAX_SE_STANZA_ARGS
-                || stanza.args.iter().map(String::len).sum::<usize>() > MAX_SE_STANZA_ARG_BYTES
+                || arg_bytes > MAX_SE_STANZA_ARG_BYTES
                 || stanza.body.len() > MAX_SE_STANZA_BODY_BYTES
             {
                 return Err(Error::Oversized("secure enclave ciphertext stanza"));
             }
-            let mut args = vec![index.to_string(), stanza.tag.clone()];
-            args.extend(stanza.args.iter().cloned());
-            write_stanza(&mut request, "recipient-stanza", &args, &stanza.body);
-            if request.len() > MAX_SESSION_REQUEST {
+            let b64_len = stanza.body.len().div_ceil(3) * 4;
+            let body_lines_bytes = b64_len
+                + (b64_len / COLUMNS)
+                + if b64_len.is_multiple_of(COLUMNS) {
+                    2
+                } else {
+                    1
+                };
+            // "-> recipient-stanza " (20) + index + " " + tag + space-prefixed args + "\n" + body
+            let stanza_len = 22usize
+                .saturating_add(idx_len)
+                .saturating_add(stanza.tag.len())
+                .saturating_add(stanza.args.len())
+                .saturating_add(arg_bytes)
+                .saturating_add(body_lines_bytes);
+            exact_capacity = exact_capacity.saturating_add(stanza_len);
+            if exact_capacity > MAX_SESSION_REQUEST {
                 return Err(Error::Oversized("secure enclave session request"));
             }
         }
         if forwarded == 0 {
             return Err(Error::Crypto("no matching reader identity"));
+        }
+    }
+    let mut request = Zeroizing::new(Vec::with_capacity(exact_capacity));
+    for identity in &plugin.identities {
+        write_stanza(&mut request, "add-identity", &[identity.as_str()], &[]);
+    }
+    for (index, stanzas) in files.iter().enumerate() {
+        for stanza in stanzas {
+            if !SE_STANZA_TAGS.contains(&stanza.tag.as_str()) {
+                continue;
+            }
+            let mut args = vec![index.to_string(), stanza.tag.clone()];
+            args.extend(stanza.args.iter().cloned());
+            write_stanza(&mut request, "recipient-stanza", &args, &stanza.body);
         }
     }
     write_stanza(&mut request, "done", &[] as &[&str], &[]);
@@ -405,7 +420,7 @@ impl<R: Read> ZeroizingLineReader<R> {
     }
 
     fn read_line(&mut self) -> Result<Zeroizing<String>> {
-        let mut out = Zeroizing::new(Vec::new());
+        let mut out = Zeroizing::new(Vec::with_capacity(MAX_PLUGIN_LINE_BYTES));
         loop {
             if self.pos >= self.filled {
                 self.pos = 0;

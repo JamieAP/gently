@@ -56,6 +56,7 @@ def public_setup(gently, check=False):
         "GENTLY_READER_IDENTITY",
         "GENTLY_BROKER_IDENTITY",
         "GENTLY_RAW_IDENTITY",
+        "GENTLY_HOSTS",
     ):
         config_env.pop(var, None)
     try:
@@ -109,6 +110,7 @@ def apply_schema(node, repo, environment, should_stop=lambda: False):
     schema_env.pop("GENTLY_TOKEN", None)
     schema_env.pop("GENTLY_READ_TOKEN", None)
     schema_env.pop("GENTLY_RAW_IDENTITY", None)
+    schema_env.pop("GENTLY_HOSTS", None)
     worker = repo / "worker"
     if local_d1(node, worker, schema_env, ["execute"], "--file", "schema.sql", should_stop=should_stop) != 0:
         raise RuntimeError("Cannot apply worker/schema.sql to local D1; in worker, run "
@@ -144,6 +146,10 @@ def broker_identity_descriptor():
                 metadata.st_mode & 0o077 or metadata.st_nlink != 1:
             raise ValueError()
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if descriptor < 3:
+            duped = fcntl.fcntl(descriptor, fcntl.F_DUPFD_CLOEXEC, 3)
+            os.close(descriptor)
+            descriptor = duped
     except (OSError, ValueError):
         raise RuntimeError("GENTLY_BROKER_IDENTITY must name an absolute, owner-only (0600) regular "
             "reader identity file; the serving exporter inherits it as a private descriptor.") from None
@@ -202,8 +208,88 @@ def exporter_command(gently, identity_fd):
 def signal_group(child, value):
     try:
         os.killpg(child.pid, value)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
+
+
+def _pid_is_collector_supervisor(pid):
+    euid = os.geteuid()
+    proc_status = Path(f"/proc/{pid}/status")
+    proc_cmdline = Path(f"/proc/{pid}/cmdline")
+    if proc_status.exists() and proc_cmdline.exists():
+        try:
+            uid_match = False
+            for line in proc_status.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("Uid:"):
+                    parts = line.split()[1:]
+                    uid_match = bool(parts) and int(parts[0]) == euid
+                    break
+            if not uid_match:
+                return False
+            args = [part for part in proc_cmdline.read_bytes().decode("utf-8", errors="ignore").split("\0") if part]
+            if not args or not Path(args[0]).name.lower().startswith("python"):
+                return False
+            i = 1
+            while i < len(args):
+                arg = args[i]
+                if arg == "--":
+                    i += 1
+                    break
+                if arg in ("-W", "-X", "--check-hash-based-pycs"):
+                    i += 2
+                    continue
+                if arg in ("-c", "-m"):
+                    return False
+                if arg.startswith("-"):
+                    i += 1
+                    continue
+                return Path(arg).name == "collector-supervise.py"
+            return i < len(args) and Path(args[i]).name == "collector-supervise.py"
+        except (OSError, ValueError):
+            return False
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "uid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if out.returncode != 0:
+            return False
+        stripped = out.stdout.strip()
+        if not stripped:
+            return False
+        parts = stripped.split(None, 1)
+        if len(parts) != 2 or int(parts[0]) != euid:
+            return False
+        cmd = parts[1]
+        exe_match = re.match(r"^(?:[^\s]*[/\\])?python[^\s]*\s+(.*)$", cmd, re.IGNORECASE)
+        if not exe_match:
+            return False
+        rest = exe_match.group(1).lstrip()
+        while rest.startswith("-"):
+            tokens = rest.split(None, 1)
+            tok = tokens[0]
+            tail = tokens[1].lstrip() if len(tokens) > 1 else ""
+            if tok == "--":
+                rest = tail
+                break
+            if tok in ("-c", "-m") or tok.startswith(("-c", "-m")):
+                return False
+            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+                rest_tokens = rest.split(None, 2)
+                if len(rest_tokens) < 3:
+                    return False
+                rest = rest_tokens[2].lstrip()
+                continue
+            rest = tail
+        m = re.match(r"^(?:(?P<prefix>[^\n]*?)[/\\])?collector-supervise\.py(?:\s|$)", rest)
+        if not m:
+            return False
+        prefix = m.group("prefix") or ""
+        return not re.search(r"\.(?:py|pyc|pyo|sh)\s", prefix, re.IGNORECASE)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
 
 
 def group_alive(child):
@@ -277,10 +363,16 @@ def acquire_supervisor_lock(setup, replace=False):
                 if raw.isdigit():
                     pid = int(raw)
                     if pid > 1 and pid != os.getpid() and pid != signaled_pid:
+                        if not _pid_is_collector_supervisor(pid):
+                            raise RuntimeError(
+                                "Lock file PID does not match a running collector supervisor; refusing --replace."
+                            )
                         try:
                             os.kill(pid, signal.SIGTERM)
                             signaled_pid = pid
-                        except (ProcessLookupError, PermissionError):
+                        except PermissionError:
+                            signaled_pid = pid
+                        except ProcessLookupError:
                             pass
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -316,6 +408,8 @@ def main():
         if identity_fd is not None:
             os.set_inheritable(identity_fd, True)
         environment.pop("GENTLY_BROKER_IDENTITY", None)
+        environment.pop("GENTLY_RAW_IDENTITY", None)
+        environment.pop("GENTLY_HOSTS", None)
         os.execvpe(gently, exporter_command(gently, identity_fd), environment)
     args = sys.argv[1:]
     replace = False
@@ -345,6 +439,8 @@ def main():
             signal.signal(signal.SIGHUP, stop)
         environment = local_environment(setup)
         environment.pop("GENTLY_BROKER_IDENTITY", None)
+        environment.pop("GENTLY_RAW_IDENTITY", None)
+        environment.pop("GENTLY_HOSTS", None)
         apply_schema(node, repo, environment, should_stop=lambda: stopping)
         if stopping:
             return 0

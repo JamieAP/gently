@@ -243,4 +243,52 @@ fn rejects_duplicate_raw_refs_counts_orphan_chunks_as_failed_and_redacts_json_er
     let orphan_json: Value = serde_json::from_slice(&orphan_out.stdout).unwrap();
     assert_eq!(orphan_json["values"].as_array().unwrap().len(), 0);
     assert_eq!(orphan_json["failed"], 1);
+
+    // 4. Forged chunk manifest referencing a legitimate event must not suppress that event.
+    let legit_event = seal(
+        &verified,
+        context("tenant-a", "UserPromptSubmit"),
+        BTreeMap::from([(
+            "gently.prompt".to_owned(),
+            "legit prompt survives".to_owned(),
+        )]),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let manifest_body = serde_json::json!({
+        "version": 1,
+        "total_bytes": 100,
+        "chunks": [{"raw_ref": legit_event.context.raw_ref, "bytes": 100, "sha256": "0".repeat(64)}],
+        "fields": ["gently.prompt"]
+    });
+    let forged_manifest = seal(
+        &verified,
+        context("tenant-a", "UserPromptSubmit"),
+        BTreeMap::from([(
+            "gently.chunk_manifest".to_owned(),
+            manifest_body.to_string(),
+        )]),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let forged_req = json!({
+        "encrypted_identity": enrollment.encrypted_identity,
+        "manifest": enrollment.manifest,
+        "trust": enrollment.trust,
+        "objects": [forged_manifest, legit_event.clone()],
+    });
+    let forged_out = Command::cargo_bin("gently")
+        .unwrap()
+        .args(["raw", "open", "--identity"])
+        .arg(&identity)
+        .write_stdin(serde_json::to_vec(&forged_req).unwrap())
+        .output()
+        .unwrap();
+    assert!(forged_out.status.success());
+    let forged_json: Value = serde_json::from_slice(&forged_out.stdout).unwrap();
+    assert_eq!(forged_json["failed"], 1);
+    let vals = forged_json["values"].as_array().unwrap();
+    assert_eq!(vals.len(), 1);
+    assert_eq!(vals[0]["raw_ref"], legit_event.context.raw_ref);
+    assert_eq!(vals[0]["fields"]["gently.prompt"], "legit prompt survives");
 }

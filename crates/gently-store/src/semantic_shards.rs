@@ -685,13 +685,20 @@ impl Store {
                oldest_indexed_start_unix_nano, indexed_docs, updated_unix_nano
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(tenant_id, model_id, dim, scope) DO UPDATE SET
-               last_indexed_start_unix_nano = MAX(semantic_watermarks.last_indexed_start_unix_nano, excluded.last_indexed_start_unix_nano),
+               last_indexed_start_unix_nano = CASE
+                 WHEN excluded.indexed_docs = 0 THEN semantic_watermarks.last_indexed_start_unix_nano
+                 ELSE MAX(semantic_watermarks.last_indexed_start_unix_nano, excluded.last_indexed_start_unix_nano)
+               END,
                oldest_indexed_start_unix_nano = CASE
+                 WHEN excluded.indexed_docs = 0 THEN semantic_watermarks.oldest_indexed_start_unix_nano
                  WHEN semantic_watermarks.indexed_docs = 0 THEN excluded.oldest_indexed_start_unix_nano
                  ELSE MIN(semantic_watermarks.oldest_indexed_start_unix_nano, excluded.oldest_indexed_start_unix_nano)
                END,
-               indexed_docs = excluded.indexed_docs,
-               updated_unix_nano = excluded.updated_unix_nano",
+               indexed_docs = CASE
+                 WHEN excluded.indexed_docs = 0 THEN semantic_watermarks.indexed_docs
+                 ELSE MAX(semantic_watermarks.indexed_docs, excluded.indexed_docs)
+               END,
+               updated_unix_nano = MAX(semantic_watermarks.updated_unix_nano, excluded.updated_unix_nano)",
             params![
                 wm.tenant_id,
                 wm.model_id,

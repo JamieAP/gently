@@ -21,6 +21,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import resource
 import signal
 import socket
@@ -386,22 +387,82 @@ def refuse_unsafe_socket_path(socket_path: Path) -> None:
 
 
 def _pid_is_semantic_worker(pid: int) -> bool:
+    euid = os.geteuid()
+    proc_status = Path(f"/proc/{pid}/status")
     proc_cmdline = Path(f"/proc/{pid}/cmdline")
-    if proc_cmdline.exists():
+    if proc_status.exists() and proc_cmdline.exists():
         try:
-            args = proc_cmdline.read_bytes().decode("utf-8", errors="ignore").split("\0")
-            return any("gently-semantic-worker.py" in arg for arg in args)
-        except OSError:
+            uid_match = False
+            for line in proc_status.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("Uid:"):
+                    parts = line.split()[1:]
+                    uid_match = bool(parts) and int(parts[0]) == euid
+                    break
+            if not uid_match:
+                return False
+            args = [part for part in proc_cmdline.read_bytes().decode("utf-8", errors="ignore").split("\0") if part]
+            if not args or not Path(args[0]).name.lower().startswith("python"):
+                return False
+            i = 1
+            while i < len(args):
+                arg = args[i]
+                if arg == "--":
+                    i += 1
+                    break
+                if arg in ("-W", "-X", "--check-hash-based-pycs"):
+                    i += 2
+                    continue
+                if arg in ("-c", "-m"):
+                    return False
+                if arg.startswith("-"):
+                    i += 1
+                    continue
+                return Path(arg).name == "gently-semantic-worker.py"
+            return i < len(args) and Path(args[i]).name == "gently-semantic-worker.py"
+        except (OSError, ValueError):
             return False
     try:
         import subprocess
         out = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            ["ps", "-p", str(pid), "-o", "uid=,command="],
             capture_output=True,
             text=True,
             timeout=2.0,
         )
-        return out.returncode == 0 and "gently-semantic-worker.py" in out.stdout
+        if out.returncode != 0:
+            return False
+        stripped = out.stdout.strip()
+        if not stripped:
+            return False
+        parts = stripped.split(None, 1)
+        if len(parts) != 2 or int(parts[0]) != euid:
+            return False
+        cmd = parts[1]
+        exe_match = re.match(r"^(?:[^\s]*[/\\])?python[^\s]*\s+(.*)$", cmd, re.IGNORECASE)
+        if not exe_match:
+            return False
+        rest = exe_match.group(1).lstrip()
+        while rest.startswith("-"):
+            tokens = rest.split(None, 1)
+            tok = tokens[0]
+            tail = tokens[1].lstrip() if len(tokens) > 1 else ""
+            if tok == "--":
+                rest = tail
+                break
+            if tok in ("-c", "-m") or tok.startswith(("-c", "-m")):
+                return False
+            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+                rest_tokens = rest.split(None, 2)
+                if len(rest_tokens) < 3:
+                    return False
+                rest = rest_tokens[2].lstrip()
+                continue
+            rest = tail
+        m = re.match(r"^(?:(?P<prefix>[^\n]*?)[/\\])?gently-semantic-worker\.py(?:\s|$)", rest)
+        if not m:
+            return False
+        prefix = m.group("prefix") or ""
+        return not re.search(r"\.(?:py|pyc|pyo|sh)\s", prefix, re.IGNORECASE)
     except Exception:
         return False
 
@@ -444,7 +505,9 @@ def acquire_worker_lock(lock_path: Path, replace: bool = False) -> int:
                         try:
                             os.kill(pid, signal.SIGTERM)
                             signaled_pid = pid
-                        except (ProcessLookupError, PermissionError):
+                        except PermissionError:
+                            signaled_pid = pid
+                        except ProcessLookupError:
                             pass
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -479,8 +542,8 @@ def _peer_uid_matches(sock: socket.socket) -> bool:
             return False
     if hasattr(socket, "SO_PEERCRED"):
         try:
-            raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iii"))
-            _pid, uid, _gid = struct.unpack("iii", raw)
+            raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+            _pid, uid, _gid = struct.unpack("iII", raw)
             return uid == euid
         except OSError:
             return False
@@ -500,7 +563,7 @@ class _UdsServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         return _peer_uid_matches(request)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._conn_sem.acquire(timeout=2.0):
+        if not self._conn_sem.acquire(timeout=0.05):
             self.shutdown_request(request)
             return
         try:
@@ -523,8 +586,14 @@ class _LineJsonHandler(socketserver.StreamRequestHandler):
 
     def handle(self) -> None:
         server: _UdsServer = self.server  # type: ignore[assignment]
+        conn_deadline = time.monotonic() + SOCKET_IO_TIMEOUT_S
+        empty_lines = 0
         while True:
+            remaining = conn_deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
+                self.request.settimeout(remaining)
                 raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
             except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
                 break
@@ -536,6 +605,9 @@ class _LineJsonHandler(socketserver.StreamRequestHandler):
                 break
             line = raw.strip()
             if not line:
+                empty_lines += 1
+                if empty_lines > 8:
+                    break
                 continue
             try:
                 req = json.loads(line.decode("utf-8"))
@@ -549,6 +621,7 @@ class _LineJsonHandler(socketserver.StreamRequestHandler):
 
     def _safe_send_json(self, resp: dict[str, Any]) -> bool:
         try:
+            self.request.settimeout(SOCKET_IO_TIMEOUT_S)
             self._send_json(resp)
             return True
         except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
@@ -577,6 +650,8 @@ def check_socket(socket_path: Path, timeout: float = 5.0) -> dict[str, Any]:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(str(socket_path))
+        if not _peer_uid_matches(sock):
+            raise RuntimeError(f"Unsafe semantic socket peer UID: {socket_path}")
         sock.sendall(b'{"op":"health"}\n')
         chunks: list[bytes] = []
         total = 0

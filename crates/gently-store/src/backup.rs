@@ -35,7 +35,7 @@ impl Store {
         device: &str,
     ) -> Result<()> {
         for path in sqlite_paths(source) {
-            private_fs::harden_existing_file(&path)?;
+            private_fs::verify_private_readonly(&path)?;
         }
         let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         crate::harden_connection(&source)?;
@@ -89,8 +89,61 @@ fn snapshot(source: &Connection, destination: &Path) -> Result<Connection> {
 fn validate_encrypted_schema(connection: &Connection, require_backup_metadata: bool) -> Result<()> {
     let no_executable_objects: bool = connection.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type NOT IN ('table', 'index'))
-         AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE upper(COALESCE(sql, '')) LIKE 'CREATE VIRTUAL%')
-         AND (?1 = 0 OR EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backup_metadata'))",
+         AND NOT EXISTS(SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND type = 'virtual')
+         AND NOT EXISTS(
+           SELECT 1 FROM sqlite_master
+           WHERE type = 'table'
+             AND name NOT IN ('health', 'backup_metadata')
+             AND (
+               upper(COALESCE(sql, '')) LIKE '%GENERATED%'
+               OR upper(COALESCE(sql, '')) LIKE '%CHECK%'
+               OR replace(upper(COALESCE(sql, '')), ' ', '') LIKE '%DEFAULT(%'
+             )
+         )
+         AND NOT EXISTS(
+           SELECT 1 FROM sqlite_master
+           WHERE type = 'table'
+             AND name IN ('health', 'backup_metadata')
+             AND (
+               upper(COALESCE(sql, '')) LIKE '%GENERATED%'
+               OR replace(upper(COALESCE(sql, '')), ' ', '') LIKE '%DEFAULT(%'
+               OR (
+                 upper(COALESCE(sql, '')) LIKE '%CHECK%'
+                 AND replace(upper(COALESCE(sql, '')), ' ', '') NOT LIKE '%CHECK(ID=1)%'
+               )
+             )
+         )
+         AND NOT EXISTS(
+           SELECT 1 FROM sqlite_master m
+           WHERE m.type = 'index'
+             AND (
+               upper(COALESCE(m.sql, '')) LIKE '% WHERE %'
+               OR EXISTS(SELECT 1 FROM pragma_index_xinfo(m.name) WHERE cid = -2)
+             )
+         )
+         AND (?1 = 0 OR EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backup_metadata'))
+         AND (?1 = 0 OR (
+           NOT EXISTS(
+             SELECT 1 FROM sqlite_master
+             WHERE type = 'table'
+               AND name NOT IN (
+                 'open_spans', 'outbox', 'counters', 'turn_ordinals', 'quarantine',
+                 'raw_objects', 'raw_object_dependencies', 'capture_health', 'turn_starts',
+                 'transcript_cursors', 'usage_backfill', 'health',
+                 'semantic_shards', 'semantic_shard_spans', 'semantic_watermarks',
+                 'backup_metadata', 'sqlite_sequence'
+               )
+           )
+           AND NOT EXISTS(
+             SELECT 1 FROM sqlite_master
+             WHERE type = 'index'
+               AND name NOT LIKE 'sqlite_autoindex_%'
+               AND name NOT IN (
+                 'raw_objects_pending', 'turn_starts_by_time', 'transcript_cursors_session',
+                 'semantic_shards_lookup', 'semantic_shard_spans_by_shard'
+               )
+           )
+         ))",
         [i64::from(require_backup_metadata)],
         |row| row.get(0),
     )?;
@@ -716,5 +769,69 @@ mod tests {
             Store::restore_backup(&no_meta, &dir.path().join("out3.db"), "synthetic", "writer"),
             Err(StoreError::InvalidBackup)
         ));
+
+        // Whitespace-padded CREATE  VIRTUAL TABLE must be caught via pragma_table_list.
+        let with_virtual = dir.path().join("virtual.db");
+        std::fs::copy(&backup, &with_virtual).unwrap();
+        let vconn = Connection::open(&with_virtual).unwrap();
+        vconn.execute_batch("PRAGMA writable_schema = ON; INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql) VALUES ('table', 'v_rtree', 'v_rtree', 0, 'CREATE  VIRTUAL TABLE v_rtree USING rtree(id, minX, maxX)'); PRAGMA writable_schema = OFF;").unwrap();
+        drop(vconn);
+        assert!(matches!(
+            Store::restore_backup(
+                &with_virtual,
+                &dir.path().join("out4.db"),
+                "synthetic",
+                "writer"
+            ),
+            Err(StoreError::InvalidBackup)
+        ));
+
+        // Expression indexes and unexpected tables must be rejected.
+        let with_expr = dir.path().join("expr.db");
+        std::fs::copy(&backup, &with_expr).unwrap();
+        Connection::open(&with_expr)
+            .unwrap()
+            .execute_batch("CREATE INDEX evil_expr ON outbox(hex(zeroblob(16)));")
+            .unwrap();
+        assert!(matches!(
+            Store::restore_backup(
+                &with_expr,
+                &dir.path().join("out5.db"),
+                "synthetic",
+                "writer"
+            ),
+            Err(StoreError::InvalidBackup)
+        ));
+
+        let with_extra_table = dir.path().join("extra.db");
+        std::fs::copy(&backup, &with_extra_table).unwrap();
+        Connection::open(&with_extra_table)
+            .unwrap()
+            .execute_batch("CREATE TABLE sneaky_extra (x TEXT);")
+            .unwrap();
+        assert!(matches!(
+            Store::restore_backup(
+                &with_extra_table,
+                &dir.path().join("out6.db"),
+                "synthetic",
+                "writer"
+            ),
+            Err(StoreError::InvalidBackup)
+        ));
+
+        // Owner-read-only 0400 backup restores cleanly without mutating backup permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_backup = dir.path().join("ro-backup.db");
+            std::fs::copy(&backup, &ro_backup).unwrap();
+            std::fs::set_permissions(&ro_backup, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let ro_dest = dir.path().join("ro-restored.db");
+            Store::restore_backup(&ro_backup, &ro_dest, "synthetic", "writer").unwrap();
+            assert_eq!(
+                std::fs::metadata(&ro_backup).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
     }
 }

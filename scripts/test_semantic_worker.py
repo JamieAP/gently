@@ -306,6 +306,42 @@ class SemanticWorkerTests(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=2)
 
+    def test_empty_line_flood_and_peer_uid_and_pid_identity_checks(self):
+        from unittest import mock
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2.0)
+            s.connect(str(self.sock_path))
+            s.sendall(b"\n" * 10)
+            self.assertEqual(s.recv(1024), b"")
+
+        health = worker.check_socket(self.sock_path)
+        self.assertTrue(health["ok"])
+
+        with mock.patch.object(worker, "_peer_uid_matches", return_value=False):
+            with self.assertRaises(RuntimeError) as ctx:
+                worker.check_socket(self.sock_path)
+            self.assertIn("Unsafe semantic socket peer UID", str(ctx.exception))
+
+        euid = os.geteuid()
+        with mock.patch("pathlib.Path.exists", return_value=False):
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} grep gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} grep /usr/bin/python3 gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 -c gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 -u -c gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 other.py gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 other.py /repo/scripts/gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid + 1} python3 /repo/scripts/gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} /usr/bin/python3 -u /tmp/repo with spaces/scripts/gently-semantic-worker.py --idle-timeout 900\n")):
+                self.assertTrue(worker._pid_is_semantic_worker(12345))
+
 
 if __name__ == "__main__":
     unittest.main()

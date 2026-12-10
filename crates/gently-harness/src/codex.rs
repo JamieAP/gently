@@ -39,10 +39,12 @@ impl Harness for Codex {
 
     fn parse(&self, raw: &serde_json::Value) -> Result<Parsed, HarnessError> {
         let event_owned = str_field(raw, "hook_event_name")
+            .filter(|s| !s.is_empty())
             .ok_or(HarnessError::MissingField("hook_event_name"))?;
         let event = event_owned.as_str();
-        let session_id =
-            str_field(raw, "session_id").ok_or(HarnessError::MissingField("session_id"))?;
+        let session_id = str_field(raw, "session_id")
+            .filter(|s| !s.is_empty())
+            .ok_or(HarnessError::MissingField("session_id"))?;
         let cwd = str_field(raw, "cwd").unwrap_or_default();
         let transcript_path = str_field(raw, "transcript_path");
         let turn_id = str_field(raw, "turn_id").filter(|id| !id.is_empty());
@@ -118,7 +120,9 @@ impl Harness for Codex {
                 }]
             }
             "PreToolUse" => {
-                let tool_name = str_field(raw, "tool_name").unwrap_or_default();
+                let tool_name = str_field(raw, "tool_name")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".into());
                 let attrs = tool_attrs(raw, event, &tool_name);
                 vec![SpanOp::OpenTool {
                     tool_use_id: str_field(raw, "tool_use_id").filter(|id| !id.is_empty()),
@@ -127,7 +131,9 @@ impl Harness for Codex {
                 }]
             }
             "PostToolUse" => {
-                let tool_name = str_field(raw, "tool_name").unwrap_or_default();
+                let tool_name = str_field(raw, "tool_name")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".into());
                 let mut attrs = tool_attrs(raw, event, &tool_name);
                 let status = tool_status(&tool_name, raw.get("tool_response"));
                 if let Some(resp) = raw.get("tool_response") {
@@ -987,5 +993,21 @@ mod tests {
             assert_eq!(parsed.agent_id, None);
             assert!(matches!(&parsed.ops[..], [SpanOp::Mark { name, .. }] if name == event));
         }
+    }
+
+    #[test]
+    fn rejects_empty_event_or_session_and_defaults_empty_tool_name() {
+        assert!(Codex
+            .parse(&json!({"hook_event_name":"","session_id":"s"}))
+            .is_err());
+        assert!(Codex
+            .parse(&json!({"hook_event_name":"Stop","session_id":""}))
+            .is_err());
+        let pre = Codex
+            .parse(&json!({"hook_event_name":"PreToolUse","session_id":"s"}))
+            .unwrap();
+        assert!(
+            matches!(&pre.ops[..], [SpanOp::OpenTool { tool_name, .. }] if tool_name == "unknown")
+        );
     }
 }

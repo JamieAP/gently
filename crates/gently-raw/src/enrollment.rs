@@ -128,6 +128,9 @@ fn finish(
 }
 
 pub fn decode_encrypted_identity(encoded: &str) -> Result<String> {
+    if encoded.len() > (64 * 1024usize).div_ceil(3) * 4 {
+        return Err(Error::Oversized("encrypted reader"));
+    }
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| Error::Invalid("invalid encrypted reader encoding"))?;

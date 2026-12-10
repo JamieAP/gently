@@ -35,6 +35,37 @@ struct Request {
     objects: Vec<RawObject>,
 }
 
+struct BoundedZeroizingWriter {
+    buf: Zeroizing<Vec<u8>>,
+    limit: usize,
+}
+
+impl BoundedZeroizingWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::new()),
+            limit,
+        }
+    }
+}
+
+impl Write for BoundedZeroizingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "open output exceeds 128 MiB limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn run(identity: &Path, pinned_trust: Option<&Path>) -> anyhow::Result<()> {
     let _ = crate::disable_core_dumps();
     let mut raw = Zeroizing::new(Vec::new());
@@ -50,13 +81,12 @@ pub fn run(identity: &Path, pinned_trust: Option<&Path>) -> anyhow::Result<()> {
     raw.zeroize();
     drop(raw);
     let output = open_export(identity, pinned_trust, request)?;
-    let encoded = Zeroizing::new(serde_json::to_vec(&output)?);
-    ensure!(
-        encoded.len() <= MAX_OUTPUT_BYTES,
-        "open output exceeds 128 MiB limit"
-    );
+    let mut bounded = BoundedZeroizingWriter::new(MAX_OUTPUT_BYTES);
+    serde_json::to_writer(&mut bounded, &output)
+        .map_err(|_| anyhow::anyhow!("open output exceeds 128 MiB limit"))?;
+    drop(output);
     let mut stdout = std::io::stdout().lock();
-    stdout.write_all(&encoded)?;
+    stdout.write_all(&bounded.buf)?;
     stdout.write_all(b"\n")?;
     Ok(())
 }
@@ -68,10 +98,9 @@ fn open_export(
 ) -> anyhow::Result<OutputDocument> {
     ensure!(request.objects.len() <= MAX_OBJECTS, "too many raw objects");
     let verified = if let Some(trust_path) = pinned_trust {
-        gently_store::private_fs::harden_existing_file(trust_path)
-            .context("pinned trust path is unsafe or unreadable")?;
         let mut bytes = Vec::new();
-        std::fs::File::open(trust_path)?
+        crate::local_raw::open_regular_owned_file(trust_path)
+            .context("pinned trust path is unsafe or unreadable")?
             .take(64 * 1024 + 1)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= 64 * 1024, "pinned trust exceeds 64 KiB");
@@ -178,15 +207,15 @@ fn open_objects(
             Err(_) => failed += 1,
         }
     }
-    // Chunk parts are listed by their manifest; they are not events of their own.
-    let mut parts: BTreeSet<String> = BTreeSet::new();
+    let is_chunk_data_payload = |payload: &RawPayload| -> bool {
+        payload.fields.len() == 1 && payload.fields.contains_key(CHUNK_DATA_FIELD)
+    };
     let mut manifests: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut corrupt_manifests: BTreeSet<String> = BTreeSet::new();
     for (raw_ref, payload) in &payloads {
         match chunk_manifest(payload) {
             Ok(Some(manifest)) => {
                 let refs: Vec<String> = manifest.chunks.iter().map(|c| c.raw_ref.clone()).collect();
-                parts.extend(refs.iter().cloned());
                 manifests.insert(raw_ref.clone(), refs);
             }
             Ok(None) => {}
@@ -199,40 +228,51 @@ fn open_objects(
     for raw_ref in &corrupt_manifests {
         payloads.remove(raw_ref);
     }
+    let mut consumed_manifests: BTreeSet<String> = BTreeSet::new();
     let mut values: Vec<OpenedEntry> = Vec::new();
     for (raw_ref, refs) in &manifests {
-        let mut chunks = Vec::with_capacity(refs.len());
-        let mut complete = true;
-        for part in refs {
-            match payloads.remove(part) {
-                Some(payload) => chunks.push(payload),
-                None => {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        let Some(head) = payloads.remove(raw_ref) else {
-            failed += 1;
-            continue;
-        };
+        let complete = payloads.get(raw_ref).is_some_and(|head| {
+            let mut seen_parts = BTreeSet::new();
+            refs.iter().all(|part| {
+                seen_parts.insert(part.as_str())
+                    && part != raw_ref
+                    && payloads.get(part).is_some_and(|chunk| {
+                        is_chunk_data_payload(chunk)
+                            && chunk.context.tenant_id == head.context.tenant_id
+                            && chunk.context.device_id == head.context.device_id
+                            && chunk.context.key_epoch == head.context.key_epoch
+                            && chunk.context.session_id == head.context.session_id
+                            && chunk.context.harness == head.context.harness
+                            && chunk.context.event == head.context.event
+                            && chunk.context.raw_ref == *part
+                    })
+            })
+        });
         if complete {
+            let head = payloads.remove(raw_ref).expect("verified manifest head");
+            let mut chunks: Vec<RawPayload> = Vec::with_capacity(refs.len());
+            for part in refs {
+                chunks.push(payloads.remove(part).expect("verified chunk part"));
+            }
+            consumed_manifests.insert(raw_ref.clone());
             match assemble_chunked(&head, &chunks) {
                 Ok(payload) => values.push(entry(raw_ref, &payload)),
                 Err(_) => failed += 1,
             }
         } else {
+            consumed_manifests.insert(raw_ref.clone());
             failed += 1;
         }
     }
     for (raw_ref, payload) in payloads {
-        if !parts.contains(&raw_ref) && !manifests.contains_key(&raw_ref) {
-            if payload.fields.contains_key(CHUNK_DATA_FIELD) {
-                // Unreferenced/orphan raw chunk must not surface as a normal opened entry.
-                failed += 1;
-            } else {
-                values.push(entry(&raw_ref, &payload));
-            }
+        if consumed_manifests.contains(&raw_ref) {
+            continue;
+        }
+        if payload.fields.contains_key(CHUNK_DATA_FIELD) {
+            // Unreferenced/orphan raw chunk must not surface as a normal opened entry.
+            failed += 1;
+        } else {
+            values.push(entry(&raw_ref, &payload));
         }
     }
     values.sort_by(|a, b| a.raw_ref.cmp(&b.raw_ref));

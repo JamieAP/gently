@@ -435,6 +435,11 @@ pub fn seal_chunked(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
+    if span_ids.len() > 256 {
+        return Err(Error::Invalid(
+            "chunked raw payload exceeds maximum span bindings",
+        ));
+    }
     let mut objects = Vec::new();
     let mut descriptors = Vec::new();
     for (index, bytes) in serialized.chunks(RAW_CHUNK_BYTES).enumerate() {
@@ -550,9 +555,13 @@ fn encode_payload_zeroizing(payload: &RawPayload) -> Result<Zeroizing<Vec<u8>>> 
         .tenant_id
         .len()
         .saturating_add(payload.context.device_id.len())
+        .saturating_add(payload.context.raw_ref.len())
         .saturating_add(payload.context.session_id.len())
+        .saturating_add(json_escaped_extra(&payload.context.session_id))
         .saturating_add(payload.context.harness.len())
+        .saturating_add(json_escaped_extra(&payload.context.harness))
         .saturating_add(payload.context.event.len())
+        .saturating_add(json_escaped_extra(&payload.context.event))
         .saturating_add(256);
     let cap = field_bytes
         .saturating_add(binding_bytes)
@@ -570,9 +579,21 @@ pub fn chunk_manifest(payload: &RawPayload) -> Result<Option<RawChunkManifest>> 
     let Some(value) = payload.fields.get(CHUNK_MANIFEST_FIELD) else {
         return Ok(None);
     };
+    if payload.fields.len() != 1 {
+        return Err(Error::Invalid(
+            "raw chunk manifest contains unexpected fields",
+        ));
+    }
     let manifest: RawChunkManifest =
         serde_json::from_str(value).map_err(|_| Error::Invalid("raw chunk manifest is invalid"))?;
     validate_chunk_manifest(&manifest)?;
+    if manifest
+        .chunks
+        .iter()
+        .any(|chunk| chunk.raw_ref == payload.context.raw_ref)
+    {
+        return Err(Error::Invalid("raw chunk manifest cannot reference itself"));
+    }
     Ok(Some(manifest))
 }
 
@@ -1223,7 +1244,11 @@ fn open_regular_identity_file(path: &Path) -> Result<std::fs::File> {
         let fd = unsafe {
             libc::open(
                 path_cstr.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                libc::O_RDONLY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_NOCTTY
+                    | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {

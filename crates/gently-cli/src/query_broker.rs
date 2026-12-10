@@ -239,30 +239,37 @@ async fn respond(
         timeout
     };
     let peer_pid = stream.peer_cred().ok().and_then(|peer| peer.pid());
-    let bytes = match tokio::time::timeout(
+    let (bytes, needs_newline) = match tokio::time::timeout(
         op_timeout,
         forward(request, peer_pid, client, url, tenant, raw_identities),
     )
     .await
     {
-        Ok(Ok(ForwardReply::PreEncoded(raw_bytes))) => raw_bytes,
-        Ok(Ok(ForwardReply::Json(value))) => {
-            let mut buf = zeroize::Zeroizing::new(serde_json::to_vec(&json!({"result": value}))?);
-            buf.push(b'\n');
-            buf
-        }
+        Ok(Ok(ForwardReply::PreEncoded(raw_bytes))) => (raw_bytes, true),
+        Ok(Ok(ForwardReply::Json(value))) => (
+            zeroize::Zeroizing::new(serde_json::to_vec(&json!({"result": value}))?),
+            true,
+        ),
         // Never forward remote error bodies, request parameters or credentials.
-        Ok(Err(e)) => {
-            let mut buf =
-                zeroize::Zeroizing::new(serde_json::to_vec(&json!({"error": e.to_string()}))?);
-            buf.push(b'\n');
-            buf
-        }
-        Err(_) => zeroize::Zeroizing::new(
-            b"{\"error\":\"local query broker operation timed out\"}\n".to_vec(),
+        Ok(Err(e)) => (
+            zeroize::Zeroizing::new(serde_json::to_vec(&json!({"error": e.to_string()}))?),
+            true,
+        ),
+        Err(_) => (
+            zeroize::Zeroizing::new(
+                b"{\"error\":\"local query broker operation timed out\"}\n".to_vec(),
+            ),
+            false,
         ),
     };
-    let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&bytes)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        stream.write_all(&bytes).await?;
+        if needs_newline {
+            stream.write_all(b"\n").await?;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
     Ok(())
 }
 
@@ -321,6 +328,15 @@ async fn forward(
         }
         let reference = reference.context("ciphertext query requires raw_ref")?;
         if is_resolve {
+            let expected_device = expected_device
+                .filter(|s| !s.is_empty())
+                .context("raw resolution requires device_id, session_id, and harness")?;
+            let expected_session = expected_session
+                .filter(|s| !s.is_empty())
+                .context("raw resolution requires device_id, session_id, and harness")?;
+            let expected_harness = expected_harness
+                .filter(|s| !s.is_empty())
+                .context("raw resolution requires device_id, session_id, and harness")?;
             let result = async {
                 let object = client.fetch_raw(reference).await?;
                 let scope = ExpectedRawScope {
@@ -360,9 +376,9 @@ async fn forward(
 struct ExpectedRawScope<'a> {
     tenant: &'a str,
     raw_ref: &'a str,
-    device: Option<&'a str>,
-    session: Option<&'a str>,
-    harness: Option<&'a str>,
+    device: &'a str,
+    session: &'a str,
+    harness: &'a str,
 }
 
 async fn resolve_raw_payload(
@@ -374,9 +390,9 @@ async fn resolve_raw_payload(
     anyhow::ensure!(
         object.context.tenant_id == scope.tenant
             && object.context.raw_ref == scope.raw_ref
-            && scope.device.is_none_or(|d| object.context.device_id == d)
-            && scope.session.is_none_or(|s| object.context.session_id == s)
-            && scope.harness.is_none_or(|h| object.context.harness == h),
+            && object.context.device_id == scope.device
+            && object.context.session_id == scope.session
+            && object.context.harness == scope.harness,
         "ciphertext object namespace or reference mismatch"
     );
     let identities = raw_identities.context("raw reader is unavailable")?;
@@ -440,7 +456,7 @@ async fn resolve_raw(
     struct RawResultEnvelope<'a> {
         result: &'a gently_raw::RawPayload,
     }
-    let mut encoded = zeroize::Zeroizing::new(
+    let encoded = zeroize::Zeroizing::new(
         serde_json::to_vec(&RawResultEnvelope { result: &payload })
             .context("invalid raw reader response")?,
     );
@@ -449,7 +465,6 @@ async fn resolve_raw(
         encoded.len() <= gently_raw::MAX_CHUNKED_BYTES + 64,
         "raw resolution exceeds the 8 MiB response limit"
     );
-    encoded.push(b'\n');
     Ok(ForwardReply::PreEncoded(encoded))
 }
 

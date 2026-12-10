@@ -379,10 +379,32 @@ fn for_each_line_bounded(
     max_bytes: u64,
     max_frames: usize,
     max_records: usize,
-    mut each: impl FnMut(&[u8], u64) -> ControlFlow<()>,
+    each: impl FnMut(&[u8], u64) -> ControlFlow<()>,
 ) -> std::io::Result<usize> {
     let file = crate::local_raw::open_regular_owned_file(path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    for_each_line_file_bounded(
+        file,
+        path.extension().is_some_and(|ext| ext == "zst"),
+        max_line,
+        max_bytes,
+        max_frames,
+        max_records,
+        each,
+    )
+}
+
+fn for_each_line_file_bounded(
+    mut file: std::fs::File,
+    is_zst: bool,
+    max_line: usize,
+    max_bytes: u64,
+    max_frames: usize,
+    max_records: usize,
+    mut each: impl FnMut(&[u8], u64) -> ControlFlow<()>,
+) -> std::io::Result<usize> {
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0))?;
     let mut offset = 0u64;
     let mut line = Vec::new();
     let mut skipping = false;
@@ -440,7 +462,7 @@ fn for_each_line_bounded(
             }
         }
     };
-    if path.extension().is_some_and(|ext| ext == "zst") {
+    if is_zst {
         let mut source = BufReader::new(file);
         let mut frames = 0usize;
         // A file may hold several frames; a line may span two.
@@ -541,9 +563,9 @@ fn read_transcript(
 ) -> std::io::Result<Vec<Candidate>> {
     let path_text = path.to_string_lossy().into_owned();
     let live = store.transcript_cursor(&path_text).ok().flatten();
-    let file = crate::local_raw::open_regular_owned_file(path)
+    let mut file = crate::local_raw::open_regular_owned_file(path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-    let file_id = transcript_usage::file_id(&mut { file })?;
+    let file_id = transcript_usage::file_id(&mut file)?;
     let live_offset = match &live {
         Some(c) if c.file_id.as_deref() == Some(file_id.as_str()) => c.offset,
         _ => 0,
@@ -556,35 +578,43 @@ fn read_transcript(
     let mut messages: Vec<(String, transcript_usage::Response, String, u64, u64)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut end = 0;
-    stats.oversized_lines += for_each_line(path, MAX_LINE, |line, after| {
-        let start = end;
-        end = after;
-        if !contains(line, b"\"usage\"") {
-            return ControlFlow::Continue(());
-        }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
-            return ControlFlow::Continue(());
-        };
-        let Some((id, response)) = transcript_usage::usage_op(&value, &parent) else {
-            return ControlFlow::Continue(());
-        };
-        let cwd = value
-            .get("cwd")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        match index.get(&id) {
-            Some(&at) => {
-                let entry = &mut messages[at];
-                (entry.1, entry.2, entry.4) = (response, cwd, after);
+    stats.oversized_lines += for_each_line_file_bounded(
+        file,
+        path.extension().is_some_and(|ext| ext == "zst"),
+        MAX_LINE,
+        MAX_DECOMPRESSED_BYTES_PER_FILE,
+        MAX_ZSTD_FRAMES_PER_FILE,
+        MAX_RECORDS_PER_FILE,
+        |line, after| {
+            let start = end;
+            end = after;
+            if !contains(line, b"\"usage\"") {
+                return ControlFlow::Continue(());
             }
-            None => {
-                index.insert(id.clone(), messages.len());
-                messages.push((id, response, cwd, start, after));
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+                return ControlFlow::Continue(());
+            };
+            let Some((id, response)) = transcript_usage::usage_op(&value, &parent) else {
+                return ControlFlow::Continue(());
+            };
+            let cwd = value
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            match index.get(&id) {
+                Some(&at) => {
+                    let entry = &mut messages[at];
+                    (entry.1, entry.2, entry.4) = (response, cwd, after);
+                }
+                None => {
+                    index.insert(id.clone(), messages.len());
+                    messages.push((id, response, cwd, start, after));
+                }
             }
-        }
-        ControlFlow::Continue(())
-    })?;
+            ControlFlow::Continue(())
+        },
+    )?;
     // Everything up to `clean` is recorded or deliberately left out by
     // nothing: live capture may continue from there.
     let mut clean = end;
@@ -1025,13 +1055,13 @@ impl Tokens {
     }
 
     fn add(&mut self, other: Self) {
-        self.input += other.input;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-        self.cache_write_5m += other.cache_write_5m;
-        self.cache_write_1h += other.cache_write_1h;
-        self.output += other.output;
-        self.reasoning += other.reasoning;
+        self.input = self.input.saturating_add(other.input);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(other.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(other.cache_write_1h);
+        self.output = self.output.saturating_add(other.output);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
     }
 }
 

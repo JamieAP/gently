@@ -766,3 +766,50 @@ fn search_content_validates_query_and_queries_bounds_and_exclusivity() {
         assert_eq!(row["error"]["code"], -32602, "row {idx}: {row}");
     }
 }
+
+#[test]
+fn jq_worker_subprocess_isolates_loops_and_alloc_aborts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = handshake();
+    for (id, jq) in [
+        (2, "while(true; .) | empty"),
+        (3, r#""a" * 100000000000"#),
+        (4, "keys | length > 0"),
+    ] {
+        input += &format!(
+            "{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "response_fields",
+                    "arguments": {"tool": "list_traces", "jq": jq}
+                }
+            })
+        );
+    }
+    let out = Command::cargo_bin("gently")
+        .unwrap()
+        .arg("mcp")
+        .env("GENTLY_STATE_DIR", dir.path())
+        .env("GENTLY_COLLECTOR_URL", "http://127.0.0.1:9")
+        .env("GENTLY_TOKEN", "t")
+        .write_stdin(input)
+        .assert()
+        .success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1]["result"]["isError"], true);
+    assert_eq!(rows[2]["result"]["isError"], true);
+    assert_eq!(rows[3]["result"]["isError"], false);
+    assert_eq!(
+        rows[3]["result"]["content"][0]["text"].as_str().unwrap(),
+        "true"
+    );
+}

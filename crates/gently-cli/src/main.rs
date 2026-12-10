@@ -590,6 +590,15 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    if std::env::args_os().len() == 2
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "__internal-jq-worker")
+    {
+        let _ = disable_core_dumps();
+        std::process::exit(mcp_jq::run_worker_stdio());
+    }
+    mcp_jq::enable_subprocess_worker();
     let cli = Cli::parse();
 
     // Prevent key-holding or plaintext-handling commands (including `hook`) from

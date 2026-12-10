@@ -21,17 +21,25 @@ pub(crate) fn common_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
     }
     // SessionStart carries `source` (startup|resume|clear|compact); lets a query
     // distinguish a fresh start from a resume/compaction continuation.
-    if let Some(source) = str_field(raw, "source") {
-        attrs.push(("gently.source".into(), source));
+    if event == "SessionStart" {
+        if let Some(source) = str_field(raw, "source")
+            .filter(|s| matches!(s.as_str(), "startup" | "resume" | "clear" | "compact"))
+        {
+            attrs.push(("gently.source".into(), source));
+        }
     }
     // Claude tags tool/turn events with the active effort level (the
     // effort/fast-mode dial) - captured so a breakdown can split work by it.
     // The field is an object `{"level": "medium"}`; tolerate a bare string too.
-    if let Some(level) = raw.get("effort").and_then(|e| {
-        e.get("level")
-            .and_then(|l| l.as_str())
-            .or_else(|| e.as_str())
-    }) {
+    if let Some(level) = raw
+        .get("effort")
+        .and_then(|e| {
+            e.get("level")
+                .and_then(|l| l.as_str())
+                .or_else(|| e.as_str())
+        })
+        .filter(|l| matches!(*l, "low" | "medium" | "high" | "max" | "minimal" | "none"))
+    {
         attrs.push(("gently.effort".into(), level.to_string()));
     }
     // Other events may use freeform reasons containing command or user text.
@@ -59,7 +67,18 @@ pub(crate) fn common_attrs(raw: &serde_json::Value, event: &str) -> Attrs {
     if let Some(p) = str_field(raw, "agent_transcript_path") {
         attrs.push(("gently.agent_transcript_path".into(), p));
     }
-    if let Some(pm) = str_field(raw, "permission_mode") {
+    if let Some(pm) = str_field(raw, "permission_mode").filter(|m| {
+        matches!(
+            m.as_str(),
+            "default"
+                | "plan"
+                | "acceptEdits"
+                | "bypassPermissions"
+                | "dontAsk"
+                | "auto"
+                | "delegate"
+        )
+    }) {
         attrs.push(("gently.permission_mode".into(), pm));
     }
     if let Some(at) = str_field(raw, "agent_type") {
@@ -167,5 +186,25 @@ mod tests {
             "Stop",
         );
         assert!(!attrs.iter().any(|(k, _)| k == "gently.assistant.bytes"));
+    }
+
+    #[test]
+    fn freeform_source_effort_and_permission_mode_are_allowlisted() {
+        let off_session = common_attrs(
+            &serde_json::json!({"source":"startup","effort":"secret-effort","permission_mode":"secret-mode"}),
+            "PreToolUse",
+        );
+        let text = format!("{off_session:?}");
+        assert!(!text.contains("gently.source"));
+        assert!(!text.contains("gently.effort"));
+        assert!(!text.contains("gently.permission_mode"));
+
+        let on_session = common_attrs(
+            &serde_json::json!({"source":"secret-path","effort":{"level":"high"},"permission_mode":"default"}),
+            "SessionStart",
+        );
+        assert!(!on_session.iter().any(|(k, _)| k == "gently.source"));
+        assert!(on_session.contains(&("gently.effort".into(), "high".into())));
+        assert!(on_session.contains(&("gently.permission_mode".into(), "default".into())));
     }
 }

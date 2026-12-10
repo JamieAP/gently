@@ -18,6 +18,18 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
 /// Create a private directory or restrict an existing directory.
 /// Only call this on directories owned by this application or harness.
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let normalized_buf = {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut raw = path.as_os_str().as_bytes().to_vec();
+        while raw.len() > 1 && raw.ends_with(b"/") {
+            raw.pop();
+        }
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(raw))
+    };
+    #[cfg(unix)]
+    let path = normalized_buf.as_path();
+
     reject_symlink(path)?;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -122,10 +134,10 @@ fn validate_private_file(meta: &fs::Metadata) -> io::Result<()> {
 // Never open/close an extra ordinary descriptor for an existing SQLite database
 // or sidecar. On Unix, close releases this process's POSIX locks on that inode,
 // including locks owned by SQLite; SHM can then be truncated under its mapping.
-fn harden_regular_path(path: &Path) -> io::Result<bool> {
+fn check_regular_path(path: &Path) -> io::Result<Option<fs::Metadata>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     if meta.file_type().is_symlink() {
@@ -135,6 +147,34 @@ fn harden_regular_path(path: &Path) -> io::Result<bool> {
         ));
     }
     validate_private_file(&meta)?;
+    Ok(Some(meta))
+}
+
+/// Verify an existing backup/read-only file is a non-symlink, single-link,
+/// owner-only (`mode & 0o077 == 0`) regular file without mutating its mode.
+pub fn verify_private_readonly(path: &Path) -> io::Result<()> {
+    let Some(meta) = check_regular_path(path)? else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private file must not allow group or other access",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    Ok(())
+}
+
+fn harden_regular_path(path: &Path) -> io::Result<bool> {
+    let Some(meta) = check_regular_path(path)? else {
+        return Ok(false);
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -282,7 +322,7 @@ pub fn open_private_file(path: &Path, append: bool) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     #[cfg(not(unix))]
     protect_options(&mut options);
@@ -316,6 +356,19 @@ impl Drop for TempCleanup {
 
 /// Write atomically after verifying any existing target has owner-only permissions.
 pub fn write_private_file(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    write_private_with_mode(path, bytes, false)
+}
+
+/// Write an owner-only (`0o700`) executable atomically before rename.
+pub fn write_private_executable(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    write_private_with_mode(path, bytes, true)
+}
+
+fn write_private_with_mode(
+    path: &Path,
+    bytes: impl AsRef<[u8]>,
+    executable: bool,
+) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -343,10 +396,20 @@ pub fn write_private_file(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()
     {
         let mut file = create_private_file(&tmp)?;
         file.write_all(bytes.as_ref())?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
         file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
     guard.0 = None;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -493,5 +556,7 @@ mod tests {
         let sym_dir = dir.path().join("sym-dir");
         std::os::unix::fs::symlink(&dir_target, &sym_dir).unwrap();
         assert!(ensure_private_dir(&sym_dir).is_err());
+        let trailing_sym_dir = std::path::PathBuf::from(format!("{}/", sym_dir.display()));
+        assert!(ensure_private_dir(&trailing_sym_dir).is_err());
     }
 }

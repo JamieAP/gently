@@ -3,6 +3,7 @@ use crate::{cmd_service, config::Config};
 use anyhow::{ensure, Context, Result};
 use fs4::fs_std::FileExt;
 use gently_store::private_fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -71,8 +72,7 @@ fn executable(path: &Path, content: &str) -> Result<()> {
             "refusing to overwrite an unmanaged launcher"
         );
     }
-    private_fs::write_private_file(path, content)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    private_fs::write_private_executable(path, content)?;
     Ok(())
 }
 
@@ -117,16 +117,30 @@ pub fn install(project: &Path, unlock: &Path, terminal: Option<&Path>) -> Result
     let script = cfg.runtime_dir().join("unlock-service.command");
     executable(&script, &unlock_script(&cfg, &project, &unlock, &gently))?;
     let app = app_path()?;
+    if let Some(apps_dir) = app.parent() {
+        ensure_owned_real_dir(apps_dir)?;
+    }
     let launcher = app.join("Contents/MacOS/unlock-gently");
     if symlink_free_exists(&app)? {
+        ensure_owned_real_dir(&app)?;
+        for dir in [app.join("Contents"), app.join("Contents/MacOS")] {
+            if symlink_free_exists(&dir)? {
+                ensure_owned_real_dir(&dir)?;
+            }
+        }
         let launcher_meta = std::fs::symlink_metadata(&launcher)
             .context("refusing to replace an unmanaged application")?;
         ensure!(
             !launcher_meta.file_type().is_symlink() && launcher_meta.is_file(),
             "refusing to replace an unmanaged application"
         );
+        let mut launcher_text = String::new();
+        crate::local_raw::open_regular_owned_file(&launcher)
+            .context("refusing to replace an unmanaged application")?
+            .take(64 * 1024 + 1)
+            .read_to_string(&mut launcher_text)?;
         ensure!(
-            std::fs::read_to_string(&launcher)?.contains(MARKER),
+            launcher_text.contains(MARKER),
             "refusing to replace an unmanaged application"
         );
     }
@@ -221,8 +235,10 @@ pub fn remind() -> Result<()> {
 
 pub fn uninstall() -> Result<()> {
     let path = agent_path()?;
-    if !path.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     }
     private_fs::harden_existing_file(&path)?;
     ensure!(

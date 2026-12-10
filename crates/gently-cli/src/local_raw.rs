@@ -510,11 +510,15 @@ pub(crate) fn zeroize_json_value(v: &mut Value) {
             }
         }
         Value::Object(map) => {
-            for (_, val) in map {
-                zeroize_json_value(val);
+            for (mut key, mut val) in std::mem::take(map) {
+                key.zeroize();
+                zeroize_json_value(&mut val);
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::Number(n) => {
+            *n = serde_json::Number::from(0);
+        }
+        Value::Null | Value::Bool(_) => {}
     }
 }
 
@@ -593,7 +597,16 @@ pub(crate) fn resolve_payload_for_fields(
                 .push(json!({"key":base,"value":{"stringValue":raw}}));
         }
         for addition in additions_guard.0.drain(..) {
-            arr.retain(|attr| attr.get("key") != addition.get("key"));
+            let add_key = addition.get("key");
+            let mut idx = 0usize;
+            while idx < arr.len() {
+                if arr[idx].get("key") == add_key {
+                    let mut removed = arr.remove(idx);
+                    zeroize_json_value(&mut removed);
+                } else {
+                    idx += 1;
+                }
+            }
             arr.push(addition);
         }
     }

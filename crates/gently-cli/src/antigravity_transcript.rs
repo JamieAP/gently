@@ -55,7 +55,7 @@ fn read_tail_records(path: &Path, max_bytes: u64) -> Option<Vec<TranscriptRecord
     } else {
         &raw[..]
     };
-    let text = String::from_utf8_lossy(slice);
+    let text = Zeroizing::new(String::from_utf8_lossy(slice).into_owned());
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();

@@ -263,7 +263,8 @@ fn tool_call_fields(raw: &Value) -> (Option<String>, String, Option<&Value>) {
     let name = tc
         .and_then(|o| o.get("name"))
         .and_then(Value::as_str)
-        .unwrap_or_default()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
         .to_string();
     let args = tc.and_then(|o| o.get("args")).filter(|v| !v.is_null());
     (id, name, args)
@@ -699,5 +700,19 @@ mod tests {
             &parsed.ops[..],
             [SpanOp::Mark { name, .. }] if name == "FutureAntigravityEvent"
         ));
+    }
+
+    #[test]
+    fn empty_or_missing_tool_name_defaults_to_unknown() {
+        let parsed = Antigravity
+            .parse(&json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "c1",
+                "toolCall": {"name": ""}
+            }))
+            .unwrap();
+        assert!(
+            matches!(&parsed.ops[..], [SpanOp::OpenTool { tool_name, .. }] if tool_name == "unknown")
+        );
     }
 }

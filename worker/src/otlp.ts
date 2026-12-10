@@ -67,7 +67,7 @@ function attrString(attrs: OtlpKeyValue[] | undefined, key: string): string | nu
   for (const kv of attrs) {
     if (kv.key === key) {
       const sv = kv.value.stringValue;
-      return sv !== undefined ? sv : null;
+      return typeof sv === "string" ? sv : null;
     }
   }
   return null;
@@ -78,6 +78,7 @@ const nonEmpty = (s: string | null) => (s === null || s === "" ? null : s);
 const RAW_FIELDS = new Set([
   "prompt", "user", "user_prompt", "lastuserinput", "last_user_input", "assistant", "assistant_message", "assistantmessage", "last_assistant_message", "lastassistantmessage",
   "tool_input", "tool_response", "input", "output", "tool_output", "tool_result", "response", "result", "raw", "delta", "file_path", "toolcall",
+  "session_title", "command_name",
   "compact_instructions", "compact_summary", "custom_instructions", "tool_calls", "error", "error_details", "hook_payload", "message.delta", "instruction_file",
 ]);
 
@@ -86,11 +87,25 @@ const SAFE_REASONS = new Set(["clear", "logout", "prompt_input_exit", "bypass_pe
 // plan's 50-query budget.
 const MAX_INGEST_SPANS = 32;
 const MAX_USAGE_TOKEN_COUNT = 1_000_000_000_000;
+const SIGNED_DIGITS_RE = /^-?[0-9]+$/;
+
+function validStartNanos(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 128 && SIGNED_DIGITS_RE.test(value);
+}
+
+function validEndNanos(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && SIGNED_DIGITS_RE.test(value);
+}
 
 function forbiddenRawKey(key: string): boolean {
   const lower = key.toLowerCase();
   if (lower.endsWith(".sha256")) return true;
-  const unprefixed = lower.startsWith("gently.") ? lower.slice("gently.".length) : lower;
+  let unprefixed = lower;
+  while (unprefixed.startsWith("gently.") || unprefixed.startsWith("hook.")) {
+    unprefixed = unprefixed.startsWith("gently.")
+      ? unprefixed.slice("gently.".length)
+      : unprefixed.slice("hook.".length);
+  }
   return RAW_FIELDS.has(unprefixed);
 }
 
@@ -107,13 +122,19 @@ function validateAttrsArray(attrs: unknown, context: string): OtlpKeyValue[] {
       throw new ClientError(400, `Invalid ${context} attribute entry`);
     }
     const { key, value } = kv as OtlpKeyValue;
+    const valueRecord = value as Record<string, unknown>;
+    if ("stringValue" in valueRecord && valueRecord.stringValue !== undefined && typeof valueRecord.stringValue !== "string") {
+      throw new ClientError(400, `Invalid ${context} attribute stringValue`);
+    }
     if (key.startsWith("gently.usage.") && key.endsWith("_tokens")) {
-      const rawVal = value.intValue ?? value.stringValue;
-      if (rawVal !== undefined) {
-        const parsed = typeof rawVal === "number" ? rawVal : (typeof rawVal === "string" && /^[0-9]{1,15}$/.test(rawVal) ? Number(rawVal) : NaN);
-        if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_USAGE_TOKEN_COUNT) {
-          throw new ClientError(400, "Invalid usage token count");
-        }
+      const keys = Object.keys(valueRecord);
+      const rawStr = valueRecord.stringValue;
+      const parsed =
+        keys.length === 1 && keys[0] === "stringValue" && typeof rawStr === "string" && /^[0-9]{1,15}$/.test(rawStr)
+          ? Number(rawStr)
+          : NaN;
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_USAGE_TOKEN_COUNT) {
+        throw new ClientError(400, "Invalid usage token count");
       }
     }
   }
@@ -134,11 +155,16 @@ function validateMetadata(req: OtlpRequest): void {
     if (Array.isArray(value)) {
       for (const child of value) visit(child, depth + 1);
     } else if (value && typeof value === "object") {
-      const attribute = value as { key?: unknown; value?: { stringValue?: unknown } };
+      const attribute = value as { key?: unknown; value?: unknown };
       const lowerAttrKey = typeof attribute.key === "string" ? attribute.key.toLowerCase() : "";
       if (lowerAttrKey === "gently.reason" || lowerAttrKey === "reason") {
-        const reason = attribute.value?.stringValue;
-        if (typeof reason !== "string" || !SAFE_REASONS.has(reason)) {
+        const valObj =
+          attribute.value && typeof attribute.value === "object" && !Array.isArray(attribute.value)
+            ? (attribute.value as Record<string, unknown>)
+            : null;
+        const valKeys = valObj ? Object.keys(valObj) : [];
+        const reason = valObj?.stringValue;
+        if (valKeys.length !== 1 || valKeys[0] !== "stringValue" || typeof reason !== "string" || !SAFE_REASONS.has(reason)) {
           throw new ClientError(400, "Raw content cannot be uploaded as metadata");
         }
       }
@@ -209,10 +235,10 @@ export function flatten(req: OtlpRequest, principal: Principal): Row[] {
         if (typeof span.name !== "string" || span.name.length === 0 || span.name.length > 512) {
           throw new ClientError(400, "Invalid span name");
         }
-        if (typeof span.startTimeUnixNano !== "string" || span.startTimeUnixNano.length === 0) {
+        if (!validStartNanos(span.startTimeUnixNano)) {
           throw new ClientError(400, "Invalid startTimeUnixNano");
         }
-        if (span.endTimeUnixNano !== undefined && span.endTimeUnixNano !== null && typeof span.endTimeUnixNano !== "string") {
+        if (span.endTimeUnixNano !== undefined && span.endTimeUnixNano !== null && !validEndNanos(span.endTimeUnixNano)) {
           throw new ClientError(400, "Invalid endTimeUnixNano");
         }
         if (span.kind !== undefined && (!Number.isSafeInteger(span.kind) || span.kind < 0 || span.kind > 10)) {
@@ -243,6 +269,9 @@ export function flatten(req: OtlpRequest, principal: Principal): Row[] {
           nonEmpty(attrString(spanAttrs, "gently.prompt_id")) ??
           nonEmpty(attrString(spanAttrs, "gently.hook.prompt_id")) ??
           nonEmpty(attrString(spanAttrs, "gently.hook.turn_id"));
+        if (turn_id !== null && turn_id.length > 256) {
+          throw new ClientError(400, "Invalid turn_id");
+        }
 
         // Remaining attributes (excluding lifted ones). The turn fallbacks are
         // documented receipt keys and stay in attrs_json.

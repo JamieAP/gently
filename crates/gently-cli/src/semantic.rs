@@ -476,38 +476,7 @@ pub(crate) fn is_telemetry_plumbing(row: &SpanRow) -> bool {
 }
 
 fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{07}' {
-                            break;
-                        }
-                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if !c.is_control() || c == '\n' || c == '\t' {
-            out.push(c);
-        }
-    }
-    out
+    crate::terminal::sanitize_multiline_text(input)
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -531,7 +500,8 @@ fn clip_head_tail(text: &str, head_chars: usize, tail_chars: usize) -> String {
 }
 
 fn single_line_collapse(text: &str, max_chars: usize) -> String {
-    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = Zeroizing::new(crate::terminal::sanitize_terminal_text(text));
+    let collapsed: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     clip_chars(&collapsed, max_chars)
 }
 
@@ -2204,6 +2174,7 @@ async fn load_corpus_single_batch(
         let _guard = SliceRowsZeroizeGuard(&mut missing_rows);
         for (row, refs_key) in _guard.0.iter().zip(missing_keys) {
             if !row_has_hydrated_embed_field(row) {
+                corpus.live_delta_truncated = true;
                 continue;
             }
             let Some(entry) = entry_from_row(row, refs_key) else {
@@ -3066,7 +3037,7 @@ async fn maybe_single_batch_with_compaction(
     todo_keys: &[String],
     partials: &[SemanticShardRecord],
     batches: &mut usize,
-) -> Result<Option<(usize, usize, usize, usize)>> {
+) -> Result<Option<(usize, usize, usize, usize, usize)>> {
     let partials_blobs: Vec<&[u8]> = partials.iter().map(|s| s.sealed_blob.as_slice()).collect();
     let originals: Vec<Option<String>> = todo_rows.iter().map(|r| r.attrs_json.clone()).collect();
     *batches += 1;
@@ -3101,10 +3072,12 @@ async fn maybe_single_batch_with_compaction(
     let mut new_entries = Vec::with_capacity(todo_rows.len());
     let mut new_texts = Zeroizing::new(Vec::with_capacity(todo_rows.len()));
     let mut skipped_short = 0usize;
+    let mut skipped_missing = 0usize;
     {
         let _guard = SliceRowsZeroizeGuard(todo_rows);
         for (row, key) in _guard.0.iter().zip(todo_keys.iter()) {
             if !row_has_hydrated_embed_field(row) {
+                skipped_missing += 1;
                 continue;
             }
             let Some(entry) = entry_from_row(row, key.clone()) else {
@@ -3155,7 +3128,7 @@ async fn maybe_single_batch_with_compaction(
     }
 
     if by_span.is_empty() {
-        return Ok(Some((0, 0, skipped_short, 0)));
+        return Ok(Some((0, 0, skipped_short, skipped_missing, 0)));
     }
 
     let mut by_key: HashMap<(String, String), CompactVecEntry> =
@@ -3203,6 +3176,7 @@ async fn maybe_single_batch_with_compaction(
         shards_written,
         newly_embedded,
         skipped_short,
+        skipped_missing,
         old_ids.len(),
     )))
 }
@@ -3249,6 +3223,7 @@ async fn resolve_deferred_chunked_rows(
     batches: &mut usize,
     skipped_oversized: &mut usize,
     skipped_short: &mut usize,
+    skipped_missing_raw: &mut usize,
 ) -> Result<()> {
     if deferred.is_empty() {
         return Ok(());
@@ -3333,6 +3308,9 @@ async fn resolve_deferred_chunked_rows(
             continue;
         }
         if row_missing_or_bad || work_items.is_empty() {
+            if row_missing_or_bad {
+                *skipped_missing_raw += 1;
+            }
             if let Some(a) = item.row.attrs_json.as_mut() {
                 a.zeroize();
             }
@@ -3414,6 +3392,7 @@ async fn resolve_deferred_chunked_rows(
         }
         let item = &mut deferred[row_idx];
         let mut assembled_ok = true;
+        let mut row_failed_oversized = false;
         let mut to_cache: Vec<gently_raw::RawObject> =
             std::mem::take(&mut item.uncached_non_chunked);
         for work in works {
@@ -3456,6 +3435,7 @@ async fn resolve_deferred_chunked_rows(
                     .downcast_ref::<crate::query_client::QueryFailure>()
                     .is_some_and(|qf| matches!(qf, crate::query_client::QueryFailure::RawBudget))
                 {
+                    row_failed_oversized = true;
                     *skipped_oversized += 1;
                     assembled_ok = false;
                     break;
@@ -3464,6 +3444,9 @@ async fn resolve_deferred_chunked_rows(
             }
         }
         if !assembled_ok {
+            if !row_failed_oversized {
+                *skipped_missing_raw += 1;
+            }
             if let Some(a) = item.row.attrs_json.as_mut() {
                 a.zeroize();
             }
@@ -3473,6 +3456,7 @@ async fn resolve_deferred_chunked_rows(
             store.raw_object_cache(&obj)?;
         }
         if !row_has_hydrated_embed_field(&item.row) {
+            *skipped_missing_raw += 1;
             if let Some(a) = item.row.attrs_json.as_mut() {
                 a.zeroize();
             }
@@ -3550,7 +3534,7 @@ pub async fn index_semantic(
         None
     };
     let effective_since = req.since.clone().or_else(|| {
-        incremental_watermark.map(|w| {
+        incremental_watermark.as_ref().map(|w| {
             w.last_indexed_start_unix_nano
                 .saturating_sub(WATERMARK_LOOKBACK_NANOS)
                 .max(w.oldest_indexed_start_unix_nano)
@@ -3575,6 +3559,14 @@ pub async fn index_semantic(
     .await?;
 
     let fetched = raw_rows.len();
+    let mut candidate_min_ts: Option<i64> = None;
+    let mut candidate_max_ts: Option<i64> = None;
+    for row in &raw_rows {
+        if let Ok(ts) = row.start_unix_nano.parse::<i64>() {
+            candidate_min_ts = Some(candidate_min_ts.map_or(ts, |m| m.min(ts)));
+            candidate_max_ts = Some(candidate_max_ts.map_or(ts, |m| m.max(ts)));
+        }
+    }
     let mut skipped_short = 0usize;
     let mut candidates: Vec<(SpanRow, String)> = Vec::new();
     for row in raw_rows {
@@ -3627,6 +3619,7 @@ pub async fn index_semantic(
     let mut spans_indexed = 0usize;
     let mut batches = 0usize;
     let mut skipped_oversized = 0usize;
+    let mut skipped_missing_raw = 0usize;
     let mut compacted_partial_shards = 0usize;
     let mut compacted_inline = false;
     let dim_usize = dim as usize;
@@ -3654,24 +3647,26 @@ pub async fn index_semantic(
             if partials.len() + batch_refs.len() <= gently_raw::MAX_BATCH_OBJECTS
                 && batch_bytes <= MAX_BATCH_RAW_BYTES_ESTIMATE
             {
-                if let Some((sw, sp, short_in_batch, old_cnt)) = maybe_single_batch_with_compaction(
-                    store,
-                    &manifest,
-                    client,
-                    semantic,
-                    tenant,
-                    &model_id,
-                    dim,
-                    &mut todo_rows,
-                    &todo_keys,
-                    &partials,
-                    &mut batches,
-                )
-                .await?
+                if let Some((sw, sp, short_in_batch, missing_in_batch, old_cnt)) =
+                    maybe_single_batch_with_compaction(
+                        store,
+                        &manifest,
+                        client,
+                        semantic,
+                        tenant,
+                        &model_id,
+                        dim,
+                        &mut todo_rows,
+                        &todo_keys,
+                        &partials,
+                        &mut batches,
+                    )
+                    .await?
                 {
                     shards_written += sw;
                     spans_indexed += sp;
                     skipped_short += short_in_batch;
+                    skipped_missing_raw += missing_in_batch;
                     compacted_partial_shards = old_cnt;
                     compacted_inline = true;
                 }
@@ -3895,6 +3890,9 @@ pub async fn index_semantic(
                                 to_cache.push(obj);
                             }
                         }
+                        if row_missing {
+                            skipped_missing_raw += 1;
+                        }
                         if row_missing || !hydrated_ok {
                             if let Some(a) = row.attrs_json.as_mut() {
                                 a.zeroize();
@@ -3930,6 +3928,7 @@ pub async fn index_semantic(
                             a.zeroize();
                         }
                         if !has_embed {
+                            skipped_missing_raw += 1;
                             continue;
                         }
                         let Some(entry) = entry_opt else {
@@ -3999,6 +3998,7 @@ pub async fn index_semantic(
                     &mut batches,
                     &mut skipped_oversized,
                     &mut skipped_short,
+                    &mut skipped_missing_raw,
                 )
                 .await?;
             } else {
@@ -4015,6 +4015,7 @@ pub async fn index_semantic(
                     &mut batches,
                     &mut skipped_oversized,
                     &mut skipped_short,
+                    &mut skipped_missing_raw,
                 )
                 .await?;
             }
@@ -4107,6 +4108,8 @@ pub async fn index_semantic(
                     if !resolved_ok || !row_has_hydrated_embed_field(row) {
                         if !resolved_ok {
                             skipped_oversized += 1;
+                        } else {
+                            skipped_missing_raw += 1;
                         }
                         continue;
                     }
@@ -4188,20 +4191,62 @@ pub async fn index_semantic(
         }
     }
 
-    let updated_wm = if is_global_eligible && !fetch_truncated {
-        let exact = req.rebuild || compacted_inline;
+    let updated_wm = if is_global_eligible
+        && !fetch_truncated
+        && skipped_oversized == 0
+        && skipped_missing_raw == 0
+    {
+        let shard_summary = store.semantic_shards_bounds_and_count(tenant, &model_id, dim)?;
+        let shard_docs = shard_summary.map(|(_, _, docs, _)| docs).unwrap_or(0);
+        let now_ns = i64::try_from(now_unix_nanos()).unwrap_or(i64::MAX);
+        let next_bounds: Option<(i64, i64)> = if let Some(prev) = &incremental_watermark {
+            let last = prev
+                .last_indexed_start_unix_nano
+                .max(candidate_max_ts.unwrap_or(prev.last_indexed_start_unix_nano));
+            Some((prev.oldest_indexed_start_unix_nano, last))
+        } else {
+            candidate_min_ts.zip(candidate_max_ts)
+        };
+        let update_scope = |scope_name: &str| -> Result<Option<SemanticWatermark>> {
+            match (next_bounds, shard_docs > 0) {
+                (Some((oldest, last)), true) => {
+                    let wm = SemanticWatermark {
+                        tenant_id: tenant.to_string(),
+                        model_id: model_id.clone(),
+                        dim,
+                        scope: scope_name.to_string(),
+                        oldest_indexed_start_unix_nano: oldest,
+                        last_indexed_start_unix_nano: last,
+                        indexed_docs: shard_docs,
+                        updated_unix_nano: now_ns,
+                    };
+                    if req.rebuild || compacted_inline {
+                        store.semantic_watermark_set(&wm)?;
+                    } else {
+                        store.semantic_watermark_upsert(&wm)?;
+                    }
+                    Ok(Some(wm))
+                }
+                _ => {
+                    if req.rebuild {
+                        store.semantic_watermark_delete(tenant, &model_id, dim, scope_name)?;
+                    }
+                    Ok(None)
+                }
+            }
+        };
         if req.scope == SemanticIndexScope::All {
-            let all_wm = refresh_global_watermark(store, tenant, &model_id, dim, "all", exact)?;
-            let _ = refresh_global_watermark(store, tenant, &model_id, dim, "canonical", exact)?;
+            let all_wm = update_scope("all")?;
+            let _ = update_scope("canonical")?;
             all_wm
         } else {
             if req.rebuild {
                 store.semantic_watermark_delete(tenant, &model_id, dim, "all")?;
             }
-            refresh_global_watermark(store, tenant, &model_id, dim, target_scope, exact)?
+            update_scope(target_scope)?
         }
     } else if req.rebuild {
-        // Filtered or partial rebuild invalidates all prior global watermarks for this model.
+        // Filtered or incomplete rebuild invalidates all prior global watermarks for this model.
         store.semantic_watermark_delete_all(tenant, &model_id, dim)?;
         None
     } else {
@@ -4218,6 +4263,7 @@ pub async fn index_semantic(
         "skipped_duplicates": skipped_duplicates,
         "skipped_covered": skipped_covered,
         "skipped_oversized": skipped_oversized,
+        "skipped_missing_raw": skipped_missing_raw,
         "spans_indexed": spans_indexed,
         "shards_written": shards_written,
         "compacted_partial_shards": compacted_partial_shards,
@@ -4413,9 +4459,28 @@ pub async fn semantic_compact(
             force_update_span_ids: &empty_updates,
         },
     )?;
+    let remaining_bounds = store.semantic_shards_bounds_and_count(tenant, &model_id, dim)?;
+    let now_ns = i64::try_from(now_unix_nanos()).unwrap_or(i64::MAX);
     let existing_scopes = store.semantic_watermarks_list(tenant, &model_id, dim)?;
-    for wm in existing_scopes {
-        refresh_global_watermark(store, tenant, &model_id, dim, &wm.scope, true)?;
+    for mut wm in existing_scopes {
+        match remaining_bounds {
+            Some((smin, smax, sdocs, _)) if sdocs > 0 => {
+                let clamped_oldest = wm.oldest_indexed_start_unix_nano.max(smin);
+                let clamped_last = wm.last_indexed_start_unix_nano.min(smax);
+                if clamped_oldest > clamped_last {
+                    store.semantic_watermark_delete(tenant, &model_id, dim, &wm.scope)?;
+                } else {
+                    wm.oldest_indexed_start_unix_nano = clamped_oldest;
+                    wm.last_indexed_start_unix_nano = clamped_last;
+                    wm.indexed_docs = sdocs;
+                    wm.updated_unix_nano = now_ns;
+                    store.semantic_watermark_set(&wm)?;
+                }
+            }
+            _ => {
+                store.semantic_watermark_delete(tenant, &model_id, dim, &wm.scope)?;
+            }
+        }
     }
 
     Ok(json!({
@@ -4931,7 +4996,13 @@ mod tests {
                         let req: Value = serde_json::from_str(line.trim()).unwrap();
                         line.clear();
                         let resp = match req["op"].as_str().unwrap_or("") {
-                            "health" => json!({"ok": true, "dim": 4, "embed_resolved": true}),
+                            "health" => json!({
+                                "ok": true,
+                                "embed_model": "qwen3-embed-0.6b",
+                                "rerank_model": "qwen3-rerank-0.6b",
+                                "dim": 4,
+                                "embed_resolved": true
+                            }),
                             "embed" => {
                                 let texts = req["texts"].as_array().unwrap();
                                 let mut raw = Vec::new();
@@ -5093,5 +5164,375 @@ mod tests {
             .unwrap();
         assert_eq!(tool_out["results"][0]["match_count"], 1);
         assert_eq!(tool_out["results"][0]["matches"][0]["span_id"], "sp-read");
+    }
+
+    #[test]
+    fn snippet_collapse_strips_terminal_and_bidi_controls() {
+        assert_eq!(
+            single_line_collapse("ok\u{202e}\x1b]0;spoof\u{9c}\x1b[31m  clean\x1b[0m", 100),
+            "ok clean"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn semantic_watermarks_preserve_scope_isolation_and_skip_missing_raw() {
+        use age::secrecy::ExposeSecret;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use gently_raw::{Manifest, OwnerKey, RawContext, Recipient, TrustPin, VerifiedManifest};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let reader = gently_raw::generate_device_identity();
+        let owner = OwnerKey::generate();
+        let manifest = Manifest {
+            version: 1,
+            tenant_id: "personal".into(),
+            key_epoch: 1,
+            expires_unix_secs: 4_102_444_800,
+            readers: vec![Recipient {
+                device_id: "reader".into(),
+                key_id: "key".into(),
+                recipient: reader.to_public().to_string(),
+            }],
+        };
+        let signed = gently_raw::sign_manifest(manifest, &owner).unwrap();
+        let pin = TrustPin {
+            tenant_id: "personal".into(),
+            owner_verify_key_b64: owner.verification_key_b64(),
+            min_epoch: 1,
+            manifest_digest: gently_raw::manifest_digest(&signed.manifest).unwrap(),
+        };
+        let verified = VerifiedManifest::verify(&signed, &pin).unwrap();
+        let manifest_path = dir.path().join("manifest.json");
+        let trust_path = dir.path().join("trust.json");
+        let id_path = dir.path().join("reader.age");
+        std::fs::write(&manifest_path, serde_json::to_vec(&signed).unwrap()).unwrap();
+        std::fs::write(&trust_path, serde_json::to_vec(&pin).unwrap()).unwrap();
+        std::fs::write(&id_path, reader.to_string().expose_secret()).unwrap();
+        std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mk_obj = |rref: &str, sid: &str, span_id: &str, text: &str| {
+            gently_raw::seal(
+                &verified,
+                RawContext {
+                    tenant_id: "personal".into(),
+                    device_id: "capture".into(),
+                    key_epoch: 1,
+                    raw_ref: rref.into(),
+                    session_id: sid.into(),
+                    harness: "claude-code".into(),
+                    event: "UserPromptSubmit".into(),
+                },
+                BTreeMap::from([("gently.prompt".into(), text.into())]),
+                BTreeMap::from([("gently.prompt".into(), vec![span_id.into()])]),
+            )
+            .unwrap()
+        };
+
+        let ref5 = "66666666666666666666666666666605";
+        let ref10 = "66666666666666666666666666666610";
+        let ref_missing = "66666666666666666666666666666612";
+        let obj5 = mk_obj(
+            ref5,
+            "sess-wm",
+            "sp-5",
+            "day5 semantic prompt text long enough to index cleanly",
+        );
+        let obj10 = mk_obj(
+            ref10,
+            "sess-wm",
+            "sp-10",
+            "day10 semantic prompt text long enough to index cleanly",
+        );
+        let objects: HashMap<String, String> = HashMap::from([
+            (ref5.into(), serde_json::to_string(&obj5).unwrap()),
+            (ref10.into(), serde_json::to_string(&obj10).unwrap()),
+        ]);
+
+        let mk_row = |span_id: &str, ts: &str, rref: &str| {
+            json!({
+                "span_id": span_id,
+                "trace_id": "tr-wm",
+                "parent_span_id": null,
+                "name": "turn:1",
+                "kind": 1,
+                "start_unix_nano": ts,
+                "end_unix_nano": ts,
+                "status": 1,
+                "session_id": "sess-wm",
+                "harness": "claude-code",
+                "tool_name": null,
+                "tool_use_id": null,
+                "turn_id": "t1",
+                "resource_json": serde_json::to_string(&json!([
+                    {"key":"gently.tenant_id","value":{"stringValue":"personal"}},
+                    {"key":"gently.device_id","value":{"stringValue":"capture"}}
+                ])).unwrap(),
+                "attrs_json": serde_json::to_string(&json!([
+                    {"key":"gently.prompt.raw_ref","value":{"stringValue":rref}},
+                    {"key":"gently.prompt.bytes","value":{"intValue":80}}
+                ])).unwrap()
+            })
+        };
+
+        let include_missing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let include_missing_srv = include_missing.clone();
+        let all_rows = std::sync::Arc::new(vec![
+            mk_row("sp-5", "5000000000000000000", ref5),
+            mk_row("sp-10", "10000000000000000000", ref10),
+        ]);
+        let missing_row = mk_row("sp-missing", "12000000000000000000", ref_missing);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let objects = objects.clone();
+                let all_rows = all_rows.clone();
+                let missing_row = missing_row.clone();
+                let include_missing_srv = include_missing_srv.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (status, body) = if let Some(rest) = path.strip_prefix("/v1/raw-values/") {
+                        let rref = rest.split('?').next().unwrap_or("");
+                        match objects.get(rref) {
+                            Some(b) => ("200 OK", b.clone()),
+                            None => ("404 Not Found", "{}".into()),
+                        }
+                    } else if path.contains("op=spans") {
+                        if path.contains("status=2") {
+                            ("200 OK", "[]".into())
+                        } else {
+                            let mut rows = Vec::new();
+                            if !include_missing_srv.load(std::sync::atomic::Ordering::Acquire) {
+                                rows.push(all_rows[0].clone());
+                            } else {
+                                rows.push(all_rows[0].clone());
+                                rows.push(all_rows[1].clone());
+                                rows.push(missing_row);
+                            }
+                            ("200 OK", serde_json::to_string(&rows).unwrap())
+                        }
+                    } else {
+                        ("404 Not Found", "{}".into())
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                });
+            }
+        });
+
+        let sock_path = state_dir.join("semantic.sock");
+        let sock_listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::thread::spawn(move || {
+            for stream in sock_listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Value = serde_json::from_str(line.trim()).unwrap();
+                        line.clear();
+                        let resp = match req["op"].as_str().unwrap_or("") {
+                            "health" => json!({
+                                "ok": true,
+                                "embed_model": "qwen3-embed-0.6b",
+                                "rerank_model": "qwen3-rerank-0.6b",
+                                "dim": 4,
+                                "embed_resolved": true
+                            }),
+                            "embed" => {
+                                let texts = req["texts"].as_array().unwrap();
+                                let mut raw = Vec::new();
+                                for _ in texts {
+                                    for f in [1.0f32, 0.0, 0.0, 0.0] {
+                                        raw.extend_from_slice(&f.to_le_bytes());
+                                    }
+                                }
+                                json!({"ok": true, "model_id": "qwen3-embed-0.6b", "dim": 4, "count": texts.len(), "vectors_f32_b64": STANDARD.encode(raw)})
+                            }
+                            _ => json!({"ok": false, "error": "unsupported"}),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        if writer.write_all(&out).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = Config {
+            collector_url: format!("http://{addr}"),
+            token: "synthetic-token".into(),
+            read_token: String::new(),
+            state_dir,
+            prefer_quic: false,
+            export_batch: 512,
+            export_timeout_secs: 15,
+            query_timeout_secs: 30,
+            stale_export_warning_hours: 0,
+            capture_raw_values: true,
+            capture_usage: true,
+            tenant_id: "personal".into(),
+            device_id: "local".into(),
+            sync_raw_values: false,
+            resolve_raw_values: true,
+            raw_manifest: Some(manifest_path),
+            raw_trust: Some(trust_path),
+            raw_identity: Some(id_path),
+            semantic_socket: Some(sock_path),
+            semantic_url: None,
+        };
+        let qclient = QueryClient::new(&cfg).unwrap();
+        let sclient = SemanticClient::from_config(&cfg).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Step 1: Index Day 5 in `All` scope -> sets `all` and `canonical` at 5e18..5e18.
+        let r1 = rt
+            .block_on(index_semantic(
+                &cfg,
+                &qclient,
+                &sclient,
+                &SemanticIndexRequest {
+                    scope: SemanticIndexScope::All,
+                    harness: None,
+                    cwd: None,
+                    since: None,
+                    until: None,
+                    max_spans: None,
+                    rebuild: false,
+                },
+            ))
+            .unwrap();
+        assert_eq!(r1["spans_indexed"], 1);
+
+        // Simulate a newer canonical-only filtered shard at Day 10 and an older filtered shard at Day 1.
+        let store = Store::open(&cfg.state_db()).unwrap();
+        let dummy_entries = |sid: &str, ts: &str| {
+            vec![ShardEntry {
+                span_id: sid.into(),
+                trace_id: "tr-wm".into(),
+                session_id: Some("sess-wm".into()),
+                turn_id: Some("t1".into()),
+                harness: Some("claude-code".into()),
+                name: "turn:1".into(),
+                tool_name: None,
+                tool_category: None,
+                status: 1,
+                cwd: Some("/repoA".into()),
+                start_unix_nano: ts.into(),
+                raw_refs_key: format!("key-{sid}"),
+                doc_kind: "turn".into(),
+                doc: "filtered shard doc".into(),
+            }]
+        };
+        let _ = seal_and_store_entries(
+            &store,
+            &verified,
+            "personal",
+            "qwen3-embed-0.6b",
+            4,
+            dummy_entries("sp-filt-1", "1000000000000000000"),
+            &[0u16; 4],
+        )
+        .unwrap();
+        let _ = seal_and_store_entries(
+            &store,
+            &verified,
+            "personal",
+            "qwen3-embed-0.6b",
+            4,
+            dummy_entries("sp-filt-10", "10000000000000000000"),
+            &[0u16; 4],
+        )
+        .unwrap();
+        drop(store);
+
+        // Step 2: `semantic_compact` merges shards [1e18..10e18]; `"all"` MUST remain [5e18..5e18],
+        // never widened backward to 1e18 or forward to 10e18!
+        let compact_res = rt
+            .block_on(semantic_compact(&cfg, &qclient, &sclient, false))
+            .unwrap();
+        assert_eq!(compact_res["compacted"], true);
+        let store = Store::open(&cfg.state_db()).unwrap();
+        let wm_all = store
+            .semantic_watermark_get("personal", "qwen3-embed-0.6b", 4, "all")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wm_all.oldest_indexed_start_unix_nano,
+            5_000_000_000_000_000_000
+        );
+        assert_eq!(
+            wm_all.last_indexed_start_unix_nano,
+            5_000_000_000_000_000_000
+        );
+        let wm_can = store
+            .semantic_watermark_get("personal", "qwen3-embed-0.6b", 4, "canonical")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wm_can.oldest_indexed_start_unix_nano,
+            5_000_000_000_000_000_000
+        );
+        assert_eq!(
+            wm_can.last_indexed_start_unix_nano,
+            5_000_000_000_000_000_000
+        );
+        drop(store);
+
+        // Step 3: Missing ciphertext at Day 12 MUST prevent global canonical watermark from advancing!
+        include_missing.store(true, std::sync::atomic::Ordering::Release);
+        let r2 = rt
+            .block_on(index_semantic(
+                &cfg,
+                &qclient,
+                &sclient,
+                &SemanticIndexRequest {
+                    scope: SemanticIndexScope::Canonical,
+                    harness: None,
+                    cwd: None,
+                    since: None,
+                    until: None,
+                    max_spans: None,
+                    rebuild: false,
+                },
+            ))
+            .unwrap();
+        assert_eq!(r2["skipped_missing_raw"], 1);
+        let store = Store::open(&cfg.state_db()).unwrap();
+        let wm_can_after = store
+            .semantic_watermark_get("personal", "qwen3-embed-0.6b", 4, "canonical")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wm_can_after.last_indexed_start_unix_nano,
+            5_000_000_000_000_000_000
+        );
     }
 }

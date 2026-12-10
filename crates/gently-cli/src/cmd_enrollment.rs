@@ -8,7 +8,7 @@ use gently_raw::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::{Read, Write},
     os::{
         fd::AsRawFd,
@@ -71,8 +71,7 @@ pub fn run(command: Command) -> Result<()> {
                 gently_store::private_fs::harden_existing_file(&path)?;
                 gently_raw::load_identities(&path)?
             };
-            gently_store::private_fs::harden_existing_file(&owner_key)?;
-            let encrypted = read_file(&owner_key, 64 * 1024)?;
+            let encrypted = read_file(&owner_key, 64 * 1024, true)?;
             let plaintext = gently_raw::decrypt_bytes(
                 std::str::from_utf8(&encrypted)?.trim(),
                 &identities,
@@ -100,11 +99,15 @@ struct Request {
     retained: Option<Retained>,
 }
 
-fn read_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+fn read_file(path: &Path, maximum: u64, private_secret: bool) -> Result<Vec<u8>> {
+    let file = if private_secret {
+        gently_store::private_fs::harden_existing_file(path)?;
+        crate::local_raw::open_regular_owned_file(path)?
+    } else {
+        crate::local_raw::open_regular_owned_file(path)?
+    };
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(maximum + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(maximum + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= maximum,
         "enrollment file exceeds limit"
@@ -185,16 +188,52 @@ fn serve(
     ensure!(path.is_absolute(), "enrollment socket must be absolute");
     let directory = path.parent().context("socket parent")?;
     gently_store::private_fs::ensure_private_dir(directory)?;
-    ensure!(!path.exists(), "enrollment socket already exists");
+    ensure!(
+        fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "enrollment socket already exists"
+    );
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    struct SocketGuard {
+        path: std::path::PathBuf,
+        inode: u64,
+    }
+    impl Drop for SocketGuard {
+        fn drop(&mut self) {
+            if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                if meta.ino() == self.inode {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+    let _socket_guard = SocketGuard {
+        path: path.to_path_buf(),
+        inode: fs::symlink_metadata(path)?.ino(),
+    };
     let mut issued: BTreeMap<String, CachedEnrollment> = BTreeMap::new();
-    let mut max_epochs: BTreeMap<String, u64> = BTreeMap::new();
-    for connection in listener.incoming() {
-        let mut stream = connection?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut max_epochs: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(err) => {
+                let transient =
+                    matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) || matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+                if transient {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                return Err(err.into());
+            }
+        };
         let outcome = (|| -> Result<()> {
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             check_peer(&stream)?;
             let frame = read_frame(&stream)?;
             let request: Request = serde_json::from_slice(&frame)?;
@@ -209,6 +248,7 @@ fn serve(
             );
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             issued.retain(|_, cached| now.saturating_add(60) < cached.expires_unix_secs);
+            max_epochs.retain(|tenant, &mut (_, exp)| now < exp || issued.contains_key(tenant));
             let retained_digest = if let Some(ref retained) = request.retained {
                 ensure!(
                     retained.manifest.manifest.tenant_id == request.tenant_id
@@ -220,12 +260,6 @@ fn serve(
                     "retained owner key differs"
                 );
                 VerifiedManifest::verify_at(&retained.manifest, &retained.trust, 0)?;
-                if let Some(&min_epoch) = max_epochs.get(&request.tenant_id) {
-                    ensure!(
-                        retained.manifest.manifest.key_epoch >= min_epoch,
-                        "retained manifest rolls back enrolled epoch"
-                    );
-                }
                 let canonical = serde_json::to_vec(retained)?;
                 let digest: [u8; 32] = Sha256::digest(&canonical).into();
                 Some(digest)
@@ -242,6 +276,14 @@ fn serve(
                 .get(&request.tenant_id)
                 .is_some_and(|cached| cached.retained_digest == retained_digest);
             if !cache_valid {
+                if let Some(ref retained) = request.retained {
+                    if let Some(&(min_epoch, _)) = max_epochs.get(&request.tenant_id) {
+                        ensure!(
+                            retained.manifest.manifest.key_epoch >= min_epoch,
+                            "retained manifest rolls back enrolled epoch"
+                        );
+                    }
+                }
                 ensure!(
                     issued.contains_key(&request.tenant_id)
                         || issued.len() < MAX_CACHED_ENROLLMENTS,
@@ -266,8 +308,11 @@ fn serve(
                     let next_epoch = value.manifest.manifest.key_epoch;
                     max_epochs
                         .entry(request.tenant_id.clone())
-                        .and_modify(|e| *e = (*e).max(next_epoch))
-                        .or_insert(next_epoch);
+                        .and_modify(|(e, exp)| {
+                            *e = (*e).max(next_epoch);
+                            *exp = (*exp).max(expiry);
+                        })
+                        .or_insert((next_epoch, expiry));
                 }
                 issued.insert(
                     request.tenant_id.clone(),
@@ -288,7 +333,6 @@ fn serve(
             let _ = stream.write_all(b"{\"error\":\"Enrollment rejected\"}\n");
         }
     }
-    Ok(())
 }
 
 fn request(path: &Path, tenant: &str) -> Result<()> {

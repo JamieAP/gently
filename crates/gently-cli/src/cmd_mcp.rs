@@ -181,6 +181,22 @@ struct Tools<'a> {
     capture_usage: bool,
 }
 
+struct ZeroizingRowsGuard(Vec<crate::query_client::SpanRow>);
+
+impl Drop for ZeroizingRowsGuard {
+    fn drop(&mut self) {
+        crate::explore::zeroize_rows(&mut self.0);
+    }
+}
+
+struct ZeroizingTracePageGuard(crate::query_client::TracePage);
+
+impl Drop for ZeroizingTracePageGuard {
+    fn drop(&mut self) {
+        crate::explore::zeroize_rows(&mut self.0.rows);
+    }
+}
+
 fn serve(mut input: impl BufRead, output: &mut impl Write, tools: &Tools) -> Result<()> {
     let mut lifecycle = Lifecycle::AwaitingInitialize;
     while let Some(bytes) = frame(&mut input)? {
@@ -188,9 +204,14 @@ fn serve(mut input: impl BufRead, output: &mut impl Write, tools: &Tools) -> Res
         (lifecycle, reply) = step(lifecycle, decode(&bytes), |method, params| {
             handle(method, params, tools)
         });
-        if let Some(reply) = reply {
-            writeln!(output, "{reply}")?;
-            output.flush()?;
+        if let Some(mut reply) = reply {
+            let write_res = (|| -> Result<()> {
+                writeln!(output, "{reply}")?;
+                output.flush()?;
+                Ok(())
+            })();
+            crate::local_raw::zeroize_json_value(&mut reply);
+            write_res?;
         }
     }
     Ok(())
@@ -651,14 +672,12 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                 str_arg(&args, "trace_id").as_deref(),
                 str_arg(&args, "session_id").as_deref(),
             ))?;
-            let mut rows = rt.block_on(client.trace(&trace_id, raw_arg(&args)))?;
-            let val = if compact {
-                Value::Array(rows.iter().map(crate::explore::compact_span).collect())
+            let rows = ZeroizingRowsGuard(rt.block_on(client.trace(&trace_id, raw_arg(&args)))?);
+            if compact {
+                Value::Array(rows.0.iter().map(crate::explore::compact_span).collect())
             } else {
-                serde_json::to_value(&rows)?
-            };
-            crate::explore::zeroize_rows(&mut rows);
-            val
+                serde_json::to_value(&rows.0)?
+            }
         }
         "get_trace_page" => {
             let trace_id = rt.block_on(crate::explore::resolve_trace_id(
@@ -666,24 +685,22 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                 str_arg(&args, "trace_id").as_deref(),
                 str_arg(&args, "session_id").as_deref(),
             ))?;
-            let mut page = rt.block_on(client.trace_page(
+            let page = ZeroizingTracePageGuard(rt.block_on(client.trace_page(
                 &trace_id,
                 None,
                 str_arg(&args, "cursor").as_deref(),
                 limit_arg(&args),
                 raw_arg(&args),
-            ))?;
-            let val = if compact {
+            ))?);
+            if compact {
                 json!({
-                    "rows": page.rows.iter().map(crate::explore::compact_span).collect::<Vec<_>>(),
-                    "next_cursor": page.next_cursor,
-                    "complete": page.complete,
+                    "rows": page.0.rows.iter().map(crate::explore::compact_span).collect::<Vec<_>>(),
+                    "next_cursor": page.0.next_cursor,
+                    "complete": page.0.complete,
                 })
             } else {
-                serde_json::to_value(&page)?
-            };
-            crate::explore::zeroize_rows(&mut page.rows);
-            val
+                serde_json::to_value(&page.0)?
+            }
         }
         "get_turn" => {
             let trace_id = rt.block_on(crate::explore::resolve_trace_id(
@@ -697,24 +714,22 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                 str_arg(&args, "turn_id").as_deref(),
                 int_arg(&args, "ordinal"),
             ))?;
-            let mut page = rt.block_on(client.trace_page(
+            let page = ZeroizingTracePageGuard(rt.block_on(client.trace_page(
                 &trace_id,
                 Some(&turn_id),
                 str_arg(&args, "cursor").as_deref(),
                 limit_arg(&args),
                 raw_arg(&args),
-            ))?;
-            let val = if compact {
+            ))?);
+            if compact {
                 json!({
-                    "rows": page.rows.iter().map(crate::explore::compact_span).collect::<Vec<_>>(),
-                    "next_cursor": page.next_cursor,
-                    "complete": page.complete,
+                    "rows": page.0.rows.iter().map(crate::explore::compact_span).collect::<Vec<_>>(),
+                    "next_cursor": page.0.next_cursor,
+                    "complete": page.0.complete,
                 })
             } else {
-                serde_json::to_value(&page)?
-            };
-            crate::explore::zeroize_rows(&mut page.rows);
-            val
+                serde_json::to_value(&page.0)?
+            }
         }
         "list_turns" => {
             let trace_id = rt.block_on(crate::explore::resolve_trace_id(
@@ -770,10 +785,18 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                     include_hooks,
                 ))?
             } else {
-                let mut rows = rt.block_on(client.spans(&span_filters(&args)?, raw_arg(&args)))?;
-                if let Some(cwd_sub) = str_arg(&args, "cwd") {
+                let filters = span_filters(&args)?;
+                let raw_mode = raw_arg(&args);
+                let cwd_filter = str_arg(&args, "cwd");
+                let fetch_mode = if cwd_filter.is_some() {
+                    RawMode::Metadata
+                } else {
+                    raw_mode
+                };
+                let mut rows = ZeroizingRowsGuard(rt.block_on(client.spans(&filters, fetch_mode))?);
+                if let Some(cwd_sub) = cwd_filter {
                     let needle = cwd_sub.to_ascii_lowercase();
-                    rows.retain_mut(|r| {
+                    rows.0.retain_mut(|r| {
                         let keep = r
                             .resource_attr("gently.cwd")
                             .is_some_and(|c| c.to_ascii_lowercase().contains(&needle));
@@ -784,14 +807,15 @@ fn call_tool(params: &Value, tools: &Tools) -> Result<Value> {
                         }
                         keep
                     });
+                    if raw_mode == RawMode::Resolve && !rows.0.is_empty() {
+                        rt.block_on(client.resolve_rows(&mut rows.0, RawMode::Resolve))?;
+                    }
                 }
-                let val = if compact {
-                    Value::Array(rows.iter().map(crate::explore::compact_span).collect())
+                if compact {
+                    Value::Array(rows.0.iter().map(crate::explore::compact_span).collect())
                 } else {
-                    serde_json::to_value(&rows)?
-                };
-                crate::explore::zeroize_rows(&mut rows);
-                val
+                    serde_json::to_value(&rows.0)?
+                }
             }
         }
         "trace_stats" => {

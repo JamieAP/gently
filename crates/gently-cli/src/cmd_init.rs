@@ -191,6 +191,40 @@ fn classify(handler: HandlerFields, owned: &[String]) -> Ownership {
     }
 }
 
+fn classify_antigravity(handler: HandlerFields, owned: &[String]) -> Ownership {
+    if handler.kind.is_none()
+        && !handler.platform_override
+        && handler
+            .command
+            .is_some_and(|command| owned.iter().any(|owned| owned == command))
+    {
+        return Ownership::Managed;
+    }
+    classify(handler, owned)
+}
+
+fn is_exact_command_present(
+    handler: HandlerFields<'_>,
+    command: &str,
+    legacy: Option<&str>,
+    allow_omitted_type: bool,
+) -> bool {
+    let type_ok = handler.kind == Some("command") || (allow_omitted_type && handler.kind.is_none());
+    type_ok
+        && handler
+            .command
+            .is_some_and(|existing| existing == command || legacy == Some(existing))
+}
+
+fn is_legacy_upgradeable(
+    handler: HandlerFields<'_>,
+    legacy: &str,
+    allow_omitted_type: bool,
+) -> bool {
+    let type_ok = handler.kind == Some("command") || (allow_omitted_type && handler.kind.is_none());
+    type_ok && !handler.platform_override && handler.command == Some(legacy)
+}
+
 /// A server named `gently` is ours only with this executable and `mcp` alone.
 fn classify_server(command: Option<&str>, args: Option<Vec<&str>>, exe: &Path) -> Ownership {
     match (command, args.as_deref()) {
@@ -327,14 +361,22 @@ fn refuse_symlink_target(path: &Path) -> Result<()> {
     }
 }
 
+fn read_optional_with<T>(
+    path: &Path,
+    reader: impl FnOnce(&Path) -> Result<T>,
+) -> Result<Option<T>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => reader(path).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn uninstall_codex(home: &Path, exe: &Path, commands: &[String]) -> Result<UninstallCounts> {
     let path = home.join(".codex/config.toml");
     let legacy_path = home.join(".codex/hooks.json");
     // Stage and validate all selected files before publishing any edit.
-    let mut doc = std::fs::symlink_metadata(&path)
-        .is_ok()
-        .then(|| read_toml_doc(&path))
-        .transpose()?;
+    let mut doc = read_optional_with(&path, read_toml_doc)?;
     let legacy_file = legacy_codex_file(&legacy_path)?;
     let mut legacy = (legacy_file == LegacyFile::Regular)
         .then(|| read_json(&legacy_path))
@@ -363,14 +405,8 @@ fn uninstall_codex(home: &Path, exe: &Path, commands: &[String]) -> Result<Unins
 fn uninstall_claude(home: &Path, exe: &Path, commands: &[String]) -> Result<UninstallCounts> {
     let settings = home.join(".claude/settings.json");
     let mcp = home.join(".claude.json");
-    let mut config = std::fs::symlink_metadata(&mcp)
-        .is_ok()
-        .then(|| read_json(&mcp))
-        .transpose()?;
-    let mut hooks = std::fs::symlink_metadata(&settings)
-        .is_ok()
-        .then(|| read_json(&settings))
-        .transpose()?;
+    let mut config = read_optional_with(&mcp, read_json)?;
+    let mut hooks = read_optional_with(&settings, read_json)?;
     if let Some(config) = config.as_mut() {
         config
             .as_object_mut()
@@ -580,17 +616,13 @@ fn stage_claude_hooks(path: &Path, exe: &Path) -> Result<(Value, usize)> {
         for group in arr.iter_mut() {
             if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                 for handler in handlers {
-                    if handler["type"] == "command"
-                        && handler["command"] == legacy
-                        && handler.get("commandWindows").is_none()
-                        && handler.get("command_windows").is_none()
-                    {
+                    if is_legacy_upgradeable(json_handler(handler), &legacy, false) {
                         handler["command"] = json!(command);
                     }
                 }
             }
         }
-        if hooks_contains_command(arr, &command) {
+        if hooks_contains_command(arr, &command, false) {
             continue;
         }
         arr.push(json!({"hooks": [{"type": "command", "command": command}]}));
@@ -636,17 +668,16 @@ fn stage_claude_mcp(path: &Path, exe: &Path, resolve_raw_values: bool) -> Result
 }
 
 /// Keep managed hook groups and preferences intact. Exact commands match.
-fn hooks_contains_command(arr: &mut [Value], command: &str) -> bool {
+fn hooks_contains_command(arr: &mut [Value], command: &str, allow_omitted_type: bool) -> bool {
     let mut found = false;
     for entry in arr {
         if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
             for handler in inner {
-                if handler
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|existing| existing == command)
-                {
-                    handler["command"] = json!(command);
+                let fields = json_handler(handler);
+                if is_exact_command_present(fields, command, None, allow_omitted_type) {
+                    if allow_omitted_type && !fields.platform_override && fields.kind.is_none() {
+                        handler["type"] = json!("command");
+                    }
                     found = true;
                 }
             }
@@ -656,17 +687,32 @@ fn hooks_contains_command(arr: &mut [Value], command: &str) -> bool {
 }
 
 fn read_json(path: &Path) -> Result<Value> {
-    harden_existing_file(path)?;
-    match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => {
-            crate::json_fidelity::parse(&s).with_context(|| format!("parsing {}", path.display()))
-        }
-        Ok(_) => Ok(json!({})),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+    use std::io::Read;
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
         Err(_) => anyhow::bail!(
             "cannot read harness JSON configuration at {}",
             path.display()
         ),
+        Ok(_) => {}
+    }
+    let mut file = crate::local_raw::open_regular_owned_file(path).with_context(|| {
+        format!(
+            "cannot read harness JSON configuration at {}",
+            path.display()
+        )
+    })?;
+    let mut s = String::new();
+    file.read_to_string(&mut s).with_context(|| {
+        format!(
+            "cannot read harness JSON configuration at {}",
+            path.display()
+        )
+    })?;
+    if s.trim().is_empty() {
+        Ok(json!({}))
+    } else {
+        crate::json_fidelity::parse(&s).with_context(|| format!("parsing {}", path.display()))
     }
 }
 
@@ -1043,12 +1089,11 @@ fn group_has_command(
     let inner = require_groups(inner, &format!("hooks.{event}.hooks"))?;
     let mut found = false;
     for handler in inner.iter_mut() {
-        if handler
-            .get("command")
-            .and_then(Item::as_str)
-            .is_some_and(|existing| existing == command || legacy == Some(existing))
-        {
-            handler["command"] = value(command);
+        let fields = toml_handler(handler);
+        if is_exact_command_present(fields, command, legacy, false) {
+            if !fields.platform_override && fields.command != Some(command) {
+                handler["command"] = value(command);
+            }
             found = true;
         }
     }
@@ -1100,17 +1145,26 @@ fn ensure_features_hooks(doc: &mut DocumentMut) -> Result<()> {
 
 /// Read a TOML document for in-place editing, or start a fresh one if absent.
 fn read_toml_doc(path: &Path) -> Result<DocumentMut> {
-    harden_existing_file(path)?;
-    match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => s.parse::<DocumentMut>().map_err(|_| {
+    use std::io::Read;
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(DocumentMut::new()),
+        Err(_) => anyhow::bail!("cannot read Codex configuration at {}", path.display()),
+        Ok(_) => {}
+    }
+    let mut file = crate::local_raw::open_regular_owned_file(path)
+        .with_context(|| format!("cannot read Codex configuration at {}", path.display()))?;
+    let mut s = String::new();
+    file.read_to_string(&mut s)
+        .with_context(|| format!("cannot read Codex configuration at {}", path.display()))?;
+    if s.trim().is_empty() {
+        Ok(DocumentMut::new())
+    } else {
+        s.parse::<DocumentMut>().map_err(|_| {
             anyhow::anyhow!(
                 "invalid Codex configuration TOML at {}; inspect the file before retrying init",
                 path.display()
             )
-        }),
-        Ok(_) => Ok(DocumentMut::new()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
-        Err(_) => anyhow::bail!("cannot read Codex configuration at {}", path.display()),
+        })
     }
 }
 
@@ -1202,18 +1256,17 @@ fn stage_antigravity_hooks(path: &Path, exe: &Path) -> Result<(Value, usize)> {
         let mut found = false;
         for handler in arr.iter_mut() {
             // `type` is optional in Antigravity hooks.json and defaults to "command".
-            let is_command = matches!(
-                handler.get("type").and_then(Value::as_str),
-                None | Some("command")
-            );
-            if is_command
-                && handler
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|existing| existing == command || existing == legacy)
-            {
-                handler["type"] = json!("command");
-                handler["command"] = json!(command);
+            let fields = json_handler(handler);
+            if is_exact_command_present(fields, &command, Some(&legacy), true) {
+                let upgrade_type = !fields.platform_override && fields.kind.is_none();
+                let upgrade_cmd =
+                    !fields.platform_override && fields.command != Some(command.as_str());
+                if upgrade_type {
+                    handler["type"] = json!("command");
+                }
+                if upgrade_cmd {
+                    handler["command"] = json!(command);
+                }
                 found = true;
             }
         }
@@ -1232,23 +1285,14 @@ fn stage_antigravity_hooks(path: &Path, exe: &Path) -> Result<(Value, usize)> {
         for group in arr.iter_mut() {
             if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                 for handler in handlers {
-                    let is_command = matches!(
-                        handler.get("type").and_then(Value::as_str),
-                        None | Some("command")
-                    );
-                    if is_command
-                        && handler
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .is_some_and(|existing| existing == legacy)
-                    {
+                    if is_legacy_upgradeable(json_handler(handler), &legacy, true) {
                         handler["type"] = json!("command");
                         handler["command"] = json!(command);
                     }
                 }
             }
         }
-        if hooks_contains_command(arr, &command) {
+        if hooks_contains_command(arr, &command, true) {
             continue;
         }
         arr.push(json!({
@@ -1300,14 +1344,8 @@ fn uninstall_antigravity(home: &Path, exe: &Path, commands: &[String]) -> Result
     let hooks_path = home.join(".gemini").join("config").join("hooks.json");
     let mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
     // Stage and validate both files before publishing any edit.
-    let mut mcp_config = std::fs::symlink_metadata(&mcp_path)
-        .is_ok()
-        .then(|| read_json(&mcp_path))
-        .transpose()?;
-    let mut hooks_config = std::fs::symlink_metadata(&hooks_path)
-        .is_ok()
-        .then(|| read_json(&hooks_path))
-        .transpose()?;
+    let mut mcp_config = read_optional_with(&mcp_path, read_json)?;
+    let mut hooks_config = read_optional_with(&hooks_path, read_json)?;
     if let Some(config) = mcp_config.as_mut() {
         config
             .as_object_mut()
@@ -1394,13 +1432,13 @@ fn remove_antigravity_hooks(config: &mut Value, commands: &[String]) -> Result<U
                                 .as_object()
                                 .context("Antigravity hook handler must be an object")?;
                         }
-                        let found = UninstallCounts::handlers(
-                            handlers
-                                .iter()
-                                .map(|handler| classify(json_handler(handler), commands)),
-                        );
+                        let found =
+                            UninstallCounts::handlers(handlers.iter().map(|handler| {
+                                classify_antigravity(json_handler(handler), commands)
+                            }));
                         handlers.retain(|handler| {
-                            classify(json_handler(handler), commands) != Ownership::Managed
+                            classify_antigravity(json_handler(handler), commands)
+                                != Ownership::Managed
                         });
                         let handlers_empty = handlers.is_empty();
                         let group_is_ours = obj.keys().all(|k| {
@@ -1429,10 +1467,10 @@ fn remove_antigravity_hooks(config: &mut Value, commands: &[String]) -> Result<U
                 }
                 let found = UninstallCounts::handlers(
                     arr.iter()
-                        .map(|handler| classify(json_handler(handler), commands)),
+                        .map(|handler| classify_antigravity(json_handler(handler), commands)),
                 );
                 arr.retain(|handler| {
-                    classify(json_handler(handler), commands) != Ownership::Managed
+                    classify_antigravity(json_handler(handler), commands) != Ownership::Managed
                 });
                 removed_in_event += found.hooks;
                 counts.include(found);
@@ -1722,5 +1760,85 @@ mod ownership_tests {
             hooks["team-linter"]["description"],
             json!("runs project linter")
         );
+    }
+
+    #[test]
+    fn init_preserves_lookalikes_across_harnesses_and_noop_uninstall_preserves_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let exe = Path::new("/synthetic/bin/gently");
+        let cmd = format!("'{}' hook --harness antigravity", exe.display());
+        let legacy = format!("{} hook --harness antigravity", legacy_shell_quote(exe));
+
+        // 1. Antigravity legacy command with commandWindows must not be mutated;
+        //    Antigravity `type: "prompt"` with exact command must not suppress managed install.
+        let cfg_dir = home.join(".gemini/config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let hooks_path = cfg_dir.join("hooks.json");
+        std::fs::write(
+            &hooks_path,
+            json!({
+                "gently": {
+                    "SessionStart": [{
+                        "command": legacy,
+                        "commandWindows": "gently.exe hook"
+                    }],
+                    "PreInvocation": [{
+                        "type": "prompt",
+                        "command": cmd
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hooks_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let added = install_antigravity_hooks(home, exe).unwrap();
+        assert_eq!(added, 5);
+        let hooks: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(hooks["gently"]["SessionStart"].as_array().unwrap().len(), 1);
+        assert_eq!(hooks["gently"]["SessionStart"][0]["command"], json!(legacy));
+        assert_eq!(
+            hooks["gently"]["SessionStart"][0]["commandWindows"],
+            json!("gently.exe hook")
+        );
+        assert_eq!(
+            hooks["gently"]["PreInvocation"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(hooks["gently"]["PreInvocation"][0]["type"], json!("prompt"));
+
+        // 2. Codex `type = "prompt"` Lookalike is never mutated and never suppresses managed install.
+        let codex_dir = home.join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let codex_toml = codex_dir.join("config.toml");
+        let codex_cmd = format!("'{}' hook --harness codex", exe.display());
+        let mut codex_doc: DocumentMut = format!(
+            "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = 'prompt'\ncommand = \"{codex_cmd}\"\n"
+        )
+        .parse()
+        .unwrap();
+        let codex_added = merge_codex_hooks_with_legacy(&mut codex_doc, &codex_cmd, None).unwrap();
+        assert_eq!(codex_added, CODEX_MODELED_EVENTS.len());
+        assert_eq!(
+            codex_doc["hooks"]["PreToolUse"]
+                .as_array_of_tables()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 3. No-op uninstall against an untouched 0o644 Codex config preserves its mode.
+        std::fs::write(&codex_toml, "[features]\nother = true\n").unwrap();
+        std::fs::set_permissions(&codex_toml, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let commands = managed_commands(exe);
+        let counts = uninstall_codex(home, exe, &commands).unwrap();
+        assert_eq!(counts.hooks, 0);
+        let mode = std::fs::metadata(&codex_toml).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 }

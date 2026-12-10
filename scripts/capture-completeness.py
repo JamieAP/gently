@@ -102,7 +102,12 @@ def window_bounds(since, until):
 
 def week_of(start_nanos):
     """Return the Monday (YYYY-MM-DD, UTC) of the ISO week holding a start time."""
-    day = datetime.fromtimestamp(start_nanos // 1_000_000_000, tz=timezone.utc).date()
+    if start_nanos is None or isinstance(start_nanos, bool) or not isinstance(start_nanos, int):
+        return "unknown"
+    try:
+        day = datetime.fromtimestamp(start_nanos // 1_000_000_000, tz=timezone.utc).date()
+    except (OverflowError, OSError, ValueError):
+        return "unknown"
     return (day - timedelta(days=day.weekday())).isoformat()
 
 
@@ -293,16 +298,23 @@ def open_read_only(path):
     if not Path(path).is_file():
         raise ReadFailure(f"{path} is not a readable file")
     quoted = urllib.parse.quote(Path(path).resolve().as_posix(), safe="/:")
+    last = None
     for mode, warning in (("mode=ro", None),
                           ("immutable=1", "warning: read-only open failed (WAL or locking); "
                                           "reading as immutable, so recent writes may be missed")):
+        conn = None
         try:
             conn = sqlite3.connect(f"file:{quoted}?{mode}", uri=True)
+            conn.execute("PRAGMA trusted_schema = OFF")
             schema_of(conn)
         except sqlite3.DatabaseError as error:
+            if conn is not None:
+                conn.close()
             last = error
             continue
         except ReadFailure:
+            if conn is not None:
+                conn.close()
             raise
         if warning:
             print(warning, file=sys.stderr)

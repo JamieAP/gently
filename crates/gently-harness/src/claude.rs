@@ -23,10 +23,12 @@ impl Harness for ClaudeCode {
 
     fn parse(&self, raw: &serde_json::Value) -> Result<Parsed, HarnessError> {
         let event_owned = str_field(raw, "hook_event_name")
+            .filter(|s| !s.is_empty())
             .ok_or(HarnessError::MissingField("hook_event_name"))?;
         let event = event_owned.as_str();
-        let session_id =
-            str_field(raw, "session_id").ok_or(HarnessError::MissingField("session_id"))?;
+        let session_id = str_field(raw, "session_id")
+            .filter(|s| !s.is_empty())
+            .ok_or(HarnessError::MissingField("session_id"))?;
         let cwd = str_field(raw, "cwd").unwrap_or_default();
         // Authoritative session file, handed to the hook on every event - kept
         // verbatim so a consumer can read the transcript without slug-guessing.
@@ -103,7 +105,9 @@ impl Harness for ClaudeCode {
                 ops
             }
             "PreToolUse" => {
-                let tool_name = str_field(raw, "tool_name").unwrap_or_default();
+                let tool_name = str_field(raw, "tool_name")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".into());
                 let mut attrs = claude_attrs(raw, event);
                 attrs.push(("gently.tool_name".into(), tool_name.clone()));
                 if let Some(input) = raw.get("tool_input") {
@@ -116,9 +120,14 @@ impl Harness for ClaudeCode {
                 }]
             }
             "PostToolUse" | "PostToolUseFailure" => {
-                let tool_name = str_field(raw, "tool_name").unwrap_or_default();
+                let tool_name = str_field(raw, "tool_name")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".into());
                 let mut attrs = claude_attrs(raw, event);
                 attrs.push(("gently.tool_name".into(), tool_name.clone()));
+                if let Some(input) = raw.get("tool_input") {
+                    push_value_length(&mut attrs, "gently.tool_input", input);
+                }
                 if let Some(resp) = raw.get("tool_response") {
                     push_value_length(&mut attrs, "gently.tool_response", resp);
                 }
@@ -1081,5 +1090,33 @@ mod tests {
             }
             other => panic!("expected compaction marker, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_empty_event_or_session_and_defaults_empty_tool_name() {
+        assert!(ClaudeCode
+            .parse(&json!({"hook_event_name":"","session_id":"s"}))
+            .is_err());
+        assert!(ClaudeCode
+            .parse(&json!({"hook_event_name":"Stop","session_id":""}))
+            .is_err());
+
+        let pre = ClaudeCode
+            .parse(&json!({"hook_event_name":"PreToolUse","session_id":"s","tool_name":""}))
+            .unwrap();
+        assert!(
+            matches!(&pre.ops[..], [SpanOp::OpenTool { tool_name, .. }] if tool_name == "unknown")
+        );
+
+        let post = ClaudeCode
+            .parse(&json!({
+                "hook_event_name":"PostToolUse","session_id":"s","tool_input":{"cmd":"ls"}
+            }))
+            .unwrap();
+        assert!(matches!(
+            &post.ops[..],
+            [SpanOp::CloseTool { tool_name, attrs, .. }]
+                if tool_name == "unknown" && attrs.iter().any(|(k, _)| k == "gently.tool_input.bytes")
+        ));
     }
 }

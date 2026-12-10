@@ -79,6 +79,21 @@ function nonNegativeIntFilter(name: string, raw: string | null | undefined): num
   return Number(raw);
 }
 
+const NANOS_RE = /^[0-9]{1,20}$/;
+const MAX_U64_NANOS = 18_446_744_073_709_551_615n;
+
+function validateNanos(name: string, raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (!NANOS_RE.test(raw) || BigInt(raw) > MAX_U64_NANOS) {
+    throw new ClientError(400, `Invalid ${name}`);
+  }
+  return raw;
+}
+
+const nanoKey = (expr: string) => `(printf('%09d', length(${expr})) || ':' || ${expr})`;
+const asciiLower = (value: string): string => value.replace(/[A-Z]/g, ch => ch.toLowerCase());
+const needsRawJsonEscape = (value: string): boolean => /[\\"\u0000-\u001f]/.test(value);
+
 function escapeLikePattern(term: string): string {
   return term.replace(/[\\%_]/g, "\\$&").replace(/\*/g, "%");
 }
@@ -320,8 +335,8 @@ export async function insertSpans(env: Env, tenantId: string, deviceId: string, 
          ${pick("name")},
          ${pick("kind")},
          ${pick("parent_span_id")},
-         ${pick("session_id")},
-         ${pick("harness")},
+         session_id = CASE WHEN ${newer} THEN COALESCE(excluded.session_id, session_id) ELSE COALESCE(session_id, excluded.session_id) END,
+         harness = CASE WHEN ${newer} THEN COALESCE(excluded.harness, harness) ELSE COALESCE(harness, excluded.harness) END,
          ${pick("tool_name")},
          ${pick("tool_use_id")},
          turn_id = CASE WHEN ${newer} THEN COALESCE(excluded.turn_id, turn_id) ELSE COALESCE(turn_id, excluded.turn_id) END,
@@ -490,50 +505,66 @@ export async function traces(
   const offset = clampOffset(params.offset);
   const hasErrors = boolFilter("has_errors", params.has_errors);
   const minTurns = nonNegativeIntFilter("min_turns", params.min_turns);
-  const conditions: string[] = ["tenant_id = ?"];
-  const bindings: (string | number)[] = [tenantId];
+  const since = validateNanos("since", params.since);
+  const until = validateNanos("until", params.until);
+  const candidateConditions: string[] = [];
+  const candidateBindings: (string | number)[] = [];
 
-  if (params.since) {
-    conditions.push("start_unix_nano >= ?");
-    bindings.push(params.since);
+  if (since) {
+    candidateConditions.push(`${nanoKey("start_unix_nano")} >= ${nanoKey("?")}`);
+    candidateBindings.push(since, since);
   }
   if (params.harness) {
-    conditions.push("harness = ?");
-    bindings.push(params.harness);
+    candidateConditions.push("harness = ?");
+    candidateBindings.push(params.harness);
   }
   if (params.session_id) {
-    conditions.push("session_id = ?");
-    bindings.push(params.session_id);
+    candidateConditions.push("session_id = ?");
+    candidateBindings.push(params.session_id);
   }
   if (params.device_id) {
-    conditions.push("source_device_id = ?");
-    bindings.push(params.device_id);
+    candidateConditions.push("source_device_id = ?");
+    candidateBindings.push(params.device_id);
   }
-  if (params.until) {
-    conditions.push("start_unix_nano <= ?");
-    bindings.push(params.until);
+  if (until) {
+    candidateConditions.push(`${nanoKey("start_unix_nano")} <= ${nanoKey("?")}`);
+    candidateBindings.push(until, until);
   }
 
-  // Evaluate cwd and model predicates once per grouped trace (never per span in
-  // the inner WHERE, which would be O(spans_per_trace^2) on large traces).
+  // Evaluate candidate trace membership, cwd and model predicates on the
+  // full trace so partial-span filters do not truncate trace-wide aggregates.
   const ctes: string[] = [];
   const cteBindings: (string | number)[] = [];
   const traceConditions: string[] = [];
   const traceBindings: (string | number)[] = [];
+  const hasCandidateFilter = candidateConditions.length > 0;
+  if (hasCandidateFilter) {
+    ctes.push(`candidate_traces AS MATERIALIZED (
+      SELECT DISTINCT trace_id
+      FROM spans
+      WHERE ${["tenant_id = ?", ...candidateConditions].join(" AND ")}
+    )`);
+    cteBindings.push(tenantId, ...candidateBindings);
+  }
   if (params.cwd) {
     if (params.cwd.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid cwd");
+    const cwdLower = asciiLower(params.cwd);
+    const cwdPreFilter = needsRawJsonEscape(cwdLower) ? "" : "AND INSTR(LOWER(resource_json), ?) > 0";
+    const csPreFilter = needsRawJsonEscape(cwdLower) ? "" : "AND INSTR(LOWER(cs.resource_json), ?) > 0";
     ctes.push(`matched_resources AS MATERIALIZED (
       SELECT id, device_id
       FROM span_resources
       WHERE tenant_id = ?
-        AND INSTR(LOWER(resource_json), LOWER(?)) > 0
+        ${cwdPreFilter}
         AND EXISTS (
           SELECT 1 FROM json_each(resource_json) a
           WHERE json_extract(a.value, '$.key') = 'gently.cwd'
-            AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+            AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ?) > 0
         )
     )`);
-    cteBindings.push(tenantId, params.cwd, params.cwd);
+    cteBindings.push(tenantId);
+    if (!needsRawJsonEscape(cwdLower)) cteBindings.push(cwdLower);
+    cteBindings.push(cwdLower);
     traceConditions.push(`(
       EXISTS (
         SELECT 1 FROM spans cs
@@ -544,29 +575,32 @@ export async function traces(
               WHERE mr.id = cs.resource_id AND mr.device_id = cs.source_device_id
             ))
             OR (cs.resource_json IS NOT NULL
-                AND INSTR(LOWER(cs.resource_json), LOWER(?)) > 0
+                ${csPreFilter}
                 AND EXISTS (
                   SELECT 1 FROM json_each(cs.resource_json) a
                   WHERE json_extract(a.value, '$.key') = 'gently.cwd'
-                    AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+                    AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ?) > 0
                 ))
           )
       )
       OR EXISTS (
         SELECT 1 FROM usage_counted u
         WHERE u.tenant_id = ? AND u.trace_id = grouped.trace_id
-          AND INSTR(LOWER(COALESCE(u.cwd, '')), LOWER(?)) > 0
+          AND INSTR(LOWER(COALESCE(u.cwd, '')), ?) > 0
       )
     )`);
-    traceBindings.push(tenantId, params.cwd, params.cwd, tenantId, params.cwd);
+    traceBindings.push(tenantId);
+    if (!needsRawJsonEscape(cwdLower)) traceBindings.push(cwdLower);
+    traceBindings.push(cwdLower, tenantId, cwdLower);
   }
   if (params.model) {
     if (params.model.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid model");
+    const modelLower = asciiLower(params.model);
     traceConditions.push(`(
       EXISTS (
         SELECT 1 FROM usage_counted u
         WHERE u.tenant_id = ? AND u.trace_id = grouped.trace_id
-          AND INSTR(LOWER(COALESCE(u.model, '')), LOWER(?)) > 0
+          AND INSTR(LOWER(COALESCE(u.model, '')), ?) > 0
       )
       OR EXISTS (
         SELECT 1 FROM spans ms
@@ -575,11 +609,11 @@ export async function traces(
           AND EXISTS (
             SELECT 1 FROM json_each(ms.attrs_json) a
             WHERE json_extract(a.value, '$.key') = 'gently.model'
-              AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), LOWER(?)) > 0
+              AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ?) > 0
           )
       )
     )`);
-    traceBindings.push(tenantId, params.model, tenantId, params.model);
+    traceBindings.push(tenantId, modelLower, tenantId, modelLower);
   }
 
   const havingParts: string[] = [];
@@ -594,16 +628,18 @@ export async function traces(
     havingBindings.push(minTurns);
   }
 
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
   const having = havingParts.length > 0 ? `HAVING ${havingParts.join(" AND ")}` : "";
   const traceWhere = traceConditions.length > 0 ? `WHERE ${traceConditions.join(" AND ")}` : "";
   const order = traceOrder(params.order);
+  const groupedSource = hasCandidateFilter
+    ? "FROM spans s JOIN candidate_traces ct ON ct.trace_id = s.trace_id WHERE s.tenant_id = ? GROUP BY s.trace_id"
+    : "FROM spans WHERE tenant_id = ? GROUP BY trace_id";
 
   ctes.push(`grouped AS MATERIALIZED (
-     SELECT trace_id, MAX(session_id) AS session_id, MAX(harness) AS harness,
+     SELECT ${hasCandidateFilter ? "s.trace_id" : "trace_id"} AS trace_id, MAX(session_id) AS session_id, MAX(harness) AS harness,
             MIN(source_device_id) AS device_id,
-            MIN(start_unix_nano) AS start,
-            MAX(COALESCE(end_unix_nano, start_unix_nano)) AS last_activity,
+            SUBSTR(MIN(${nanoKey("start_unix_nano")}), 11) AS start,
+            SUBSTR(MAX(${nanoKey("COALESCE(NULLIF(end_unix_nano, ''), start_unix_nano)")}), 11) AS last_activity,
             COUNT(*) AS span_count,
             SUM(${TOOL_EXECUTION}) AS tool_count,
             -- error_count is failed TOOL calls only. Turn spans carry status=2 on
@@ -614,15 +650,13 @@ export async function traces(
             SUM(status = 2 AND (${TOOL_EXECUTION})) AS error_count,
             COUNT(DISTINCT turn_id) AS turn_count,
             SUM(name LIKE 'agent:%') AS subagent_count
-     FROM spans
-     ${where}
-     GROUP BY trace_id
+     ${groupedSource}
      ${having}
   )`);
   ctes.push(`page AS MATERIALIZED (
      SELECT * FROM grouped
      ${traceWhere}
-     ORDER BY ${order.column} ${order.direction}
+     ORDER BY ${nanoKey(order.column)} ${order.direction}
      LIMIT ? OFFSET ?
   )`);
 
@@ -635,10 +669,10 @@ export async function traces(
             (CAST(page.last_activity AS REAL) - CAST(page.start AS REAL)) / 1e6 AS duration_ms,
             ${usageSummary("u.tenant_id = ? AND u.trace_id = page.trace_id")} AS usage
      FROM page
-     ORDER BY ${order.column} ${order.direction}`,
+     ORDER BY ${nanoKey(`page.${order.column}`)} ${order.direction}`,
   ).bind(
     ...cteBindings,
-    ...bindings,
+    tenantId,
     ...havingBindings,
     ...traceBindings,
     limit,
@@ -682,8 +716,8 @@ export function turnsSql(bounds: { since: boolean; until: boolean }, direction: 
   return `
   WITH turn AS MATERIALIZED (
     SELECT turn_id,
-           MIN(start_unix_nano) AS start,
-           MAX(COALESCE(end_unix_nano, start_unix_nano)) AS end,
+           SUBSTR(MIN(${nanoKey("start_unix_nano")}), 11) AS start,
+           SUBSTR(MAX(${nanoKey("COALESCE(NULLIF(end_unix_nano, ''), start_unix_nano)")}), 11) AS end,
            COUNT(*) AS span_count,
            SUM(${TOOL_EXECUTION}) AS tool_count,
            SUM(status = 2 AND (${TOOL_EXECUTION})) AS error_count,
@@ -708,8 +742,8 @@ export function turnsSql(bounds: { since: boolean; until: boolean }, direction: 
          turn.start, turn.end, turn.span_count, turn.tool_count, turn.error_count, turn.prompt_bytes,
          ${usageSummary("u.tenant_id = ?1 AND u.trace_id = ?2 AND u.turn_id = turn.turn_id")} AS usage
   FROM turn LEFT JOIN head ON head.turn_id = turn.turn_id
-  WHERE 1 = 1 ${bounds.since ? "AND turn.start >= ?3" : ""} ${bounds.until ? "AND turn.start <= ?4" : ""}
-  ORDER BY turn.start ${direction}
+  WHERE 1 = 1 ${bounds.since ? `AND ${nanoKey("turn.start")} >= ${nanoKey("?3")}` : ""} ${bounds.until ? `AND ${nanoKey("turn.start")} <= ${nanoKey("?4")}` : ""}
+  ORDER BY ${nanoKey("turn.start")} ${direction}
   LIMIT ?5`;
 }
 
@@ -726,10 +760,12 @@ export async function turns(
 ): Promise<TurnSummary[]> {
   const traceId = params.trace_id ?? "";
   requireTraceId(traceId);
+  const since = validateNanos("since", params.since);
+  const until = validateNanos("until", params.until);
   const direction = startOrder(params.order, START_ASC) as "ASC" | "DESC";
-  const sql = turnsSql({ since: !!params.since, until: !!params.until }, direction);
+  const sql = turnsSql({ since: !!since, until: !!until }, direction);
   const res = await env.DB.prepare(sql)
-    .bind(tenantId, traceId, params.since ?? null, params.until ?? null, clampLimit(params.limit ?? null, MAX_LIMIT))
+    .bind(tenantId, traceId, since, until, clampLimit(params.limit ?? null, MAX_LIMIT))
     .all<TurnSummary>();
   return res.results.map(parseUsageSummary);
 }
@@ -1013,24 +1049,26 @@ export async function spans(
     conditions.push("kind = ?");
     bindings.push(kind);
   }
-  if (params.since) {
-    conditions.push("start_unix_nano >= ?");
-    bindings.push(params.since);
+  const since = validateNanos("since", params.since);
+  const until = validateNanos("until", params.until);
+  if (since) {
+    conditions.push(`${nanoKey("start_unix_nano")} >= ${nanoKey("?")}`);
+    bindings.push(since, since);
   }
-  if (params.until) {
-    conditions.push("start_unix_nano <= ?");
-    bindings.push(params.until);
+  if (until) {
+    conditions.push(`${nanoKey("start_unix_nano")} <= ${nanoKey("?")}`);
+    bindings.push(until, until);
   }
 
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
   const direction = startOrder(params.order, START_DESC);
 
   const result = await env.DB.prepare(
-    `SELECT ${projection("spans")} FROM spans ${where} ORDER BY start_unix_nano ${direction} LIMIT ? OFFSET ?`,
+    `SELECT ${projection("spans")} FROM spans ${where} ORDER BY ${nanoKey("start_unix_nano")} ${direction} LIMIT ? OFFSET ?`,
   )
     .bind(...bindings, limit, offset)
     .all<SpanRow>();
-  return result.results;
+  return fitRows(result.results, LEGACY);
 }
 
 export interface MetadataSearchMatch {
@@ -1194,7 +1232,7 @@ export async function searchMetadata(
   if (!rawQuery || rawQuery.length > MAX_FILTER_LEN) {
     throw new ClientError(400, "Invalid search query");
   }
-  const rawTerms = rawQuery.split(/\s+/).map(t => t.toLowerCase()).filter(Boolean);
+  const rawTerms = asciiLower(rawQuery).split(/\s+/).filter(Boolean);
   const terms = [...new Set(rawTerms)].slice(0, 8);
   const includeHooks = boolFilter("include_hooks", params.include_hooks) === true;
   const limit = Math.min(clampLimit(params.limit ?? null, 20), 100);
@@ -1250,20 +1288,25 @@ export async function searchMetadata(
   if (kind !== null) {
     conditions.push(`spans.kind = ${bind(kind)}`);
   }
-  if (params.since) {
-    conditions.push(`spans.start_unix_nano >= ${bind(params.since)}`);
+  const since = validateNanos("since", params.since);
+  const until = validateNanos("until", params.until);
+  if (since) {
+    conditions.push(`${nanoKey("spans.start_unix_nano")} >= ${nanoKey(bind(since))}`);
   }
-  if (params.until) {
-    conditions.push(`spans.start_unix_nano <= ${bind(params.until)}`);
+  if (until) {
+    conditions.push(`${nanoKey("spans.start_unix_nano")} <= ${nanoKey(bind(until))}`);
   }
   if (params.cwd) {
     if (params.cwd.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid cwd");
-    const cwdParam = bind(params.cwd.toLowerCase());
+    const cwdLower = asciiLower(params.cwd);
+    const cwdParam = bind(cwdLower);
+    const cwdRawPre = needsRawJsonEscape(cwdLower) ? "" : `AND INSTR(LOWER(resource_json), ${cwdParam}) > 0`;
+    const cwdSpanPre = needsRawJsonEscape(cwdLower) ? "" : `AND INSTR(LOWER(spans.resource_json), ${cwdParam}) > 0`;
     ctes.push(`matched_resources AS MATERIALIZED (
       SELECT id, device_id
       FROM span_resources
       WHERE tenant_id = ${tenantParam}
-        AND INSTR(LOWER(resource_json), ${cwdParam}) > 0
+        ${cwdRawPre}
         AND EXISTS (
           SELECT 1 FROM json_each(resource_json) a
           WHERE json_extract(a.value, '$.key') = 'gently.cwd'
@@ -1276,7 +1319,7 @@ export async function searchMetadata(
         WHERE mr.id = spans.resource_id AND mr.device_id = spans.source_device_id
       ))
       OR (spans.resource_json IS NOT NULL
-          AND INSTR(LOWER(spans.resource_json), ${cwdParam}) > 0
+          ${cwdSpanPre}
           AND EXISTS (
             SELECT 1 FROM json_each(spans.resource_json) a
             WHERE json_extract(a.value, '$.key') = 'gently.cwd'
@@ -1290,12 +1333,15 @@ export async function searchMetadata(
   const direction = startOrder(params.order, START_DESC);
 
   for (let termIdx = 0; termIdx < terms.length; termIdx++) {
-    const termParam = bind(terms[termIdx]);
+    const term = terms[termIdx];
+    const termParam = bind(term);
+    const rawPre = (col: string) =>
+      needsRawJsonEscape(term) ? "" : `AND INSTR(LOWER(${col}), ${termParam}) > 0`;
     ctes.push(`term_res_${termIdx} AS MATERIALIZED (
       SELECT id, device_id
       FROM span_resources
       WHERE tenant_id = ${tenantParam}
-        AND INSTR(LOWER(resource_json), ${termParam}) > 0
+        ${rawPre("resource_json")}
         AND EXISTS (
           SELECT 1 FROM json_each(resource_json) a
           WHERE json_extract(a.value, '$.key') = 'gently.cwd'
@@ -1303,6 +1349,9 @@ export async function searchMetadata(
         )
     )`);
     const colHaystack = "LOWER(spans.name || ' ' || COALESCE(spans.tool_name, '') || ' ' || COALESCE(spans.harness, '') || ' ' || COALESCE(spans.session_id, '') || ' ' || spans.trace_id || ' ' || COALESCE(spans.turn_id, '') || ' ' || CASE spans.status WHEN 1 THEN 'ok' WHEN 2 THEN 'error' ELSE 'unset' END)";
+    const attrPreFilter = needsRawJsonEscape(term)
+      ? ""
+      : `INSTR(LOWER(COALESCE(spans.attrs_json, '')), ${termParam}) > 0 AND `;
     const termBranches: string[] = [
       `INSTR(${colHaystack}, ${termParam}) > 0`,
       `(spans.resource_id IS NOT NULL AND EXISTS (
@@ -1310,13 +1359,13 @@ export async function searchMetadata(
         WHERE tr.id = spans.resource_id AND tr.device_id = spans.source_device_id
       ))`,
       `(spans.resource_json IS NOT NULL
-        AND INSTR(LOWER(spans.resource_json), ${termParam}) > 0
+        ${rawPre("spans.resource_json")}
         AND EXISTS (
           SELECT 1 FROM json_each(spans.resource_json) a
           WHERE json_extract(a.value, '$.key') = 'gently.cwd'
             AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ${termParam}) > 0
         ))`,
-      `(INSTR(LOWER(COALESCE(spans.attrs_json, '')), ${termParam}) > 0 AND EXISTS (
+      `(${attrPreFilter}EXISTS (
         SELECT 1 FROM json_each(spans.attrs_json) a
         WHERE (
           json_extract(a.value, '$.key') IN (${publicKeySql})
@@ -1328,7 +1377,7 @@ export async function searchMetadata(
     ];
 
     for (const [category, names] of Object.entries(TOOL_CATEGORIES)) {
-      if (!category.includes(terms[termIdx])) continue;
+      if (!category.includes(term)) continue;
       if (category === "mcp") {
         termBranches.push("(LOWER(spans.tool_name) LIKE 'mcp\\_%' ESCAPE '\\' OR LOWER(spans.tool_name) = 'call_mcp_tool')");
       } else {
@@ -1345,14 +1394,14 @@ export async function searchMetadata(
     SELECT spans.span_id, spans.start_unix_nano
     FROM spans
     WHERE ${conditions.join(" AND ")}
-    ORDER BY spans.start_unix_nano ${direction}
+    ORDER BY ${nanoKey("spans.start_unix_nano")} ${direction}
     LIMIT ${limitParam} OFFSET ${offsetParam}
   )`);
   const sql = `WITH ${ctes.join(",\n")}
     SELECT ${projection("s")}
     FROM matched_page mp
     JOIN spans s ON s.tenant_id = ${tenantParam} AND s.span_id = mp.span_id
-    ORDER BY mp.start_unix_nano ${direction}`;
+    ORDER BY ${nanoKey("mp.start_unix_nano")} ${direction}`;
   const result = await env.DB.prepare(sql)
     .bind(...bindings)
     .all<SpanRow>();

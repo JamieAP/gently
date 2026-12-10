@@ -216,6 +216,41 @@ class CaptureCompletenessTests(unittest.TestCase):
             report = json.loads(done.stdout)
             self.assertIn("claude-code", report["harnesses"])
 
+    def test_week_of_bounds_and_open_read_only_closes_on_schema_error(self):
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("capture_completeness", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.week_of(None), "unknown")
+        self.assertEqual(mod.week_of(True), "unknown")
+        self.assertEqual(mod.week_of(10**30), "unknown")
+        self.assertEqual(mod.week_of(-10**30), "unknown")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty.sqlite"
+            sqlite3.connect(empty).close()
+            closed = []
+            real_connect = sqlite3.connect
+
+            class ConnProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, *args, **kwargs):
+                    return self._inner.execute(*args, **kwargs)
+
+                def close(self):
+                    closed.append(True)
+                    return self._inner.close()
+
+            with mock.patch.object(mod.sqlite3, "connect", side_effect=lambda *a, **k: ConnProxy(real_connect(*a, **k))):
+                with self.assertRaises(mod.ReadFailure):
+                    mod.open_read_only(empty)
+            self.assertEqual(closed, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

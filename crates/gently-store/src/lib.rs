@@ -184,6 +184,14 @@ impl Store {
                 if has_shards {
                     tx.execute("DELETE FROM semantic_shards", [])?;
                 }
+                let has_wm: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_watermarks')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_wm {
+                    tx.execute("DELETE FROM semantic_watermarks", [])?;
+                }
             }
             // v5 adds `scope` to semantic_watermarks primary key while preserving v4 GSV2 shards.
             let wm_exists: bool = tx.query_row(

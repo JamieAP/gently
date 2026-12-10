@@ -1328,7 +1328,7 @@ impl QueryClient {
             }
         }
         let mut hydrated_bytes = 0usize;
-        let mut references: BTreeMap<String, Option<(String, String, String)>> = BTreeMap::new();
+        let mut references: BTreeMap<String, (String, String, String)> = BTreeMap::new();
         for row in rows.iter() {
             account_raw_query_bytes(
                 &mut hydrated_bytes,
@@ -1357,14 +1357,13 @@ impl QueryClient {
                     harness.unwrap().to_string(),
                 );
                 for reference in row_refs {
-                    match references.get_mut(&reference) {
-                        None => {
-                            references.insert(reference, Some(scope.clone()));
-                        }
-                        Some(existing) if existing.as_ref() != Some(&scope) => {
-                            *existing = None;
-                        }
-                        Some(_) => {}
+                    if let Some(existing) = references.get(&reference) {
+                        anyhow::ensure!(
+                            existing == &scope,
+                            "raw reference shared across incompatible row contexts"
+                        );
+                    } else {
+                        references.insert(reference, scope.clone());
                     }
                 }
             }
@@ -1376,13 +1375,14 @@ impl QueryClient {
         let mut fetched_bytes = hydrated_bytes;
         let mut payloads = BTreeMap::new();
         let rpc_timeout = self.timeout.max(Duration::from_secs(120));
-        for (reference, scope) in references {
-            let mut params = vec![("op", "raw_resolve".into()), ("raw_ref", reference.clone())];
-            if let Some((device_id, session_id, harness)) = &scope {
-                params.push(("device_id", device_id.clone()));
-                params.push(("session_id", session_id.clone()));
-                params.push(("harness", harness.clone()));
-            }
+        for (reference, (device_id, session_id, harness)) in references {
+            let params = vec![
+                ("op", "raw_resolve".into()),
+                ("raw_ref", reference.clone()),
+                ("device_id", device_id.clone()),
+                ("session_id", session_id.clone()),
+                ("harness", harness.clone()),
+            ];
             let payload_opt = crate::query_broker::query_raw_payload(
                 path,
                 &self.broker_base,
@@ -1397,11 +1397,9 @@ impl QueryClient {
             anyhow::ensure!(
                 payload.context.tenant_id == self.tenant_id
                     && payload.context.raw_ref == reference
-                    && scope.as_ref().is_none_or(|(d, s, h)| {
-                        payload.context.device_id == *d
-                            && payload.context.session_id == *s
-                            && payload.context.harness == *h
-                    }),
+                    && payload.context.device_id == device_id
+                    && payload.context.session_id == session_id
+                    && payload.context.harness == harness,
                 "raw resolver returned a different namespace or reference"
             );
             if let Some(allowed) = allowed_fields {
@@ -1706,9 +1704,13 @@ const RAW_ALIASES: &[&str] = &[
     "prompt",
     "user",
     "user_prompt",
+    "last_user_input",
+    "lastuserinput",
     "assistant",
     "assistant_message",
     "last_assistant_message",
+    "lastassistantmessage",
+    "assistantmessage",
     "tool_input",
     "tool_response",
     "input",
@@ -1721,6 +1723,12 @@ const RAW_ALIASES: &[&str] = &[
     "compact_summary",
     "custom_instructions",
     "tool_calls",
+    "toolcall",
+    "result",
+    "delta",
+    "file_path",
+    "session_title",
+    "command_name",
     "error",
     "tool_error",
     "error_details",
@@ -1753,18 +1761,32 @@ pub(crate) fn validate_rows_public_attributes(rows: &[SpanRow]) -> Result<()> {
 pub(crate) fn validate_public_attributes(blob: &str) -> Result<()> {
     use serde_json::Value;
     fn check_key(key: &str, value: &Value) -> Result<()> {
-        let base = key.strip_prefix("gently.").unwrap_or(key);
+        let lowered = key.to_ascii_lowercase();
+        let mut base = lowered.as_str();
+        while let Some(rest) = base
+            .strip_prefix("gently.")
+            .or_else(|| base.strip_prefix("hook."))
+        {
+            base = rest;
+        }
         anyhow::ensure!(
-            !key.ends_with(".sha256") && !RAW_ALIASES.contains(&base),
+            !lowered.ends_with(".sha256") && !RAW_ALIASES.contains(&base),
             "collector returned a prohibited plaintext raw field"
         );
         if base == "reason" {
-            anyhow::ensure!(
-                value
-                    .as_str()
-                    .is_some_and(|reason| SAFE_REASONS.contains(&reason)),
-                "collector returned a prohibited plaintext raw field"
-            );
+            let safe_string = |reason: &str| SAFE_REASONS.contains(&reason);
+            let valid = match value {
+                Value::String(reason) => safe_string(reason),
+                Value::Object(map) => {
+                    map.len() == 1
+                        && map
+                            .get("stringValue")
+                            .and_then(Value::as_str)
+                            .is_some_and(safe_string)
+                }
+                _ => false,
+            };
+            anyhow::ensure!(valid, "collector returned a prohibited plaintext raw field");
         }
         Ok(())
     }
@@ -1781,10 +1803,7 @@ pub(crate) fn validate_public_attributes(blob: &str) -> Result<()> {
                     check_key(key, child)?;
                     if key == "key" {
                         let attr_key = child.as_str().context("invalid collector attribute key")?;
-                        let attr_value = object
-                            .get("value")
-                            .and_then(|value| value.get("stringValue"))
-                            .unwrap_or(&Value::Null);
+                        let attr_value = object.get("value").unwrap_or(&Value::Null);
                         check_key(attr_key, attr_value)?;
                     }
                     visit(child, depth + 1)?;
@@ -1826,6 +1845,60 @@ mod raw_guard_tests {
             r#"[{"key":"gently.synthetic_metadata","value":{"$serde_json::private::Number":"literal-key"}}]"#
         )
         .is_ok());
+        assert!(validate_public_attributes(
+            r#"[{"key":"gently.hook.prompt_id","value":{"stringValue":"p1"}},{"key":"gently.reason","value":{"stringValue":"shutdown"}}]"#
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn collector_validation_rejects_case_prefixed_aliases_and_reason_sibling_fields() {
+        for bad in [
+            r#"[{"key":"gently.PROMPT","value":{"stringValue":"secret"}}]"#,
+            r#"[{"key":"GENTLY.prompt","value":{"stringValue":"secret"}}]"#,
+            r#"[{"key":"gently.prompt.SHA256","value":{"stringValue":"abc"}}]"#,
+            r#"[{"key":"gently.hook.prompt","value":{"stringValue":"secret"}}]"#,
+            r#"[{"key":"gently.lastUserInput","value":{"stringValue":"secret"}}]"#,
+            r#"[{"key":"gently.session_title","value":{"stringValue":"secret"}}]"#,
+            r#"[{"key":"gently.command_name","value":{"stringValue":"secret"}}]"#,
+            r#"[{"key":"gently.reason","value":{"stringValue":"other","bytesValue":"c2VjcmV0"}}]"#,
+            r#"[{"key":"gently.Reason","value":{"stringValue":"arbitrary"}}]"#,
+        ] {
+            assert!(validate_public_attributes(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broker_resolution_fails_closed_on_conflicting_row_scopes_before_contacting_broker() {
+        let mut r1 = row();
+        r1.attrs_json = Some(
+            r#"[{"key":"gently.prompt.raw_ref","value":{"stringValue":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]"#
+                .into(),
+        );
+        r1.resource_json = Some(
+            r#"[{"key":"gently.tenant_id","value":{"stringValue":"personal"}},{"key":"gently.device_id","value":{"stringValue":"dev-a"}}]"#
+                .into(),
+        );
+        r1.session_id = Some("sess-1".into());
+
+        let mut r2 = r1.clone();
+        r2.session_id = Some("sess-2".into());
+
+        let mut c = client();
+        c.resolve_raw_values = true;
+        c.query_socket = Some(PathBuf::from(
+            "/nonexistent/definitely-should-not-connect.sock",
+        ));
+        let mut rows = vec![r1, r2];
+        let err = c
+            .resolve_rows(&mut rows, RawMode::Resolve)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("incompatible row contexts"),
+            "unexpected error: {err}"
+        );
     }
 
     fn client() -> QueryClient {

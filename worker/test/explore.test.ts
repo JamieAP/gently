@@ -519,4 +519,75 @@ describe("enriched traces & span exploration filters", () => {
     const body = await r.json() as { scope: string; matches: Array<unknown> };
     expect(body.scope).toBe("span_metadata_only");
   });
+
+  it("handles trace-wide since, numeric timestamps, backslash cwd, Unicode terms, and session/harness coalescing", async () => {
+    // Trace spans 999999999999999999 (18 digits, turn1 error) and 1796900000000000000 (19 digits, turn2 ok)
+    // in a Windows backslash cwd with non-ASCII uppercase CAFÉ in span name.
+    const tId = "99999999999999999999999999999999";
+    expect((await postTraces({
+      resourceSpans: [{
+        resource: {
+          attributes: [
+            { key: "service.name", value: { stringValue: "gently" } },
+            { key: "gently.session_id", value: { stringValue: "sess-win" } },
+            { key: "gently.harness", value: { stringValue: "codex" } },
+            { key: "gently.cwd", value: { stringValue: "C:\\Users\\alice" } },
+          ],
+        },
+        scopeSpans: [{
+          spans: [
+            {
+              traceId: tId, spanId: "w1", name: "CAFÉ_turn1", kind: 1,
+              startTimeUnixNano: "999999999999999999", endTimeUnixNano: "999999999999999999",
+              attributes: [{ key: "gently.tool_name", value: { stringValue: "Bash" } }, { key: "gently.turn_id", value: { stringValue: "wt-1" } }],
+              status: { code: 2 },
+            },
+            {
+              traceId: tId, spanId: "w2", name: "turn:2", kind: 1,
+              startTimeUnixNano: "1796900000000000000", endTimeUnixNano: "1796900000000000000",
+              attributes: [{ key: "gently.turn_id", value: { stringValue: "wt-2" } }],
+              status: { code: 1 },
+            },
+          ],
+        }],
+      }],
+    })).status).toBe(200);
+
+    // Report w2 again WITHOUT session_id/harness -> must coalesce existing values instead of clearing them.
+    expect((await postTraces({
+      resourceSpans: [{
+        resource: { attributes: [{ key: "service.name", value: { stringValue: "gently" } }] },
+        scopeSpans: [{
+          spans: [{
+            traceId: tId, spanId: "w2", name: "turn:2", kind: 1,
+            startTimeUnixNano: "1796900000000000000", endTimeUnixNano: "1796900000000000001",
+            attributes: [], status: { code: 1 },
+          }],
+        }],
+      }],
+    })).status).toBe(200);
+
+    // since=1796900000000000000 hits w2 -> traces() still reports trace-wide start (18 digits!), 2 spans, error_count=1.
+    const tr = await (await query(`op=traces&session_id=sess-win&since=1796900000000000000`)).json() as Array<Record<string, unknown>>;
+    expect(tr).toHaveLength(1);
+    expect(tr[0].start).toBe("999999999999999999");
+    expect(tr[0].span_count).toBe(2);
+    expect(tr[0].error_count).toBe(1);
+    expect(tr[0].turn_count).toBe(2);
+
+    // Numeric comparison: since=999999999999999999 (18 digits) finds w2 (19 digits) in spans.
+    const sp = await (await query(`op=spans&trace_id=${tId}&since=999999999999999999&order=start_asc`)).json() as Array<Record<string, unknown>>;
+    expect(sp.map(s => s.span_id)).toEqual(["w1", "w2"]);
+    expect(sp[1].session_id).toBe("sess-win");
+    expect(sp[1].harness).toBe("codex");
+
+    // Windows backslash cwd + exact non-ASCII uppercase CAFÉ search.
+    const metaWin = await (await query(`op=search_metadata&query=${encodeURIComponent("C:\\Users CAFÉ")}`)).json() as { match_count: number; matches: Array<{ span_id: string }> };
+    expect(metaWin.match_count).toBe(1);
+    expect(metaWin.matches[0].span_id).toBe("w1");
+
+    // Reject out-of-range timestamp query params cleanly.
+    expect((await query("op=traces&since=18446744073709551616")).status).toBe(400);
+    expect((await query("op=traces&since=not-a-timestamp")).status).toBe(400);
+  });
 });

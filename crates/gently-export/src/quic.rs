@@ -46,6 +46,11 @@ impl QuicTransport {
     ) -> Result<Self, ExportError> {
         ensure_crypto_provider();
         let endpoint = crate::http2::tenant_endpoint(collector_url, tenant_id)?;
+        if !endpoint.starts_with("https://") {
+            return Err(ExportError::Unavailable(
+                "HTTP/3 requires an https collector URL".into(),
+            ));
+        }
         let client = crate::http2::client_builder(collector_url, timeout_secs)
             .http3_prior_knowledge()
             .build()
@@ -72,5 +77,19 @@ impl Transport for QuicTransport {
             .await
             .map_err(crate::http2::transport_failure)?;
         crate::http2::classify(resp.status())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_loopback_rejects_quic_client_at_startup() {
+        let err = match QuicTransport::new("http://127.0.0.1:8787", "tok", "personal", 5) {
+            Ok(_) => panic!("expected http loopback to decline QUIC"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ExportError::Unavailable(_)), "{err:?}");
     }
 }

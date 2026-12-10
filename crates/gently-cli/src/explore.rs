@@ -120,7 +120,10 @@ pub fn parse_time_bound(raw: &str, is_until: bool, now_nanos: u128) -> Result<St
     if trimmed.is_empty() {
         return Err(ExploreError::InvalidTimeBound.into());
     }
-    if trimmed.len() <= 19 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    if trimmed.len() <= 19
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && trimmed.parse::<i64>().is_ok()
+    {
         return Ok(trimmed.to_string());
     }
     if let Ok(rel) = parse_relative_window(trimmed, now_nanos) {
@@ -189,6 +192,9 @@ fn parse_iso8601_nanos(raw: &str, is_until: bool) -> Result<String> {
         } else {
             base
         };
+        if nanos > i64::MAX as u128 {
+            return Err(ExploreError::InvalidTimeBound.into());
+        }
         return Ok(nanos.to_string());
     };
 
@@ -237,6 +243,9 @@ fn parse_iso8601_nanos(raw: &str, is_until: bool) -> Result<String> {
         .filter(|&v| v >= 0)
         .ok_or(ExploreError::InvalidTimeBound)?;
     let nanos = (total_secs as u128) * NANOS_PER_SEC + frac_nanos;
+    if nanos > i64::MAX as u128 {
+        return Err(ExploreError::InvalidTimeBound.into());
+    }
     Ok(nanos.to_string())
 }
 
@@ -299,7 +308,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Result<i64> {
 /// Howard Hinnant's days-to-civil algorithm, formatted as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
 pub fn format_iso_utc(nanos: &str) -> Option<String> {
     let total_nanos: u128 = nanos.parse().ok()?;
-    let secs = (total_nanos / NANOS_PER_SEC) as i64;
+    let secs = i64::try_from(total_nanos / NANOS_PER_SEC).ok()?;
     let millis = (total_nanos % NANOS_PER_SEC) / 1_000_000;
     let days = secs.div_euclid(86_400);
     let sec_of_day = secs.rem_euclid(86_400);
@@ -404,6 +413,12 @@ impl ZeroizingAttrMap {
     fn into_map(mut self) -> Map<String, Value> {
         std::mem::take(&mut self.0).into_iter().collect()
     }
+
+    fn insert_zeroizing(&mut self, key: String, value: Value) {
+        if let Some(mut displaced) = self.0.insert(key, value) {
+            crate::local_raw::zeroize_json_value(&mut displaced);
+        }
+    }
 }
 
 /// Decode an OTLP JSON attribute array (`[{key, value: {stringValue|...}}]`) into a flat map.
@@ -421,7 +436,7 @@ pub fn decode_otlp_kv(blob: Option<&str>) -> ZeroizingAttrMap {
             continue;
         };
         if let Some(val) = item.get("value").and_then(decode_any_value) {
-            out.insert(key, val);
+            out.insert_zeroizing(key, val);
         }
         crate::local_raw::zeroize_json_value(item);
     }
@@ -576,20 +591,27 @@ pub async fn resolve_trace_id(
                     .enumerate()
                     .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
             if is_uuid {
-                let exact = client
-                    .traces(&TraceFilters {
-                        session_id: Some(tid.to_string()),
-                        limit: Some(5),
-                        ..Default::default()
-                    })
-                    .await?;
-                if let Some(first) = exact.first() {
-                    return Ok(first.trace_id.clone());
+                let tid_lower = tid.to_ascii_lowercase();
+                for candidate in [tid, tid_lower.as_str()] {
+                    let exact = client
+                        .traces(&TraceFilters {
+                            session_id: Some(candidate.to_string()),
+                            limit: Some(5),
+                            ..Default::default()
+                        })
+                        .await?;
+                    if let Some(first) = exact.first() {
+                        return Ok(first.trace_id.clone());
+                    }
+                    if tid_lower == tid {
+                        break;
+                    }
                 }
             }
             return Ok(tid.to_string());
         }
         // Treat a 4..31-char hex string as a trace_id prefix against recent traces.
+        let tid_lower = tid.to_ascii_lowercase();
         let recent = client
             .traces(&TraceFilters {
                 limit: Some(250),
@@ -597,13 +619,21 @@ pub async fn resolve_trace_id(
                 ..Default::default()
             })
             .await?;
+        if let Some(exact) = recent.iter().find(|t| {
+            t.trace_id.eq_ignore_ascii_case(&tid_lower)
+                || t.session_id
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&tid_lower))
+        }) {
+            return Ok(exact.trace_id.clone());
+        }
         let matches: Vec<&str> = recent
             .iter()
             .filter(|t| {
-                t.trace_id.starts_with(tid)
+                t.trace_id.to_ascii_lowercase().starts_with(&tid_lower)
                     || t.session_id
                         .as_deref()
-                        .is_some_and(|s| s == tid || s.starts_with(tid))
+                        .is_some_and(|s| s.to_ascii_lowercase().starts_with(&tid_lower))
             })
             .map(|t| t.trace_id.as_str())
             .collect();
@@ -709,8 +739,9 @@ pub fn extract_span_files(row: &SpanRow) -> Vec<(String, &'static str, String)> 
         _ => "other",
     };
     let mut paths = BTreeSet::new();
-    if let Ok(parsed) = crate::json_fidelity::parse(input_raw) {
+    if let Ok(mut parsed) = crate::json_fidelity::parse(input_raw) {
         collect_paths_from_json(&parsed, &mut paths);
+        crate::local_raw::zeroize_json_value(&mut parsed);
     }
     // Codex apply_patch plain-text patch header extraction.
     for line in input_raw.lines() {
@@ -822,26 +853,38 @@ pub async fn session_overview(
     let mut subagents = Vec::new();
     let mut errors = Vec::new();
     let mut turn_tools: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-    let mut turn_prompt_preview: BTreeMap<String, String> = BTreeMap::new();
-    let mut turn_response_preview: BTreeMap<String, String> = BTreeMap::new();
+    struct ZeroizingPreviewMap(BTreeMap<String, String>);
+    impl Drop for ZeroizingPreviewMap {
+        fn drop(&mut self) {
+            for val in self.0.values_mut() {
+                val.zeroize();
+            }
+        }
+    }
+    let mut turn_prompt_preview = ZeroizingPreviewMap(BTreeMap::new());
+    let mut turn_response_preview = ZeroizingPreviewMap(BTreeMap::new());
 
     for row in &raw_preview_rows {
         let attrs = decode_otlp_kv(row.attrs_json.as_deref());
         if let Some(turn_id) = &row.turn_id {
-            if !turn_prompt_preview.contains_key(turn_id) {
+            if !turn_prompt_preview.0.contains_key(turn_id) {
                 if let Some(prompt) = attrs.get("gently.prompt").and_then(Value::as_str) {
                     turn_prompt_preview
+                        .0
                         .insert(turn_id.clone(), truncate_preview(prompt, MAX_PREVIEW_CHARS));
                 }
             }
-            if let Some(resp) = attrs
-                .get("gently.assistant")
-                .or_else(|| attrs.get("gently.assistant_message"))
-                .or_else(|| attrs.get("gently.response"))
-                .and_then(Value::as_str)
-            {
-                turn_response_preview
-                    .insert(turn_id.clone(), truncate_preview(resp, MAX_PREVIEW_CHARS));
+            if !turn_response_preview.0.contains_key(turn_id) {
+                if let Some(resp) = attrs
+                    .get("gently.assistant")
+                    .or_else(|| attrs.get("gently.assistant_message"))
+                    .or_else(|| attrs.get("gently.response"))
+                    .and_then(Value::as_str)
+                {
+                    turn_response_preview
+                        .0
+                        .insert(turn_id.clone(), truncate_preview(resp, MAX_PREVIEW_CHARS));
+                }
             }
         }
     }
@@ -892,25 +935,6 @@ pub async fn session_overview(
                     .or_insert(0) += 1;
             }
         }
-        if raw == RawMode::Resolve {
-            if let Some(turn_id) = &row.turn_id {
-                if !turn_prompt_preview.contains_key(turn_id) {
-                    if let Some(prompt) = attrs.get("gently.prompt").and_then(Value::as_str) {
-                        turn_prompt_preview
-                            .insert(turn_id.clone(), truncate_preview(prompt, MAX_PREVIEW_CHARS));
-                    }
-                }
-                if let Some(resp) = attrs
-                    .get("gently.assistant")
-                    .or_else(|| attrs.get("gently.assistant_message"))
-                    .or_else(|| attrs.get("gently.response"))
-                    .and_then(Value::as_str)
-                {
-                    turn_response_preview
-                        .insert(turn_id.clone(), truncate_preview(resp, MAX_PREVIEW_CHARS));
-                }
-            }
-        }
         if row.name.starts_with("agent:") {
             let eff_start = row
                 .effective_start_unix_nano
@@ -931,23 +955,13 @@ pub async fn session_overview(
             }));
         }
         if row.status == 2 && row.tool_name.is_some() {
-            let mut err = json!({
+            errors.push(json!({
                 "span_id": row.span_id,
                 "turn_id": row.turn_id,
                 "tool_name": row.tool_name,
                 "tool_category": row.tool_name.as_deref().map(tool_category),
                 "start_iso": format_iso_utc(&row.start_unix_nano),
-            });
-            if raw == RawMode::Resolve {
-                if let Some(msg) = attrs
-                    .get("gently.tool_error")
-                    .or_else(|| attrs.get("gently.error"))
-                    .and_then(Value::as_str)
-                {
-                    err["error_preview"] = json!(truncate_preview(msg, MAX_PREVIEW_CHARS));
-                }
-            }
-            errors.push(err);
+            }));
         }
     }
 
@@ -988,10 +1002,10 @@ pub async fn session_overview(
                 "tools": turn_tools.get(&t.turn_id).cloned().unwrap_or_default(),
                 "usage": t.usage,
             });
-            if let Some(p) = turn_prompt_preview.get(&t.turn_id) {
+            if let Some(p) = turn_prompt_preview.0.get(&t.turn_id) {
                 item["prompt_preview"] = json!(p);
             }
-            if let Some(r) = turn_response_preview.get(&t.turn_id) {
+            if let Some(r) = turn_response_preview.0.get(&t.turn_id) {
                 item["response_preview"] = json!(r);
             }
             item
@@ -1419,34 +1433,34 @@ fn sanitize_snippet_controls(input: &str) -> String {
 
 fn extract_centered_snippet(text: &str, start_byte: usize, end_byte: usize) -> String {
     let half = MAX_SNIPPET_CHARS / 2;
-    let prefix_chars: Vec<char> = text[..start_byte].chars().collect();
+    let prefix = &text[..start_byte];
+    let mut before_start = start_byte;
+    let mut take_before = 0usize;
+    for (idx, _) in prefix.char_indices().rev().take(half) {
+        before_start = idx;
+        take_before += 1;
+    }
+    let has_more_before = before_start > 0;
     let match_str = &text[start_byte..end_byte];
-    let suffix_chars: Vec<char> = text[end_byte..].chars().collect();
-
-    let take_before = prefix_chars.len().min(half);
-    let mut before = zeroize::Zeroizing::new(
-        prefix_chars[prefix_chars.len() - take_before..]
-            .iter()
-            .collect::<String>(),
-    );
     let mut match_preview = zeroize::Zeroizing::new(truncate_preview(match_str, half));
     let remaining = MAX_SNIPPET_CHARS.saturating_sub(take_before + match_preview.chars().count());
-    let take_after = suffix_chars.len().min(remaining);
-    let mut after = zeroize::Zeroizing::new(suffix_chars[..take_after].iter().collect::<String>());
+    let suffix = &text[end_byte..];
+    let (after_end, has_more_after) = match suffix.char_indices().nth(remaining) {
+        Some((off, _)) => (end_byte + off, true),
+        None => (text.len(), false),
+    };
 
     let mut snippet = zeroize::Zeroizing::new(String::new());
-    if take_before < prefix_chars.len() {
+    if has_more_before {
         snippet.push('…');
     }
-    snippet.push_str(&before);
+    snippet.push_str(&text[before_start..start_byte]);
     snippet.push_str(&match_preview);
-    snippet.push_str(&after);
-    if take_after < suffix_chars.len() {
+    snippet.push_str(&text[end_byte..after_end]);
+    if has_more_after {
         snippet.push('…');
     }
-    before.zeroize();
     match_preview.zeroize();
-    after.zeroize();
     let sanitized = sanitize_snippet_controls(&snippet);
     snippet.zeroize();
     sanitized
@@ -2326,5 +2340,14 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(addr);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn parse_time_bound_and_format_iso_enforce_i64_nano_range() {
+        assert!(parse_time_bound("9223372036854775807", false, 0).is_ok());
+        assert!(parse_time_bound("9999999999999999999", false, 0).is_err());
+        assert!(parse_time_bound("2300-01-01", false, 0).is_err());
+        assert!(parse_time_bound("2300-01-01T00:00:00Z", true, 0).is_err());
+        assert!(format_iso_utc(&u128::MAX.to_string()).is_none());
     }
 }

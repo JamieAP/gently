@@ -778,6 +778,7 @@ fn render_tree(rows: &[SpanRow]) -> String {
         DepthCap(usize),
     }
     let mut stack: Vec<Frame<'_>> = Vec::new();
+    let mut next_unvisited = 0usize;
     if let Some(roots) = children.get(&None) {
         for r in roots.iter().rev() {
             stack.push(Frame::Node(r, 0));
@@ -823,8 +824,18 @@ fn render_tree(rows: &[SpanRow]) -> String {
                     span_duration_ms(r),
                 );
                 if let Some(kids) = children.get(&Some(r.span_id.as_str())) {
-                    if !kids.is_empty() {
+                    if kids.iter().any(|k| !visited.contains(k.span_id.as_str())) {
                         if depth + 1 >= MAX_TREE_DEPTH {
+                            let mut prune: Vec<&SpanRow> = kids.to_vec();
+                            while let Some(desc) = prune.pop() {
+                                if visited.insert(desc.span_id.as_str()) {
+                                    if let Some(subkids) =
+                                        children.get(&Some(desc.span_id.as_str()))
+                                    {
+                                        prune.extend(subkids.iter().copied());
+                                    }
+                                }
+                            }
                             stack.push(Frame::DepthCap(depth + 1));
                         } else {
                             for k in kids.iter().rev() {
@@ -838,7 +849,9 @@ fn render_tree(rows: &[SpanRow]) -> String {
             }
         }
         if stack.is_empty() {
-            for r in rows {
+            while next_unvisited < rows.len() {
+                let r = &rows[next_unvisited];
+                next_unvisited += 1;
                 if !visited.contains(r.span_id.as_str()) {
                     stack.push(Frame::Node(r, 0));
                     break;
@@ -988,5 +1001,26 @@ mod tree_tests {
         }
         let deep_out = render_tree(&deep);
         assert!(deep_out.contains("max tree depth 64 reached"));
+        assert!(
+            !deep_out.contains("n64"),
+            "depth-64+ nodes leaked: {deep_out}"
+        );
+        assert!(
+            !deep_out.contains("n79"),
+            "depth-64+ nodes leaked: {deep_out}"
+        );
+
+        let mut cyc64 = Vec::new();
+        for i in 0..64usize {
+            let id = format!("c{i:015x}");
+            let parent = if i == 0 {
+                format!("c{:015x}", 64 - 1)
+            } else {
+                format!("c{:015x}", i - 1)
+            };
+            cyc64.push(span(&id, Some(&parent), &format!("c{i}"), "1000000", None));
+        }
+        let cyc64_out = render_tree(&cyc64);
+        assert!(!cyc64_out.contains("max tree depth 64 reached"));
     }
 }

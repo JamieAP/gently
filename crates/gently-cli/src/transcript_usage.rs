@@ -261,31 +261,61 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 pub fn parse_utc_timestamp(text: &str) -> Option<u64> {
     let text = text.strip_suffix('Z')?;
     let (date, time) = text.split_once('T')?;
-    let mut date = date.splitn(3, '-').map(|part| part.parse::<i64>().ok());
-    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
-    let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
-    let mut clock = clock.splitn(3, ':').map(|part| part.parse::<i64>().ok());
-    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
-    if !(1970..=2554).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=days_in_month(year, month)).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-        || fraction.len() > 9
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    let db = date.as_bytes();
+    if db.len() != 10
+        || db[4] != b'-'
+        || db[7] != b'-'
+        || !db[..4].iter().all(u8::is_ascii_digit)
+        || !db[5..7].iter().all(u8::is_ascii_digit)
+        || !db[8..10].iter().all(u8::is_ascii_digit)
     {
         return None;
     }
-    let nanos: i64 = format!("{fraction:0<9}").parse().ok()?;
-    let days = days_from_civil(year, month, day);
+    let year: i64 = date[..4].parse().ok()?;
+    let month: i64 = date[5..7].parse().ok()?;
+    let day: i64 = date[8..10].parse().ok()?;
+
+    let (clock, fraction) = match time.split_once('.') {
+        Some((c, f)) => {
+            if f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (c, f)
+        }
+        None => (time, ""),
+    };
+    let cb = clock.as_bytes();
+    if cb.len() != 8
+        || cb[2] != b':'
+        || cb[5] != b':'
+        || !cb[..2].iter().all(u8::is_ascii_digit)
+        || !cb[3..5].iter().all(u8::is_ascii_digit)
+        || !cb[6..8].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let hour: u64 = clock[..2].parse().ok()?;
+    let minute: u64 = clock[3..5].parse().ok()?;
+    let second: u64 = clock[6..8].parse().ok()?;
+
+    if !(1970..=2554).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+        || (second == 60 && !(hour == 23 && minute == 59))
+    {
+        return None;
+    }
+    let nanos: u64 = format!("{fraction:0<9}").parse().ok()?;
+    let days = u64::try_from(days_from_civil(year, month, day)).ok()?;
     let seconds = days
         .checked_mul(86_400)?
         .checked_add(hour.checked_mul(3_600)?)?
         .checked_add(minute.checked_mul(60)?)?
         .checked_add(second)?;
-    let total_nanos = seconds.checked_mul(1_000_000_000)?.checked_add(nanos)?;
-    u64::try_from(total_nanos).ok()
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
@@ -477,8 +507,14 @@ mod tests {
             "2026-11-30 18:30:37Z",
             "2026-11-30T18:30:37.x1Z",
             "1969-12-31T23:59:59Z",
+            "2026-01-01T12:00:00.Z",
+            "+2026-+01-+01T+00:+00:+00Z",
+            "2026-1-2T03:04:05Z",
+            "2026-01-01T12:00:60Z",
         ] {
             assert_eq!(parse_utc_timestamp(bad), None, "{bad}");
         }
+        assert!(parse_utc_timestamp("2300-01-01T00:00:00Z").is_some());
+        assert!(parse_utc_timestamp("2026-12-31T23:59:60Z").is_some());
     }
 }

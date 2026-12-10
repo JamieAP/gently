@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use zeroize::Zeroize;
 
 /// Default operational tunables.
 const DEFAULT_PREFER_QUIC: bool = true;
@@ -70,11 +71,9 @@ pub fn check_setup() -> Result<()> {
 fn read_policy_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
     use std::io::Read;
     const MAX_POLICY_BYTES: u64 = 64 * 1024;
-    gently_store::private_fs::harden_existing_file(path)
-        .context("public recipient policy path is unsafe or unreadable")?;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .context("public recipient policy file is missing or unreadable")?
+    crate::local_raw::open_regular_owned_file(path)
+        .context("public recipient policy file is unsafe, missing or unreadable")?
         .take(MAX_POLICY_BYTES + 1)
         .read_to_end(&mut bytes)
         .context("cannot read public recipient policy")?;
@@ -384,7 +383,12 @@ impl Config {
     }
 }
 
-fn validate_collector_url(collector_url: &str) -> Result<()> {
+pub(crate) fn validate_and_parse_collector_url(collector_url: &str) -> Result<reqwest::Url> {
+    anyhow::ensure!(
+        collector_url == collector_url.trim()
+            && !collector_url.bytes().any(|b| b <= 0x1f || b == 0x7f),
+        "collector URL must not contain surrounding whitespace or control characters"
+    );
     let url =
         reqwest::Url::parse(collector_url).map_err(|_| anyhow::anyhow!("invalid collector URL"))?;
     let loopback = url.host_str().is_some_and(|host| {
@@ -394,16 +398,35 @@ fn validate_collector_url(collector_url: &str) -> Result<()> {
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     });
-    anyhow::ensure!((url.scheme() == "https" || (url.scheme() == "http" && loopback)) && url.host_str().is_some() && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none(), "collector URL must use HTTPS or loopback HTTP and contain no credentials, query or fragment");
-    Ok(())
+    anyhow::ensure!(
+        (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "collector URL must use HTTPS or loopback HTTP and contain no credentials, query or fragment"
+    );
+    Ok(url)
 }
 
-fn valid_id(value: &str) -> bool {
+fn validate_collector_url(collector_url: &str) -> Result<()> {
+    validate_and_parse_collector_url(collector_url).map(|_| ())
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.read_token.zeroize();
+    }
 }
 
 fn env_bool(key: &str, fallback: Option<bool>) -> Result<bool> {
@@ -515,5 +538,20 @@ mod tests {
             semantic_url: Some("http://127.0.0.1:8000".into()),
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn collector_url_rejects_surrounding_whitespace_and_controls() {
+        for bad in [
+            "https://x.workers.dev ",
+            " https://x.workers.dev",
+            "https://x.workers.dev\n",
+            "http://example.com",
+            "https://user:pass@x.workers.dev",
+            "https://x.workers.dev?q=1",
+            "https://x.workers.dev#frag",
+        ] {
+            assert!(validate_collector_url(bad).is_err(), "{bad}");
+        }
     }
 }
