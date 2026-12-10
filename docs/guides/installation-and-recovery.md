@@ -1,6 +1,6 @@
 # Installation, upgrade and recovery
 
-Gently 1.0.0 ships checksummed release archives with build provenance for macOS
+Gently ships checksummed release archives with build provenance for macOS
 on Apple silicon and x86_64 Linux; see [install a release build](#install-a-release-build).
 Other platforms install from source. macOS and Linux are the target platforms; Unix file/socket
 permissions underpin local privacy. A release must name its tested OS and CPU
@@ -106,7 +106,7 @@ gently status
 ```
 
 Restore accepts only Gently backup format 1 containing supported encrypted local
-schema 2, with matching tenant/device. Plaintext legacy state and unsupported
+schemas (2 through 5), with matching tenant/device. Plaintext legacy state and unsupported
 schemas are rejected. Raw ciphertext, outbox, quarantine and lifecycle state are
 restored together; install reader/policy recovery separately, verify decryption,
 then restart the exporter. Existing supported encrypted state opens without a
@@ -139,4 +139,5 @@ Builds must avoid embedding personal source paths. The release workflow checks
 each of these on every tested platform before an owner publishes; see
 [Release verification](releasing.md#release-workflow-and-publication). Each release
 records that evidence in `docs/releases/<version>/verification.md`; see
+[1.1.0](../releases/1.1.0/verification.md) and
 [1.0.0](../releases/1.0.0/verification.md).

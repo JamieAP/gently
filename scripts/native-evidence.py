@@ -240,7 +240,7 @@ def main():
             require(http(base, OTHER_READ, "/v1/query?tenant_id=lab&op=spans")[0] == 403 and
                     http(base, INGEST, "/v1/query?tenant_id=lab&op=spans")[0] == 403,
                     "tenant or capability separation failed")
-            decrypted = private_terminal([binary, "spans", "--session-id", sessions[0], "--json"],
+            decrypted = private_terminal([binary, "spans", "--raw", "--session-id", sessions[0], "--json"],
                                          {**states["reader"], "GENTLY_TOKEN": READ, "GENTLY_RESOLVE_RAW_VALUES": "1",
                                           "GENTLY_RAW_IDENTITY": str(identity)}, ["Reader passphrase: "])
             require(canary in decrypted, "enrolled reader could not decrypt the native prompt")

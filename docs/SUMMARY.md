@@ -34,4 +34,5 @@
 
 ## Releases
 
+* [1.1.0 verification](releases/1.1.0/verification.md)
 * [1.0.0 verification](releases/1.0.0/verification.md)

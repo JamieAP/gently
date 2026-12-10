@@ -6,36 +6,29 @@ changes appear under Unreleased.
 
 ## [Unreleased]
 
-### Changed
+## [1.1.0] - 2026-12-10
 
-- **Gently can now read Claude Code transcripts, with your consent.** Earlier
-  releases recorded transcript paths and never read transcripts, and that
-  stays the default: with no `capture_usage` key, nothing is read, so
-  upgrading the binary alone changes nothing. `gently init --claude` (new
-  installs, and re-running it on an existing one) writes `capture_usage =
-  true` and says so; an explicit `capture_usage = false` is kept. With it on,
-  at turn, subagent and session ends the hook reads new transcript lines in
-  memory and keeps only token counts, the model, the stop reason and
-  message/request ids (details under Added). `GENTLY_CAPTURE_USAGE=1` or `0`
-  overrides the file for one process. While it is off, `gently status`,
-  `gently usage` and the MCP `token_usage` tool say how to turn it on. Codex
-  usage needs no key: Codex delivers it to the `PostModelRequest` hook that
-  `gently init --codex` registers and you trust in Codex, and no file is read.
-
-- A Codex `PostModelRequest` usage span is now identified by its `response_id`
-  within the root session, not by request id and attempt within the executing
-  scope; an attempt with no response keeps request id and attempt. No released
-  version emitted Codex usage spans, and the new identity is what lets a
-  backfilled response be the same span as the live one.
-- The collector ranks usage reports for one response: live, then a backfilled
-  original, then a copy. A higher rank always replaces a lower one and a lower
-  one never replaces a higher one; equal ranks below live keep the first report,
-  so re-running a backfill changes nothing. Every backfilled report also carries
-  `gently.usage.copied`, so a collector from before this release records it only
-  when nothing is stored. Upgrade the collector together with the CLI.
+Cross-harness observational tracing (adding Google Antigravity alongside Claude Code and Codex), token usage rollups and historical backfill, turn-indexed queries, session exploration MCP tools, direct D1 public metadata search, local MTPLX `0.6B` semantic search with age-sealed `GSV2` shards, and three rounds of security/correctness hardening. See [release verification](docs/releases/1.1.0/verification.md) for the evidence.
 
 ### Added
 
+- Add direct D1 public metadata search (`gently search --metadata`, MCP `search_spans(query=...)`, and Worker `op=search_metadata`), enriched trace summaries (`device_id`, `cwd`, `models`, `duration_ms`, `tool_count`, `subagent_count`), and `tool_category`, wildcard, comma-list, `has_errors`, `min_turns`, and `offset` query filters.
+- Add MCP session exploration tools (`sessions`, `session_overview`, `list_errors`, `files_touched`, `get_span_context`, `compare_turns`, `search_content`) and self-documenting workflow recommendations in MCP `initialize` instructions.
+- Add local MTPLX `0.6B` semantic search over decrypted turns, errors, and age-sealed `GSV2` `fp16` vector shards (`gently search --semantic`, MCP `search_content(mode="semantic")` single/batch `1–20` `queries`, and `gently semantic index|status|compact|clear|eval`), served over an owner-only Unix socket worker (`scripts/semantic-local` / `scripts/gently-semantic-worker.py`) and persisted in `gently-store` v5 shard and watermark tables with zero plaintext or unencrypted embeddings on disk and zero cross-call decryption key caching.
+- Add `scripts/collector-local --replace` (`flock`-backed restart and `SIGHUP` handling) plus D1 migrations `0005_turn_id_gen_and_usage_left_join.sql` and `0006_start_key_indexes.sql`, and `idx_spans_*_start_key` expression indexes in `worker/schema.sql` for sign-aware timestamp sorting.
+- Add Google Antigravity support across Antigravity CLI (`agy`), Antigravity
+  2.0 and Antigravity IDE (`gently.harness = "antigravity"`): new
+  `gently_harness::Antigravity` adapter for `SessionStart`, `PreInvocation`,
+  `PostInvocation`, `PreToolUse`, `PostToolUse` and `Stop` (with subagent
+  scoping via `rootConversationId`, allowlisted `terminationReason` status
+  mapping, and encrypted raw capture for `lastUserInput`, `toolCall.args`,
+  `result` and `error`), `gently init --antigravity` / `gently uninstall
+  --antigravity` managing `~/.gemini/config/hooks.json` and
+  `~/.gemini/config/mcp_config.json`, `--harness antigravity` on `hook`,
+  `capture`, `traces`, `spans` and MCP tools, synthetic `gently.turn_id`
+  stamping for counter-keyed turns, collector metadata guards for
+  `lastUserInput`/`result`, and `.gemini`/Antigravity payload coverage in the
+  public-repo sanity gate.
 - Add `gently usage backfill`, which records the token usage the harnesses
   already wrote to disk: Claude Code transcripts (including subagent and
   workflow-agent transcripts) and Codex rollouts, plain or zstd. It produces the
@@ -102,60 +95,6 @@ changes appear under Unreleased.
   missing and extra, token deltas by type, turn and subagent attribution per
   session and in total, and exits non-zero on FAIL. See
   [Troubleshooting](docs/guides/troubleshooting.md#verify-token-usage-capture).
-
-### Fixed
-
-- A copied response in a subagent transcript no longer carries the reading
-  subagent's `agent_type`; only the agent that made the response is credited.
-- `scripts/usage-completeness.py` now excludes by line for Claude (a line whose
-  cwd matches `--exclude-cwd` is dropped, not its whole file), attributes agents
-  correctly when several transcripts hold one response, and its listed-not-failed
-  exception for extra Codex compaction requests now covers a backfill's
-  `compaction` kind as well as the hook's `foreground_` and `background_`
-  kinds. It gains `--backfill` for a window that holds backfilled usage.
-- Close tool invocations that never get a result hook instead of leaving them
-  open with unset status. A Claude call refused by a permission prompt, deny
-  rule, blocking hook or the auto-mode classifier now closes with error status
-  and `gently.error_type` `not_executed` (from its `PostToolBatch`) or
-  `permission_denied` (from `PermissionDenied`). A call still open when its
-  turn, subagent or session ends closes as `no_result`; Codex runs
-  `PostToolUse` only for a successful handler, so this is how its failed,
-  blocked and aborted calls become errors. A Codex `Interrupt` closes them
-  unset with `gently.interrupted`. Inferred `no_result` closes yield to a
-  result that arrives later. Every settled span names its event in
-  `gently.settled_by` and keeps its span ID. Already stored spans are unchanged.
-- Stop recording a zero-width `agent:<id>` span for a Claude `SubagentStop`
-  that had no `SubagentStart` and no activity in that agent's scope. Claude
-  sends these for internal loops; they inflated subagent counts about 2.3x. The
-  event is still kept as its `hook:SubagentStop` receipt. Stored phantom spans
-  are unchanged and can be recognised as zero-width `agent:` spans whose
-  `gently.event` is `SubagentStop`.
-
-### Removed
-
-- Remove `gently export --discard-oldest`; Gently never discards captured
-  traces. An envelope leaves the queue only once delivered, or into quarantine.
-  `outbox_cap` is retired: an older config that sets it still loads and the
-  value is ignored. The hidden `--preserve-backlog` is still accepted.
-- Stop reaping open-span bookkeeping after 24 hours. A tool, turn or subagent
-  that closes days later now keeps its original start; a span whose close never
-  arrives costs one small local row.
-
-### Added
-
-- Add Google Antigravity support across Antigravity CLI (`agy`), Antigravity
-  2.0 and Antigravity IDE (`gently.harness = "antigravity"`): new
-  `gently_harness::Antigravity` adapter for `SessionStart`, `PreInvocation`,
-  `PostInvocation`, `PreToolUse`, `PostToolUse` and `Stop` (with subagent
-  scoping via `rootConversationId`, allowlisted `terminationReason` status
-  mapping, and encrypted raw capture for `lastUserInput`, `toolCall.args`,
-  `result` and `error`), `gently init --antigravity` / `gently uninstall
-  --antigravity` managing `~/.gemini/config/hooks.json` and
-  `~/.gemini/config/mcp_config.json`, `--harness antigravity` on `hook`,
-  `capture`, `traces`, `spans` and MCP tools, synthetic `gently.turn_id`
-  stamping for counter-keyed turns, collector metadata guards for
-  `lastUserInput`/`result`, and `.gemini`/Antigravity payload coverage in the
-  public-repo sanity gate.
 - Add `gently raw identity --plain` and `GENTLY_READER_IDENTITY` launcher
   support so a vault-held software reader can be handed over a private pipe to
   `gently export --serve-queries --identity-fd` without writing key material to
@@ -222,27 +161,37 @@ changes appear under Unreleased.
   states that raw retention is keep-forever. Gently never deletes captured traces
   or raw values.
 
-### Fixed
-
-- Record the executing subagent's id as `gently.agent_id` on Codex spans, matching
-  Claude Code, so queries can filter by subagent. Checked against Codex 0.160.0
-  and 0.163.0, which send the child thread id as `agent_id` (with `agent_type`)
-  on tool and turn hooks inside thread-spawned subagents; those hooks nest under
-  the subagent's `agent:<id>` span. Spans captured by earlier builds stay
-  attached to the root turn.
-
-### Security
-
-- Support a separately scoped read credential, reject non-loopback plaintext
-  HTTP, and add opt-in mandatory credential expiry and fail-closed Cloudflare
-  rate-limit bindings. Local legacy credential setups remain supported.
-- Update rustls to 0.23.46 (RUSTSEC-2026-0346 to 0349, including an
-  unauthenticated ServerHello downgrade to classical key exchange and TLS
-  secrets in `Debug` output) and quinn-proto to 0.11.19 (RUSTSEC-2026-0338 to
-  0342). quinn-proto now uses rand 0.10.
-
 ### Changed
 
+- Unify harness projection across Claude Code, Codex, and Antigravity, merging
+  `turn:*` open/close prompt and trigger attributes across updates and hydrating
+  full Antigravity responses from session transcripts in RAM during queries.
+- Automatically migrate local encrypted `state.db` files in place from schema
+  v2 through schema v5 (preserving shards and scoping watermarks per scope).
+- **Gently can now read Claude Code transcripts, with your consent.** Earlier
+  releases recorded transcript paths and never read transcripts, and that
+  stays the default: with no `capture_usage` key, nothing is read, so
+  upgrading the binary alone changes nothing. `gently init --claude` (new
+  installs, and re-running it on an existing one) writes `capture_usage =
+  true` and says so; an explicit `capture_usage = false` is kept. With it on,
+  at turn, subagent and session ends the hook reads new transcript lines in
+  memory and keeps only token counts, the model, the stop reason and
+  message/request ids (details under Added). `GENTLY_CAPTURE_USAGE=1` or `0`
+  overrides the file for one process. While it is off, `gently status`,
+  `gently usage` and the MCP `token_usage` tool say how to turn it on. Codex
+  usage needs no key: Codex delivers it to the `PostModelRequest` hook that
+  `gently init --codex` registers and you trust in Codex, and no file is read.
+- A Codex `PostModelRequest` usage span is now identified by its `response_id`
+  within the root session, not by request id and attempt within the executing
+  scope; an attempt with no response keeps request id and attempt. No released
+  version emitted Codex usage spans, and the new identity is what lets a
+  backfilled response be the same span as the live one.
+- The collector ranks usage reports for one response: live, then a backfilled
+  original, then a copy. A higher rank always replaces a lower one and a lower
+  one never replaces a higher one; equal ranks below live keep the first report,
+  so re-running a backfill changes nothing. Every backfilled report also carries
+  `gently.usage.copied`, so a collector from before this release records it only
+  when nothing is stored. Upgrade the collector together with the CLI.
 - Raw-value resolution is now requested per call. The `resolve_raw_values`
   setting (and `gently init --resolve-raw-values`) is the permission; a read
   returns decrypted values only when it also asks with `--raw` or `raw: 1`.
@@ -255,7 +204,6 @@ changes appear under Unreleased.
   share of D1 storage. Responses are unchanged. Apply `worker/migrations` after
   `schema.sql` and deploy the Worker straight after; see the
   [Worker reference](docs/reference/worker.md#d1-schema-workerschemasql).
-
 - Stop writing redundant data. `PostToolBatch` no longer seals a raw payload
   (its calls are already sealed by each tool's own hook) and records lengths and
   `gently.tool_calls.ids` only, counted as `metadata_only` capture. Instant
@@ -269,13 +217,59 @@ changes appear under Unreleased.
   `worker/wrangler.local.toml` does not control that store. Production config is
   unchanged.
 
-### Removed
+### Security
 
-- Drop `idx_spans_trace`, `idx_spans_session` and `idx_spans_tool`. Each is a
-  leading prefix of a `*_start` index that serves the same lookups.
+- Update `p521` to `0.14.1` (`RUSTSEC-2026-0662` and yanked `0.14.0`).
+- Complete three adversarial security and correctness hardening passes across
+  `gently-raw`, `gently-store`, `gently-cli`, `gently-harness`, the Cloudflare
+  Worker, and launcher/worker/sanity scripts: pragma-based backup schema DDL
+  validation, zeroizing bounded readers/writers and exact `se_plugin` request
+  preallocation, permanent enrollment epoch caps without 24h reset,
+  subprocess-isolated `jq` worker with raised input and nesting bounds,
+  case-insensitive metadata/raw attribute guards, `O_NOFOLLOW`/`O_NOCTTY`/peer
+  credential enforcement, and broadened secret/identity/macOS home-path checks
+  in `scripts/public-repo-sanity.py`.
+- Support a separately scoped read credential, reject non-loopback plaintext
+  HTTP, and add opt-in mandatory credential expiry and fail-closed Cloudflare
+  rate-limit bindings. Local legacy credential setups remain supported.
+- Update rustls to 0.23.46 (RUSTSEC-2026-0346 to 0349, including an
+  unauthenticated ServerHello downgrade to classical key exchange and TLS
+  secrets in `Debug` output) and quinn-proto to 0.11.19 (RUSTSEC-2026-0338 to
+  0342). quinn-proto now uses rand 0.10.
 
 ### Fixed
 
+- Record the executing subagent's id as `gently.agent_id` on Codex spans, matching
+  Claude Code, so queries can filter by subagent. Checked against Codex 0.160.0
+  and 0.163.0, which send the child thread id as `agent_id` (with `agent_type`)
+  on tool and turn hooks inside thread-spawned subagents; those hooks nest under
+  the subagent's `agent:<id>` span. Spans captured by earlier builds stay
+  attached to the root turn.
+- A copied response in a subagent transcript no longer carries the reading
+  subagent's `agent_type`; only the agent that made the response is credited.
+- `scripts/usage-completeness.py` now excludes by line for Claude (a line whose
+  cwd matches `--exclude-cwd` is dropped, not its whole file), attributes agents
+  correctly when several transcripts hold one response, and its listed-not-failed
+  exception for extra Codex compaction requests now covers a backfill's
+  `compaction` kind as well as the hook's `foreground_` and `background_`
+  kinds. It gains `--backfill` for a window that holds backfilled usage.
+- Close tool invocations that never get a result hook instead of leaving them
+  open with unset status. A Claude call refused by a permission prompt, deny
+  rule, blocking hook or the auto-mode classifier now closes with error status
+  and `gently.error_type` `not_executed` (from its `PostToolBatch`) or
+  `permission_denied` (from `PermissionDenied`). A call still open when its
+  turn, subagent or session ends closes as `no_result`; Codex runs
+  `PostToolUse` only for a successful handler, so this is how its failed,
+  blocked and aborted calls become errors. A Codex `Interrupt` closes them
+  unset with `gently.interrupted`. Inferred `no_result` closes yield to a
+  result that arrives later. Every settled span names its event in
+  `gently.settled_by` and keeps its span ID. Already stored spans are unchanged.
+- Stop recording a zero-width `agent:<id>` span for a Claude `SubagentStop`
+  that had no `SubagentStart` and no activity in that agent's scope. Claude
+  sends these for internal loops; they inflated subagent counts about 2.3x. The
+  event is still kept as its `hook:SubagentStop` receipt. Stored phantom spans
+  are unchanged and can be recognised as zero-width `agent:` spans whose
+  `gently.event` is `SubagentStop`.
 - Secure Enclave readers ask for hardware authorization once per query rather
   than once per raw object. Gently unwraps a request's file keys in one
   `age-plugin-se` session and authenticates payloads natively; the `age`/`rage`
@@ -300,6 +294,18 @@ changes appear under Unreleased.
 - `scripts/collector-local` applies pending D1 migrations before starting, and
   serves the Worker code it started with instead of reloading it when the
   checkout changes.
+
+### Removed
+
+- Remove `gently export --discard-oldest`; Gently never discards captured
+  traces. An envelope leaves the queue only once delivered, or into quarantine.
+  `outbox_cap` is retired: an older config that sets it still loads and the
+  value is ignored. The hidden `--preserve-backlog` is still accepted.
+- Stop reaping open-span bookkeeping after 24 hours. A tool, turn or subagent
+  that closes days later now keeps its original start; a span whose close never
+  arrives costs one small local row.
+- Drop `idx_spans_trace`, `idx_spans_session` and `idx_spans_tool`. Each is a
+  leading prefix of a `*_start` index that serves the same lookups.
 
 ## [1.0.0] - 2026-10-09
 
