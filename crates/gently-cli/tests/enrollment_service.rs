@@ -27,12 +27,34 @@ fn write_private(path: &Path, bytes: &[u8]) {
     file.sync_all().unwrap();
 }
 
+struct ServiceGuard(Child);
+
+impl std::ops::Deref for ServiceGuard {
+    type Target = Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ServiceGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn spawn_service(
     socket: &Path,
     owner_key: &Path,
     reader_text: &[u8],
     owner_reader_recipient: &str,
-) -> Child {
+) -> ServiceGuard {
     // Serialize pipe creation + FD_CLOEXEC + spawn across parallel test threads
     // so a sibling test's long-lived daemon child never inherits this pipe's
     // write end and blocks EOF on `--identity-fd`.
@@ -86,7 +108,7 @@ fn spawn_service(
     writer.write_all(b"\n").unwrap();
     drop(writer);
     drop(_guard);
-    child
+    ServiceGuard(child)
 }
 
 fn wait_for_socket(child: &mut Child, socket: &Path) {
