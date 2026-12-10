@@ -204,6 +204,9 @@ pub fn usage_op(line: &Value, parent: &RequestParent) -> Option<(String, Respons
             .try_fold(usage, |value, field| value.get(field))
             .and_then(Value::as_u64)
         {
+            if count > 1_000_000_000_000 {
+                return None;
+            }
             attrs.push((format!("gently.usage.{key}"), count.to_string()));
         }
     }
@@ -315,7 +318,10 @@ pub fn parse_utc_timestamp(text: &str) -> Option<u64> {
         .checked_add(hour.checked_mul(3_600)?)?
         .checked_add(minute.checked_mul(60)?)?
         .checked_add(second)?;
-    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+    seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add(nanos)
+        .filter(|&ns| ns <= i64::MAX as u64)
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
@@ -514,7 +520,12 @@ mod tests {
         ] {
             assert_eq!(parse_utc_timestamp(bad), None, "{bad}");
         }
-        assert!(parse_utc_timestamp("2300-01-01T00:00:00Z").is_some());
+        assert_eq!(parse_utc_timestamp("2300-01-01T00:00:00Z"), None);
+        assert_eq!(
+            parse_utc_timestamp("2262-04-11T23:47:16.854775807Z"),
+            Some(i64::MAX as u64)
+        );
+        assert_eq!(parse_utc_timestamp("2262-04-11T23:47:16.854775808Z"), None);
         assert!(parse_utc_timestamp("2026-12-31T23:59:60Z").is_some());
     }
 }

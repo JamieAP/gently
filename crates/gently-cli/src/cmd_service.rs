@@ -498,6 +498,36 @@ pub(crate) fn job_plist(
     )
 }
 
+pub(crate) fn read_existing_owned_bounded(path: &Path, max_bytes: u64) -> Result<Option<String>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                "refusing symlink or non-regular file at {}",
+                path.display()
+            );
+        }
+    }
+    let file = crate::local_raw::open_regular_owned_file(path)?;
+    #[cfg(unix)]
+    ensure!(
+        file.metadata()?.nlink() == 1,
+        "refusing hardlinked file at {}",
+        path.display()
+    );
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    ensure!(buf.len() as u64 <= max_bytes, "file exceeds size limit");
+    let text = String::from_utf8(buf).context("file is not valid UTF-8")?;
+    Ok(Some(text))
+}
+
 fn install() -> Result<()> {
     ensure!(
         cfg!(target_os = "macos"),
@@ -514,16 +544,11 @@ fn install() -> Result<()> {
         !std::fs::symlink_metadata(parent)?.file_type().is_symlink(),
         "LaunchAgents cannot be a symlink"
     );
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {
-            private_fs::harden_existing_file(&path)?;
-            ensure!(
-                std::fs::read_to_string(&path)?.contains("<!-- Gently managed login service -->"),
-                "refusing to replace an unmanaged registration"
-            );
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if let Some(text) = read_existing_owned_bounded(&path, 64 * 1024)? {
+        ensure!(
+            text.contains("<!-- Gently managed login service -->"),
+            "refusing to replace an unmanaged registration"
+        );
     }
     private_fs::write_private_file(&path, plist(&std::env::current_exe()?, &cfg))?;
     println!("Installed locked-at-login service. Run gently service start, then unlock through your secret provider.");
@@ -536,9 +561,10 @@ fn launch(action: &str) -> Result<()> {
         "login service control currently requires macOS"
     );
     let path = plist_path()?;
-    private_fs::harden_existing_file(&path)?;
+    let text = read_existing_owned_bounded(&path, 64 * 1024)?
+        .ok_or_else(|| anyhow::anyhow!("not a managed registration"))?;
     ensure!(
-        std::fs::read_to_string(&path)?.contains("<!-- Gently managed login service -->"),
+        text.contains("<!-- Gently managed login service -->"),
         "not a managed registration"
     );
     let domain = format!("gui/{}", unsafe { libc::geteuid() });

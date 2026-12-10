@@ -11,8 +11,9 @@
 
 use anyhow::{ensure, Context};
 use gently_raw::{
-    assemble_chunked, chunk_manifest, decrypt_bytes, load_identities, load_identities_from_reader,
-    open, DeviceIdentity, RawObject, RawPayload, SignedManifest, TrustPin, VerifiedManifest,
+    assemble_chunked_refs, chunk_manifest, decrypt_bytes, load_identities,
+    load_identities_from_reader, open, DeviceIdentity, RawObject, RawPayload, SignedManifest,
+    TrustPin, VerifiedManifest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -43,7 +44,7 @@ struct BoundedZeroizingWriter {
 impl BoundedZeroizingWriter {
     fn new(limit: usize) -> Self {
         Self {
-            buf: Zeroizing::new(Vec::new()),
+            buf: Zeroizing::new(Vec::with_capacity(limit.min(4096))),
             limit,
         }
     }
@@ -51,11 +52,23 @@ impl BoundedZeroizingWriter {
 
 impl Write for BoundedZeroizingWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
+        let new_len = self.buf.len().saturating_add(data.len());
+        if new_len > self.limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::FileTooLarge,
                 "open output exceeds 128 MiB limit",
             ));
+        }
+        if new_len > self.buf.capacity() {
+            let next_cap = self
+                .buf
+                .capacity()
+                .saturating_mul(2)
+                .max(new_len)
+                .min(self.limit);
+            let mut replacement = Zeroizing::new(Vec::with_capacity(next_cap));
+            replacement.extend_from_slice(&self.buf);
+            self.buf = replacement;
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())
@@ -231,37 +244,41 @@ fn open_objects(
     let mut consumed_manifests: BTreeSet<String> = BTreeSet::new();
     let mut values: Vec<OpenedEntry> = Vec::new();
     for (raw_ref, refs) in &manifests {
-        let complete = payloads.get(raw_ref).is_some_and(|head| {
+        let assembled = payloads.get(raw_ref).and_then(|head| {
             let mut seen_parts = BTreeSet::new();
-            refs.iter().all(|part| {
-                seen_parts.insert(part.as_str())
-                    && part != raw_ref
-                    && payloads.get(part).is_some_and(|chunk| {
-                        is_chunk_data_payload(chunk)
-                            && chunk.context.tenant_id == head.context.tenant_id
-                            && chunk.context.device_id == head.context.device_id
-                            && chunk.context.key_epoch == head.context.key_epoch
-                            && chunk.context.session_id == head.context.session_id
-                            && chunk.context.harness == head.context.harness
-                            && chunk.context.event == head.context.event
-                            && chunk.context.raw_ref == *part
-                    })
-            })
-        });
-        if complete {
-            let head = payloads.remove(raw_ref).expect("verified manifest head");
-            let mut chunks: Vec<RawPayload> = Vec::with_capacity(refs.len());
+            let mut chunks: Vec<&RawPayload> = Vec::with_capacity(refs.len());
             for part in refs {
-                chunks.push(payloads.remove(part).expect("verified chunk part"));
+                if !seen_parts.insert(part.as_str()) || part == raw_ref {
+                    return None;
+                }
+                let chunk = payloads.get(part)?;
+                if !(is_chunk_data_payload(chunk)
+                    && chunk.context.tenant_id == head.context.tenant_id
+                    && chunk.context.device_id == head.context.device_id
+                    && chunk.context.key_epoch == head.context.key_epoch
+                    && chunk.context.session_id == head.context.session_id
+                    && chunk.context.harness == head.context.harness
+                    && chunk.context.event == head.context.event
+                    && chunk.context.raw_ref == *part)
+                {
+                    return None;
+                }
+                chunks.push(chunk);
             }
-            consumed_manifests.insert(raw_ref.clone());
-            match assemble_chunked(&head, &chunks) {
-                Ok(payload) => values.push(entry(raw_ref, &payload)),
-                Err(_) => failed += 1,
+            Some(assemble_chunked_refs(head, &chunks))
+        });
+        consumed_manifests.insert(raw_ref.clone());
+        match assembled {
+            Some(Ok(payload)) => {
+                payloads.remove(raw_ref);
+                for part in refs {
+                    payloads.remove(part);
+                }
+                values.push(entry(raw_ref, &payload));
             }
-        } else {
-            consumed_manifests.insert(raw_ref.clone());
-            failed += 1;
+            Some(Err(_)) | None => {
+                failed += 1;
+            }
         }
     }
     for (raw_ref, payload) in payloads {

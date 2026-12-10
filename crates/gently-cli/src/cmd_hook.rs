@@ -188,6 +188,10 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
                 return Err(error);
             }
             outcome = fallback_outcome(&error, local_raw::policy_health(&cfg));
+            if strict_capture {
+                let _ = store.capture_record(outcome, now_nanos());
+                anyhow::bail!("encrypted capture could not be committed");
+            }
             // The ciphertext transaction has rolled back every lifecycle write and
             // ref. An oversized payload or expired policy must not lose telemetry.
             tracing::warn!("encrypted raw capture unavailable; preserving length-only telemetry");
@@ -197,17 +201,13 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
                 store.capture_record(outcome, now_nanos())?;
                 Ok(turn_id)
             });
-            let turn_id = match fallback {
+            match fallback {
                 Ok(turn_id) => turn_id,
                 Err(error) => {
                     let _ = store.capture_record(CaptureOutcome::CaptureFailed, now_nanos());
                     return Err(error);
                 }
-            };
-            if strict_capture {
-                anyhow::bail!("encrypted capture could not be committed");
             }
-            turn_id
         }
     };
     let receipt = if strict_capture {

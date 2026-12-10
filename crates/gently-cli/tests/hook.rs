@@ -2236,3 +2236,63 @@ fn antigravity_transcript_assistant_continuation_and_deduped_receipt_refs() {
     assert_eq!(span_attr(stop_turn, "gently.assistant.bytes"), None);
     assert_eq!(span_attr(stop_turn, "gently.assistant.raw_ref"), None);
 }
+
+#[test]
+fn strict_capture_refuses_metadata_fallback_when_sealing_fails() {
+    use gently_raw::enrollment::issue_workspace;
+    use gently_raw::OwnerKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = OwnerKey::generate();
+    let identity = gently_raw::generate_device_identity();
+    let enrollment = issue_workspace(
+        &owner,
+        &[identity.to_public().to_string()],
+        "personal",
+        4_102_444_800,
+    )
+    .unwrap();
+    let rt = runtime(dir.path());
+    std::fs::create_dir_all(&rt).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "capture_raw_values = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("raw-manifest.json"),
+        serde_json::to_vec(&enrollment.manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("raw-trust.json"),
+        serde_json::to_vec(&enrollment.trust).unwrap(),
+    )
+    .unwrap();
+
+    // 5 MiB prompt duplicates into gently.hook_payload + gently.prompt (~10 MiB > 8 MiB chunked limit),
+    // forcing `seal_chunked` to fail with Oversized. Strict `gently capture` must fail WITHOUT
+    // committing any fallback metadata outbox row or lifecycle state.
+    let huge_prompt = "x".repeat(5 * 1024 * 1024);
+    let payload = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "strict-fail-session",
+        "cwd": "/workspace/gently",
+        "prompt": huge_prompt,
+    });
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["capture", "--harness", "claude", "--json"])
+        .env("GENTLY_STATE_DIR", dir.path())
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env_remove("GENTLY_TOKEN")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .write_stdin(payload.to_string())
+        .assert()
+        .failure();
+
+    let store = Store::open(&rt.join("state.db")).unwrap();
+    assert_eq!(store.outbox_len().unwrap(), 0);
+    assert_eq!(store.raw_objects_len().unwrap(), 0);
+}

@@ -334,6 +334,23 @@ class PublicRepoSanityTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Invalid push object ID", result.stderr)
 
+    def test_scans_json_keys_pgp_yubikey_and_lowercase_age_identities(self):
+        gh_key = "gh" + "p_" + "B" * 36
+        escaped_key = "".join(f"\\u{ord(c):04x}" for c in gh_key[:4]) + gh_key[4:]
+        for name, payload in [
+            ("json_key.json", '{"' + escaped_key + '": 1}'),
+            ("pgp.txt", "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nabc\n"),
+            ("yubikey.txt", "AGE-PLUGIN-YUBIKEY-" + "1" + "Q" * 18 + "\n"),
+            ("lowercase_age.txt", "age-secret-key-" + "1" + "q" * 18 + "\n"),
+        ]:
+            with self.subTest(name=name):
+                self.stage(name, payload)
+                res = self.run_git("commit", "-qm", "blocked", ack=True, check=False)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("matched value withheld", res.stderr)
+                self.run_git("reset", "-q", "HEAD", "--", name)
+                (self.root / name).unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -455,14 +455,16 @@ fn remove_codex_registrations(
     commands: &[String],
 ) -> Result<UninstallCounts> {
     let mut counts = UninstallCounts::default();
-    if let Some(hooks) = doc.get_mut("hooks") {
-        for (_, groups) in require_table(hooks, "hooks")?.iter_mut() {
-            let groups = require_groups(groups, "hook groups")?;
+    if doc.contains_key("hooks") {
+        let hooks = require_root_table(doc, "hooks")?;
+        let event_names: Vec<String> = hooks.iter().map(|(name, _)| name.to_string()).collect();
+        for event_name in event_names {
+            let groups = require_table_groups(hooks, &event_name, "hook groups")?;
             // Retain empty user groups; remove only groups emptied by us.
             let mut emptied = Vec::new();
             for (index, group) in groups.iter_mut().enumerate() {
-                if let Some(handlers) = group.get_mut("hooks") {
-                    let handlers = require_groups(handlers, "hook handlers")?;
+                if group.contains_key("hooks") {
+                    let handlers = require_table_groups(group, "hooks", "hook handlers")?;
                     let found = UninstallCounts::handlers(
                         handlers
                             .iter()
@@ -482,8 +484,8 @@ fn remove_codex_registrations(
             }
         }
     }
-    if let Some(servers) = doc.get_mut("mcp_servers") {
-        let servers = require_table(servers, "mcp_servers")?;
+    if doc.contains_key("mcp_servers") {
+        let servers = require_root_table(doc, "mcp_servers")?;
         for (_, server) in servers.iter() {
             server
                 .as_table_like()
@@ -622,7 +624,7 @@ fn stage_claude_hooks(path: &Path, exe: &Path) -> Result<(Value, usize)> {
                 }
             }
         }
-        if hooks_contains_command(arr, &command, false) {
+        if hooks_contains_command(arr, &command, Some(&legacy), false) {
             continue;
         }
         arr.push(json!({"hooks": [{"type": "command", "command": command}]}));
@@ -668,13 +670,18 @@ fn stage_claude_mcp(path: &Path, exe: &Path, resolve_raw_values: bool) -> Result
 }
 
 /// Keep managed hook groups and preferences intact. Exact commands match.
-fn hooks_contains_command(arr: &mut [Value], command: &str, allow_omitted_type: bool) -> bool {
+fn hooks_contains_command(
+    arr: &mut [Value],
+    command: &str,
+    legacy: Option<&str>,
+    allow_omitted_type: bool,
+) -> bool {
     let mut found = false;
     for entry in arr {
         if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
             for handler in inner {
                 let fields = json_handler(handler);
-                if is_exact_command_present(fields, command, None, allow_omitted_type) {
+                if is_exact_command_present(fields, command, legacy, allow_omitted_type) {
                     if allow_omitted_type && !fields.platform_override && fields.kind.is_none() {
                         handler["type"] = json!("command");
                     }
@@ -863,6 +870,7 @@ fn migrate_codex_json_hooks(
     exe: &Path,
     doc: &DocumentMut,
 ) -> Result<Option<(Value, usize)>> {
+    use std::io::Read;
     match legacy_codex_file(path)? {
         LegacyFile::Absent => return Ok(None),
         LegacyFile::Unsafe => {
@@ -871,12 +879,21 @@ fn migrate_codex_json_hooks(
         }
         LegacyFile::Regular => (),
     }
-    harden_existing_file(path)?;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    let mut file = match crate::local_raw::open_regular_owned_file(path) {
+        Ok(file) => file,
+        Err(err) => {
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| format!("reading {}", path.display()));
+        }
     };
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .with_context(|| format!("reading {}", path.display()))?;
     if text.trim().is_empty() {
         return Ok(None);
     }
@@ -1015,7 +1032,25 @@ fn require_root_table<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mu
     Ok(table)
 }
 
-fn require_groups<'a>(item: &'a mut Item, name: &str) -> Result<&'a mut ArrayOfTables> {
+fn require_table_groups<'a>(
+    parent: &'a mut Table,
+    key_name: &str,
+    name: &str,
+) -> Result<&'a mut ArrayOfTables> {
+    let key_prefix = parent
+        .get(key_name)
+        .filter(|item| item.is_array())
+        .and_then(|_| parent.key(key_name))
+        .and_then(|key| key.leaf_decor().prefix())
+        .cloned();
+    if key_prefix.is_some() {
+        if let Some(mut key) = parent.key_mut(key_name) {
+            key.leaf_decor_mut().clear();
+        }
+    }
+    let item = parent
+        .entry(key_name)
+        .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
     if item.as_array().is_some_and(|array| array.is_empty()) {
         *item = Item::ArrayOfTables(ArrayOfTables::new());
     } else if item.is_array() {
@@ -1028,8 +1063,15 @@ fn require_groups<'a>(item: &'a mut Item, name: &str) -> Result<&'a mut ArrayOfT
             }
         }
     }
-    item.as_array_of_tables_mut()
-        .with_context(|| format!("{name} must be an array of tables"))
+    let groups = item
+        .as_array_of_tables_mut()
+        .with_context(|| format!("{name} must be an array of tables"))?;
+    if let Some(prefix) = key_prefix {
+        if let Some(first) = groups.get_mut(0) {
+            first.decor_mut().set_prefix(prefix);
+        }
+    }
+    Ok(groups)
 }
 
 /// Events registered as asynchronous observers: Codex runs them on its hook
@@ -1046,12 +1088,7 @@ fn add_codex_hook_group(
     legacy: Option<&str>,
 ) -> Result<bool> {
     let hooks = require_root_table(doc, "hooks")?;
-    let groups = require_groups(
-        hooks
-            .entry(event)
-            .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new())),
-        &format!("hooks.{event}"),
-    )?;
+    let groups = require_table_groups(hooks, event, &format!("hooks.{event}"))?;
 
     let mut found = false;
     for group in groups.iter_mut() {
@@ -1083,10 +1120,10 @@ fn group_has_command(
     event: &str,
     legacy: Option<&str>,
 ) -> Result<bool> {
-    let Some(inner) = group.get_mut("hooks") else {
+    if !group.contains_key("hooks") {
         return Ok(false);
-    };
-    let inner = require_groups(inner, &format!("hooks.{event}.hooks"))?;
+    }
+    let inner = require_table_groups(group, "hooks", &format!("hooks.{event}.hooks"))?;
     let mut found = false;
     for handler in inner.iter_mut() {
         let fields = toml_handler(handler);
@@ -1104,9 +1141,11 @@ fn group_has_command(
 /// keeping the user's other MCP preferences and environment entries.
 fn ensure_codex_mcp(doc: &mut DocumentMut, exe: &str, resolve_raw_values: bool) -> Result<()> {
     let servers = require_root_table(doc, "mcp_servers")?;
-    let server = servers
+    let server_item = servers
         .entry("gently")
-        .or_insert_with(|| Item::Table(Table::new()))
+        .or_insert_with(|| Item::Table(Table::new()));
+    let is_inline = server_item.is_inline_table();
+    let server = server_item
         .as_table_like_mut()
         .context("mcp_servers.gently must be a table")?;
     server.insert("command", value(exe));
@@ -1116,7 +1155,13 @@ fn ensure_codex_mcp(doc: &mut DocumentMut, exe: &str, resolve_raw_values: bool) 
     if resolve_raw_values {
         let env = server
             .entry("env")
-            .or_insert_with(|| Item::Table(Table::new()))
+            .or_insert_with(|| {
+                if is_inline {
+                    Item::Value(toml_edit::Value::InlineTable(Default::default()))
+                } else {
+                    Item::Table(Table::new())
+                }
+            })
             .as_table_like_mut()
             .context("mcp_servers.gently.env must be a table")?;
         env.insert("GENTLY_RESOLVE_RAW_VALUES", value("1"));
@@ -1180,8 +1225,11 @@ fn write_toml_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
         }
     }
     refuse_symlink_target(path)?;
-    write_private_file(path, doc.to_string())
-        .with_context(|| format!("writing {}", path.display()))?;
+    let rendered = doc.to_string();
+    rendered
+        .parse::<DocumentMut>()
+        .context("refusing to write invalid Codex configuration TOML")?;
+    write_private_file(path, rendered).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -1292,7 +1340,7 @@ fn stage_antigravity_hooks(path: &Path, exe: &Path) -> Result<(Value, usize)> {
                 }
             }
         }
-        if hooks_contains_command(arr, &command, true) {
+        if hooks_contains_command(arr, &command, Some(&legacy), true) {
             continue;
         }
         arr.push(json!({
@@ -1840,5 +1888,71 @@ mod ownership_tests {
         assert_eq!(counts.hooks, 0);
         let mode = std::fs::metadata(&codex_toml).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
+
+        // 4. Inline mcp_servers.gently persists env.GENTLY_RESOLVE_RAW_VALUES, and commented
+        //    inline hooks/mcp_servers produce valid TOML across init & uninstall.
+        let commented_toml = format!(
+            "# server comment\nmcp_servers = {{ gently = {{ command = \"{}\", args = [\"mcp\"] }}, other = {{ command = \"x\" }} }}\n[hooks]\n# event comment\nPreToolUse = [{{ hooks = [{{ type = \"command\", command = \"{codex_cmd}\" }}] }}]\n",
+            exe.display()
+        );
+        std::fs::write(&codex_toml, commented_toml).unwrap();
+        let mut parsed_inline: DocumentMut = std::fs::read_to_string(&codex_toml)
+            .unwrap()
+            .parse()
+            .unwrap();
+        ensure_codex_mcp(&mut parsed_inline, &exe.to_string_lossy(), true).unwrap();
+        write_toml_doc(&codex_toml, &parsed_inline).unwrap();
+        let reloaded: DocumentMut = std::fs::read_to_string(&codex_toml)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            reloaded["mcp_servers"]["gently"]["env"]["GENTLY_RESOLVE_RAW_VALUES"].as_str(),
+            Some("1")
+        );
+        let mut uninstall_doc = reloaded.clone();
+        remove_codex_registrations(&mut uninstall_doc, exe, &commands).unwrap();
+        write_toml_doc(&codex_toml, &uninstall_doc).unwrap();
+        let reparsed: DocumentMut = std::fs::read_to_string(&codex_toml)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(reparsed["mcp_servers"].get("gently").is_none());
+
+        // 5. No-op Codex migration leaves an untouched 0o644 hooks.json at 0o644.
+        let codex_hooks_json = codex_dir.join("hooks.json");
+        std::fs::write(&codex_hooks_json, json!({"hooks": {}}).to_string()).unwrap();
+        std::fs::set_permissions(&codex_hooks_json, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let empty_doc = DocumentMut::new();
+        assert!(migrate_codex_json_hooks(&codex_hooks_json, exe, &empty_doc)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            std::fs::metadata(&codex_hooks_json)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        // 6. Legacy Claude / Antigravity tool hooks with commandWindows are not duplicated.
+        let mut claude_settings = json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{} hook", legacy_shell_quote(exe)),
+                        "commandWindows": "gently.exe hook"
+                    }]
+                }]
+            }
+        });
+        let claude_path = dir.path().join("claude-settings.json");
+        std::fs::write(&claude_path, claude_settings.to_string()).unwrap();
+        let _ = &mut claude_settings;
+        let (_merged_claude, added_claude) = stage_claude_hooks(&claude_path, exe).unwrap();
+        assert_eq!(added_claude, MODELED_EVENTS.len() - 1);
     }
 }

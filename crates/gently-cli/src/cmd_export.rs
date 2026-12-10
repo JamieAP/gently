@@ -320,10 +320,14 @@ pub(crate) fn claim_identity_fd(fd: i32) -> Result<std::fs::File> {
         "cannot inspect inherited reader identity descriptor"
     );
     let mode = stat.st_mode & libc::S_IFMT;
+    let owner_only = (stat.st_mode & 0o077) == 0;
+    let is_valid_reg = mode == libc::S_IFREG && stat.st_nlink == 1 && owner_only;
+    // Anonymous pipes (`pipe(2)`) have st_nlink == 0 and st_mode 0o660 on macOS;
+    // named FIFOs (st_nlink >= 1) must be owner-only.
+    let is_valid_fifo = mode == libc::S_IFIFO && (stat.st_nlink == 0 || owner_only);
     anyhow::ensure!(
-        (mode == libc::S_IFREG || mode == libc::S_IFIFO)
-            && stat.st_uid == unsafe { libc::geteuid() },
-        "inherited reader identity descriptor must be an owned file or pipe"
+        (is_valid_reg || is_valid_fifo) && stat.st_uid == unsafe { libc::geteuid() },
+        "inherited reader identity descriptor must be an owner-only file or pipe"
     );
     // Take ownership directly before logging/config opens new descriptors so fd
     // cannot collide and is closed cleanly right after reading.
@@ -722,5 +726,37 @@ mod tests {
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.outbox_len().unwrap(), 1);
         assert_eq!(store.quarantine_len().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claim_identity_fd_requires_owner_only_mode_and_allows_pipes() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id.key");
+        std::fs::write(&path, "AGE-SECRET-KEY-TEST\n").unwrap();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let fd_bad = std::fs::File::open(&path).unwrap().into_raw_fd();
+        let fd_bad_high = unsafe { libc::fcntl(fd_bad, libc::F_DUPFD_CLOEXEC, 3) };
+        unsafe { libc::close(fd_bad) };
+        assert!(claim_identity_fd(fd_bad_high).is_err());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let fd_ok = std::fs::File::open(&path).unwrap().into_raw_fd();
+        let fd_ok_high = unsafe { libc::fcntl(fd_ok, libc::F_DUPFD_CLOEXEC, 3) };
+        unsafe { libc::close(fd_ok) };
+        assert!(claim_identity_fd(fd_ok_high).is_ok());
+
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_high = unsafe { libc::fcntl(fds[0], libc::F_DUPFD_CLOEXEC, 3) };
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        assert!(claim_identity_fd(read_high).is_ok());
     }
 }

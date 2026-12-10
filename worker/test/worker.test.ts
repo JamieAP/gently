@@ -1660,4 +1660,64 @@ describe("span resources", () => {
     );
     expect(wrongTurn.status).toBe(400);
   });
+
+  it("uses start_key index without temp B-tree and orders negatives + leading-zero since bounds accurately", async () => {
+    const startExpr = "(CASE WHEN substr(start_unix_nano, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(start_unix_nano)) || ':' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(start_unix_nano,'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q') ELSE '1:' || printf('%09d', length(start_unix_nano)) || ':' || start_unix_nano END)";
+    const plan = await env.DB.prepare(
+      `EXPLAIN QUERY PLAN SELECT span_id FROM spans WHERE tenant_id = ? AND ${startExpr} >= ? ORDER BY ${startExpr} DESC LIMIT 50`,
+    )
+      .bind("personal", "1:000000001:1")
+      .all<{ detail: string }>();
+    const details = plan.results.map(r => r.detail).join("\n");
+    expect(details).toContain("SEARCH spans USING INDEX idx_spans_start_key");
+    expect(details).not.toContain("TEMP B-TREE");
+
+    const traceId = "e3".repeat(16);
+    const tsList = ["-10000000000000000000", "-19", "-11", "-9", "-5", "-1", "0", "1", "1796900000000000000"];
+    const batch = fixture(
+      traceId,
+      tsList.map((_, i) => `e30000000000000${i}`),
+      [],
+    );
+    const spansArr = batch.resourceSpans[0].scopeSpans[0].spans as Array<{ startTimeUnixNano: string; endTimeUnixNano: string }>;
+    tsList.forEach((ts, i) => {
+      spansArr[i].startTimeUnixNano = ts;
+      spansArr[i].endTimeUnixNano = ts;
+    });
+    await post(batch);
+
+    const asc = await query(`op=spans&trace_id=${traceId}&order=start_asc`) as Array<{ start_unix_nano: string }>;
+    expect(asc.map(r => r.start_unix_nano)).toEqual(tsList);
+
+    // Leading-zero `since=00000000000000000001` canonicalizes to `"1"`, keeping `"1"` and `"1796900000000000000"` and excluding negatives.
+    const filtered = await query(`op=spans&trace_id=${traceId}&since=00000000000000000001&order=start_asc`) as Array<{ start_unix_nano: string }>;
+    expect(filtered.map(r => r.start_unix_nano)).toEqual(["1", "1796900000000000000"]);
+
+    const tracesList = await query("op=traces&order=start_asc") as Array<{ trace_id: string; start: string; last_activity: string }>;
+    const summary = tracesList.find(t => t.trace_id === traceId)!;
+    expect(summary.start).toBe("-10000000000000000000");
+    expect(summary.last_activity).toBe("1796900000000000000");
+
+    const negTraceId = "e4".repeat(16);
+    const negTsList = ["-9", "-5", "-1"];
+    const negBatch = fixture(
+      negTraceId,
+      negTsList.map((_, i) => `e40000000000000${i}`),
+      [],
+    );
+    const negSpansArr = negBatch.resourceSpans[0].scopeSpans[0].spans as Array<{ startTimeUnixNano: string; endTimeUnixNano: string }>;
+    negTsList.forEach((ts, i) => {
+      negSpansArr[i].startTimeUnixNano = ts;
+      negSpansArr[i].endTimeUnixNano = ts;
+    });
+    await post(negBatch);
+
+    const negAsc = await query(`op=spans&trace_id=${negTraceId}&order=start_asc`) as Array<{ start_unix_nano: string }>;
+    expect(negAsc.map(r => r.start_unix_nano)).toEqual(negTsList);
+
+    const negTracesList = await query("op=traces&order=start_asc") as Array<{ trace_id: string; start: string; last_activity: string }>;
+    const negSummary = negTracesList.find(t => t.trace_id === negTraceId)!;
+    expect(negSummary.start).toBe("-9");
+    expect(negSummary.last_activity).toBe("-1");
+  });
 });

@@ -87,10 +87,18 @@ function validateNanos(name: string, raw: string | null | undefined): string | n
   if (!NANOS_RE.test(raw) || BigInt(raw) > MAX_U64_NANOS) {
     throw new ClientError(400, `Invalid ${name}`);
   }
-  return raw;
+  return BigInt(raw).toString();
 }
 
-const nanoKey = (expr: string) => `(printf('%09d', length(${expr})) || ':' || ${expr})`;
+const invertNegativeDigits = (expr: string) =>
+  `replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(${expr},'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q')`;
+const restoreNegativeDigits = (expr: string) =>
+  `replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(${expr},'z','0'),'y','1'),'x','2'),'w','3'),'v','4'),'u','5'),'t','6'),'s','7'),'r','8'),'q','9')`;
+const nanoKey = (expr: string) =>
+  `(CASE WHEN substr(${expr}, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(${expr})) || ':' || ${invertNegativeDigits(expr)} ELSE '1:' || printf('%09d', length(${expr})) || ':' || ${expr} END)`;
+const unwrapNanoKey = (keyExpr: string) => restoreNegativeDigits(`SUBSTR(${keyExpr}, 13)`);
+const nanoKeyLiteral = (canonicalUnsigned: string): string =>
+  `1:${String(canonicalUnsigned.length).padStart(9, "0")}:${canonicalUnsigned}`;
 const asciiLower = (value: string): string => value.replace(/[A-Z]/g, ch => ch.toLowerCase());
 const needsRawJsonEscape = (value: string): boolean => /[\\"\u0000-\u001f]/.test(value);
 
@@ -511,8 +519,8 @@ export async function traces(
   const candidateBindings: (string | number)[] = [];
 
   if (since) {
-    candidateConditions.push(`${nanoKey("start_unix_nano")} >= ${nanoKey("?")}`);
-    candidateBindings.push(since, since);
+    candidateConditions.push(`${nanoKey("start_unix_nano")} >= ?`);
+    candidateBindings.push(nanoKeyLiteral(since));
   }
   if (params.harness) {
     candidateConditions.push("harness = ?");
@@ -527,8 +535,8 @@ export async function traces(
     candidateBindings.push(params.device_id);
   }
   if (until) {
-    candidateConditions.push(`${nanoKey("start_unix_nano")} <= ${nanoKey("?")}`);
-    candidateBindings.push(until, until);
+    candidateConditions.push(`${nanoKey("start_unix_nano")} <= ?`);
+    candidateBindings.push(nanoKeyLiteral(until));
   }
 
   // Evaluate candidate trace membership, cwd and model predicates on the
@@ -638,8 +646,8 @@ export async function traces(
   ctes.push(`grouped AS MATERIALIZED (
      SELECT ${hasCandidateFilter ? "s.trace_id" : "trace_id"} AS trace_id, MAX(session_id) AS session_id, MAX(harness) AS harness,
             MIN(source_device_id) AS device_id,
-            SUBSTR(MIN(${nanoKey("start_unix_nano")}), 11) AS start,
-            SUBSTR(MAX(${nanoKey("COALESCE(NULLIF(end_unix_nano, ''), start_unix_nano)")}), 11) AS last_activity,
+            ${unwrapNanoKey(`MIN(${nanoKey("start_unix_nano")})`)} AS start,
+            ${unwrapNanoKey(`MAX(${nanoKey("COALESCE(NULLIF(end_unix_nano, ''), start_unix_nano)")})`)} AS last_activity,
             COUNT(*) AS span_count,
             SUM(${TOOL_EXECUTION}) AS tool_count,
             -- error_count is failed TOOL calls only. Turn spans carry status=2 on
@@ -716,8 +724,8 @@ export function turnsSql(bounds: { since: boolean; until: boolean }, direction: 
   return `
   WITH turn AS MATERIALIZED (
     SELECT turn_id,
-           SUBSTR(MIN(${nanoKey("start_unix_nano")}), 11) AS start,
-           SUBSTR(MAX(${nanoKey("COALESCE(NULLIF(end_unix_nano, ''), start_unix_nano)")}), 11) AS end,
+           ${unwrapNanoKey(`MIN(${nanoKey("start_unix_nano")})`)} AS start,
+           ${unwrapNanoKey(`MAX(${nanoKey("COALESCE(NULLIF(end_unix_nano, ''), start_unix_nano)")})`)} AS end,
            COUNT(*) AS span_count,
            SUM(${TOOL_EXECUTION}) AS tool_count,
            SUM(status = 2 AND (${TOOL_EXECUTION})) AS error_count,
@@ -742,7 +750,7 @@ export function turnsSql(bounds: { since: boolean; until: boolean }, direction: 
          turn.start, turn.end, turn.span_count, turn.tool_count, turn.error_count, turn.prompt_bytes,
          ${usageSummary("u.tenant_id = ?1 AND u.trace_id = ?2 AND u.turn_id = turn.turn_id")} AS usage
   FROM turn LEFT JOIN head ON head.turn_id = turn.turn_id
-  WHERE 1 = 1 ${bounds.since ? `AND ${nanoKey("turn.start")} >= ${nanoKey("?3")}` : ""} ${bounds.until ? `AND ${nanoKey("turn.start")} <= ${nanoKey("?4")}` : ""}
+  WHERE 1 = 1 ${bounds.since ? `AND ${nanoKey("turn.start")} >= ?3` : ""} ${bounds.until ? `AND ${nanoKey("turn.start")} <= ?4` : ""}
   ORDER BY ${nanoKey("turn.start")} ${direction}
   LIMIT ?5`;
 }
@@ -765,7 +773,13 @@ export async function turns(
   const direction = startOrder(params.order, START_ASC) as "ASC" | "DESC";
   const sql = turnsSql({ since: !!since, until: !!until }, direction);
   const res = await env.DB.prepare(sql)
-    .bind(tenantId, traceId, since, until, clampLimit(params.limit ?? null, MAX_LIMIT))
+    .bind(
+      tenantId,
+      traceId,
+      since ? nanoKeyLiteral(since) : null,
+      until ? nanoKeyLiteral(until) : null,
+      clampLimit(params.limit ?? null, MAX_LIMIT),
+    )
     .all<TurnSummary>();
   return res.results.map(parseUsageSummary);
 }
@@ -1052,12 +1066,12 @@ export async function spans(
   const since = validateNanos("since", params.since);
   const until = validateNanos("until", params.until);
   if (since) {
-    conditions.push(`${nanoKey("start_unix_nano")} >= ${nanoKey("?")}`);
-    bindings.push(since, since);
+    conditions.push(`${nanoKey("start_unix_nano")} >= ?`);
+    bindings.push(nanoKeyLiteral(since));
   }
   if (until) {
-    conditions.push(`${nanoKey("start_unix_nano")} <= ${nanoKey("?")}`);
-    bindings.push(until, until);
+    conditions.push(`${nanoKey("start_unix_nano")} <= ?`);
+    bindings.push(nanoKeyLiteral(until));
   }
 
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -1291,10 +1305,10 @@ export async function searchMetadata(
   const since = validateNanos("since", params.since);
   const until = validateNanos("until", params.until);
   if (since) {
-    conditions.push(`${nanoKey("spans.start_unix_nano")} >= ${nanoKey(bind(since))}`);
+    conditions.push(`${nanoKey("spans.start_unix_nano")} >= ${bind(nanoKeyLiteral(since))}`);
   }
   if (until) {
-    conditions.push(`${nanoKey("spans.start_unix_nano")} <= ${nanoKey(bind(until))}`);
+    conditions.push(`${nanoKey("spans.start_unix_nano")} <= ${bind(nanoKeyLiteral(until))}`);
   }
   if (params.cwd) {
     if (params.cwd.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid cwd");

@@ -786,6 +786,50 @@ fn broker_relays_search_metadata_without_raw_fetches_and_rejects_retired_fts_ops
             .contains("synthetic-ephemeral-needle"));
         assert!(raw_fetches.load(Ordering::Relaxed) >= 1);
 
+        let batch_ok = request(
+            &socket,
+            serde_json::json!({
+                "tenant_id": "personal",
+                "collector_url": url,
+                "params": [
+                    ["op", "raw_resolve_batch"],
+                    ["items", serde_json::json!([{
+                        "raw_ref": raw_ref,
+                        "device_id": "capture-host",
+                        "session_id": "sess-ephemeral",
+                        "harness": "antigravity"
+                    }]).to_string()]
+                ]
+            }),
+        );
+        assert!(
+            batch_ok["result"][raw_ref]["fields"]["gently.tool_response"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic-ephemeral-needle")
+        );
+
+        let batch_mismatch = request(
+            &socket,
+            serde_json::json!({
+                "tenant_id": "personal",
+                "collector_url": url,
+                "params": [
+                    ["op", "raw_resolve_batch"],
+                    ["items", serde_json::json!([{
+                        "raw_ref": raw_ref,
+                        "device_id": "wrong-device",
+                        "session_id": "sess-ephemeral",
+                        "harness": "antigravity"
+                    }]).to_string()]
+                ]
+            }),
+        );
+        assert!(batch_mismatch["error"]
+            .as_str()
+            .unwrap()
+            .contains("mismatch"));
+
         Command::new("kill")
             .args(["-INT", &unlocked.0.id().to_string()])
             .status()

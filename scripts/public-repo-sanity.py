@@ -11,14 +11,14 @@ import sys
 ACK_ENV = "GENTLY_PUBLIC_REPO_SANITY"
 MAX_BLOB_BYTES = 5 * 1024 * 1024
 SECRET_RULES = (
-    ("private key", re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----")),
+    ("private key", re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----")),
     ("GitHub token", re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{36,255}\b")),
     ("GitHub fine-grained token", re.compile(rb"\bgithub_pat_[A-Za-z0-9_]{60,255}\b")),
     ("Anthropic API key", re.compile(rb"\bsk-ant-[A-Za-z0-9_-]{24,255}\b")),
     ("OpenAI API key", re.compile(rb"\bsk-(?:proj-|svcacct-)[A-Za-z0-9_-]{24,255}\b|\bsk-[A-Za-z0-9]{48}\b")),
     ("AWS access key", re.compile(rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
     ("Google API key", re.compile(rb"\bAIza[A-Za-z0-9_-]{35}\b")),
-    ("age private identity", re.compile(rb"AGE-(?:SECRET-KEY-1|PLUGIN-SE-1)[A-Z0-9]+")),
+    ("age private identity", re.compile(rb"AGE-(?:SECRET-KEY-1|PLUGIN-[A-Z0-9-]+-1)[A-Z0-9]+", re.IGNORECASE)),
 )
 PRIVATE_DIRS = {".gently", ".claude", ".codex", ".gemini", ".local", ".aws", ".ssh", "agent-secrets", ".wrangler", "__pycache__", "node_modules", "target"}
 PRIVATE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal", ".sqlite", ".sqlite3", ".jsonl", ".pem", ".p12", ".pfx", ".key", ".log", ".pyc", ".pyo", ".age", ".enc", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".har", ".parquet", ".bak", ".backup")
@@ -55,8 +55,14 @@ def scan_literal(data, label):
         if pattern.search(data):
             raise CheckFailure(f"{label!r}: possible {rule}; matched value withheld")
     public_home = str(Path.home()).encode()
-    if len(public_home) > 3 and (public_home in data or public_home.replace(b"/", b"\\") in data):
-        raise CheckFailure(f"{label!r}: local home path; matched value withheld")
+    if len(public_home) > 3:
+        variants = (public_home, public_home.replace(b"/", b"\\"))
+        if sys.platform == "darwin":
+            lower_data = data.lower()
+            if any(v.lower() in lower_data for v in variants):
+                raise CheckFailure(f"{label!r}: local home path; matched value withheld")
+        elif any(v in data for v in variants):
+            raise CheckFailure(f"{label!r}: local home path; matched value withheld")
 
 
 def scan_structured(value, label):
@@ -77,6 +83,7 @@ def scan_structured(value, label):
                 raise CheckFailure(f"{label!r}: captured agent or telemetry data; values withheld")
             if keys & {"claudeAiOauth", "access_token", "refresh_token", "api_key", "apiKey", "password", "secret", "private_key"} or {"token", "tenant_id", "device_id"} <= keys and item.get("token") != "HOST_CREDENTIAL_FROM_PROVIDER":
                 raise CheckFailure(f"{label!r}: credential-shaped JSON; values withheld")
+            pending.extend(item.keys())
             pending.extend(item.values())
         elif isinstance(item, list):
             pending.extend(item)

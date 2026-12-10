@@ -36,9 +36,12 @@ impl Harness for ClaudeCode {
         // Claude ≥2.1.196 supplies a prompt UUID on every event during a turn.
         // Older payloads keep the applier's monotonic-counter fallback.
         let turn_id = str_field(raw, "prompt_id").filter(|id| !id.is_empty());
-        // On lifecycle hooks agent_id names the child being started/stopped.
-        // On ordinary hooks it identifies the subagent executing this event.
-        let agent_id = if matches!(event, "SubagentStart" | "SubagentStop") {
+        // On lifecycle hooks agent_id names the child being started/stopped or
+        // must not scope SessionStart/SessionEnd away from the session root.
+        let agent_id = if matches!(
+            event,
+            "SessionStart" | "SessionEnd" | "SubagentStart" | "SubagentStop"
+        ) {
             None
         } else {
             str_field(raw, "agent_id").filter(|id| !id.is_empty())
@@ -1118,5 +1121,10 @@ mod tests {
             [SpanOp::CloseTool { tool_name, attrs, .. }]
                 if tool_name == "unknown" && attrs.iter().any(|(k, _)| k == "gently.tool_input.bytes")
         ));
+
+        let end = ClaudeCode
+            .parse(&json!({"hook_event_name":"SessionEnd","session_id":"s","agent_id":"a1"}))
+            .unwrap();
+        assert_eq!(end.agent_id, None);
     }
 }

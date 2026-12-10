@@ -38,9 +38,10 @@ const STUBS: &str = r#"
 const MAX_JQ_PROGRAM_BYTES: usize = 8 * 1024;
 const MAX_JQ_NESTING_DEPTH: usize = 64;
 const MAX_CONSECUTIVE_UNARY_MINUS: usize = 32;
+const MAX_RIGHT_ASSOC_OPS: usize = 256;
 const MAX_JQ_OUTPUT_ITEMS: usize = 100_000;
 const MAX_JQ_OUTPUT_BYTES: usize = 8 * 1024 * 1024 + 1024;
-const MAX_JQ_WORKER_INPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JQ_WORKER_INPUT_BYTES: usize = 34 * 1024 * 1024;
 const JQ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_JQ: usize = 32;
 
@@ -140,6 +141,7 @@ fn check_nesting_depth(program: &str, max_depth: usize) -> Result<()> {
     let mut bracket_depth = 0usize;
     let mut keyword_depth = 0usize;
     let mut unary_minus_run = 0usize;
+    let mut right_assoc_ops = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -194,8 +196,9 @@ fn check_nesting_depth(program: &str, max_depth: usize) -> Result<()> {
             }
             continue;
         }
-        if b.is_ascii_whitespace() {
-            i += 1;
+        let ch = program[i..].chars().next().expect("valid UTF-8");
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
             continue;
         }
         if b == b'-' {
@@ -215,20 +218,28 @@ fn check_nesting_depth(program: &str, max_depth: usize) -> Result<()> {
             }
             let preceded_by_sigil = start > 0 && matches!(bytes[start - 1], b'.' | b'$' | b'@');
             let mut look = i;
-            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                look += 1;
+            while look < bytes.len() {
+                let next_ch = program[look..].chars().next().expect("valid UTF-8");
+                if !next_ch.is_whitespace() {
+                    break;
+                }
+                look += next_ch.len_utf8();
             }
             let followed_by_colon = look < bytes.len() && bytes[look] == b':';
-            if !preceded_by_sigil
-                && !followed_by_colon
-                && matches!(
+            if !preceded_by_sigil && !followed_by_colon {
+                if &bytes[start..i] == b"as" {
+                    right_assoc_ops += 1;
+                    if right_assoc_ops > MAX_RIGHT_ASSOC_OPS {
+                        anyhow::bail!("jq filter nesting exceeds limit");
+                    }
+                } else if matches!(
                     &bytes[start..i],
                     b"try" | b"if" | b"def" | b"label" | b"reduce" | b"foreach"
-                )
-            {
-                keyword_depth += 1;
-                if keyword_depth > max_depth {
-                    anyhow::bail!("jq filter nesting exceeds limit");
+                ) {
+                    keyword_depth += 1;
+                    if keyword_depth > max_depth {
+                        anyhow::bail!("jq filter nesting exceeds limit");
+                    }
                 }
             }
             continue;
@@ -260,11 +271,33 @@ fn check_nesting_depth(program: &str, max_depth: usize) -> Result<()> {
                 if matches!(stack.last(), Some(Mode::Code(expected)) if *expected == b) {
                     stack.pop();
                     bracket_depth = bracket_depth.saturating_sub(1);
+                } else {
+                    anyhow::bail!("jq filter has mismatched delimiter");
+                }
+            }
+            b'|' => {
+                right_assoc_ops += 1;
+                if right_assoc_ops > MAX_RIGHT_ASSOC_OPS {
+                    anyhow::bail!("jq filter nesting exceeds limit");
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    i += 2;
+                    continue;
+                }
+            }
+            b'=' => {
+                let comparison = (i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
+                    || bytes.get(i + 1) == Some(&b'=');
+                if !comparison {
+                    right_assoc_ops += 1;
+                    if right_assoc_ops > MAX_RIGHT_ASSOC_OPS {
+                        anyhow::bail!("jq filter nesting exceeds limit");
+                    }
                 }
             }
             _ => {}
         }
-        i += 1;
+        i += ch.len_utf8();
     }
     Ok(())
 }
@@ -411,8 +444,14 @@ fn apply_via_worker_exe(
     frame.extend_from_slice(prog_bytes);
     {
         let mut writer = BoundedWriter::new(MAX_JQ_WORKER_INPUT_BYTES.saturating_sub(frame.len()));
-        serde_json::to_writer(&mut writer, &payload_guard.0)
-            .context("encoding MCP payload for jq worker")?;
+        if let Err(err) = serde_json::to_writer(&mut writer, &payload_guard.0) {
+            if err.is_io() {
+                anyhow::bail!(
+                    "payload exceeds jq worker input limit ({MAX_JQ_WORKER_INPUT_BYTES} bytes)"
+                );
+            }
+            return Err(err).context("encoding MCP payload for jq worker");
+        }
         frame.extend_from_slice(&writer.buf);
     }
     crate::local_raw::zeroize_json_value(&mut payload_guard.0);
@@ -729,6 +768,23 @@ mod tests {
         assert!(apply(json!(1), Some(&unary_bomb)).is_err());
         let keyword_bomb = format!("{}.", "try ".repeat(80));
         assert!(apply(json!(1), Some(&keyword_bomb)).is_err());
+        // Mismatched delimiter before string interpolation must fail closed, not desync.
+        let interp_mismatch = format!("\"\\([)\"{}.{}", "(".repeat(80), ")".repeat(80));
+        assert!(apply(json!(1), Some(&interp_mismatch)).is_err());
+        // Unicode whitespace between unary minuses must not reset unary_minus_run.
+        let unicode_unary = format!("{}1", "-\u{00a0}".repeat(80));
+        assert!(apply(json!(1), Some(&unicode_unary)).is_err());
+        // Right-associative operator chains (`|`, `as`, `=`) are bounded.
+        let pipe_chain = format!(".{}", "|.".repeat(300));
+        assert!(apply(json!(1), Some(&pipe_chain)).is_err());
+        let as_chain = format!("{} .", ". as $x | ".repeat(300));
+        assert!(apply(json!(1), Some(&as_chain)).is_err());
+        // Valid >16 MiB (20 MiB) payload succeeds through the subprocess worker input limit.
+        let large_text = "x".repeat(20 * 1024 * 1024);
+        assert_eq!(
+            apply(json!({"big": large_text}), Some("keys")).unwrap(),
+            json!(["big"])
+        );
         // Legitimate object keys / field names matching keywords remain allowed.
         assert_eq!(apply(json!({"try": 1}), Some(".try")).unwrap(), json!(1));
         // Yielding generator stops at timeout or item limit cleanly.

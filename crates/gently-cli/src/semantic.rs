@@ -2486,9 +2486,18 @@ fn match_to_json(item: &ScoredCandidate, include_snippet: bool) -> Value {
 
 fn row_has_hydrated_embed_field(row: &SpanRow) -> bool {
     let attrs = decode_otlp_kv(row.attrs_json.as_deref());
-    SEMANTIC_EMBED_FIELDS
-        .iter()
-        .any(|field| attrs.get(*field).and_then(Value::as_str).is_some())
+    let mut any_hydrated = false;
+    for field in SEMANTIC_EMBED_FIELDS {
+        let has_ref = attrs.contains_key(&format!("{field}.raw_ref"));
+        let hydrated = attrs.get(*field).and_then(Value::as_str).is_some();
+        if has_ref && !hydrated {
+            return false;
+        }
+        if hydrated {
+            any_hydrated = true;
+        }
+    }
+    any_hydrated
 }
 
 /// Option A + Option B semantic search over decrypted canonical turns, errors, and shards.
@@ -3690,6 +3699,7 @@ pub async fn index_semantic(
             // and estimated phase-1 SE stanza request bytes (<= MAX_BULK_SESSION_REQUEST_BYTES).
             let batch_start = cursor;
             let mut batch_end = cursor;
+            let mut skip_oversized = false;
             let mut ref_to_slot: HashMap<String, Option<(usize, [u8; 32], bool)>> = HashMap::new();
             let mut stanzas_list: Vec<gently_raw::BulkStanzas> = Vec::new();
             let mut batch_se_bytes = 0usize;
@@ -3767,6 +3777,7 @@ pub async fn index_semantic(
                     }
                     skipped_oversized += 1;
                     batch_end += 1;
+                    skip_oversized = true;
                     break;
                 }
                 if batch_end > batch_start
@@ -3791,6 +3802,10 @@ pub async fn index_semantic(
                 batch_end += 1;
             }
 
+            if skip_oversized {
+                cursor = batch_end;
+                continue;
+            }
             if batch_end == batch_start {
                 continue;
             }
@@ -4210,13 +4225,27 @@ pub async fn index_semantic(
         let update_scope = |scope_name: &str| -> Result<Option<SemanticWatermark>> {
             match (next_bounds, shard_docs > 0) {
                 (Some((oldest, last)), true) => {
+                    let (merged_oldest, merged_last) = if !req.rebuild && compacted_inline {
+                        if let Some(existing) =
+                            store.semantic_watermark_get(tenant, &model_id, dim, scope_name)?
+                        {
+                            (
+                                existing.oldest_indexed_start_unix_nano.min(oldest),
+                                existing.last_indexed_start_unix_nano.max(last),
+                            )
+                        } else {
+                            (oldest, last)
+                        }
+                    } else {
+                        (oldest, last)
+                    };
                     let wm = SemanticWatermark {
                         tenant_id: tenant.to_string(),
                         model_id: model_id.clone(),
                         dim,
                         scope: scope_name.to_string(),
-                        oldest_indexed_start_unix_nano: oldest,
-                        last_indexed_start_unix_nano: last,
+                        oldest_indexed_start_unix_nano: merged_oldest,
+                        last_indexed_start_unix_nano: merged_last,
                         indexed_docs: shard_docs,
                         updated_unix_nano: now_ns,
                     };
@@ -5534,5 +5563,115 @@ mod tests {
             wm_can_after.last_indexed_start_unix_nano,
             5_000_000_000_000_000_000
         );
+    }
+
+    #[test]
+    fn row_has_hydrated_embed_field_rejects_partial_missing_raw() {
+        let partial = SpanRow {
+            span_id: "sp-partial".into(),
+            trace_id: "tr-partial".into(),
+            parent_span_id: None,
+            name: "turn:1".into(),
+            kind: 1,
+            start_unix_nano: "1".into(),
+            end_unix_nano: Some("2".into()),
+            status: 1,
+            session_id: Some("s1".into()),
+            harness: Some("claude-code".into()),
+            tool_name: None,
+            tool_use_id: None,
+            turn_id: Some("t1".into()),
+            effective_start_unix_nano: None,
+            effective_end_unix_nano: None,
+            attrs_json: Some(
+                json!([
+                    {"key": "gently.prompt.raw_ref", "value": {"stringValue": "ref-p"}},
+                    {"key": "gently.prompt", "value": {"stringValue": "hello"}},
+                    {"key": "gently.assistant.raw_ref", "value": {"stringValue": "ref-a"}}
+                ])
+                .to_string(),
+            ),
+            resource_json: None,
+        };
+        assert!(!row_has_hydrated_embed_field(&partial));
+
+        let complete = SpanRow {
+            attrs_json: Some(
+                json!([
+                    {"key": "gently.prompt.raw_ref", "value": {"stringValue": "ref-p"}},
+                    {"key": "gently.prompt", "value": {"stringValue": "hello"}},
+                    {"key": "gently.assistant.raw_ref", "value": {"stringValue": "ref-a"}},
+                    {"key": "gently.assistant", "value": {"stringValue": "world"}}
+                ])
+                .to_string(),
+            ),
+            ..partial
+        };
+        assert!(row_has_hydrated_embed_field(&complete));
+    }
+
+    #[test]
+    fn inline_compaction_on_scope_all_preserves_wider_canonical_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let tenant = "personal";
+        let model = "qwen3-embed-0.6b";
+        let dim = 4u32;
+
+        // Canonical covers Day 1..10; All covers Day 5..10.
+        store
+            .semantic_watermark_set(&SemanticWatermark {
+                tenant_id: tenant.into(),
+                model_id: model.into(),
+                dim,
+                scope: "canonical".into(),
+                oldest_indexed_start_unix_nano: 1_000,
+                last_indexed_start_unix_nano: 10_000,
+                indexed_docs: 10,
+                updated_unix_nano: 100,
+            })
+            .unwrap();
+        store
+            .semantic_watermark_set(&SemanticWatermark {
+                tenant_id: tenant.into(),
+                model_id: model.into(),
+                dim,
+                scope: "all".into(),
+                oldest_indexed_start_unix_nano: 5_000,
+                last_indexed_start_unix_nano: 10_000,
+                indexed_docs: 6,
+                updated_unix_nano: 100,
+            })
+            .unwrap();
+
+        // Simulate inline compaction merge logic for !rebuild && compacted_inline:
+        let candidate = (5_000i64, 12_000i64);
+        for scope_name in ["all", "canonical"] {
+            let existing = store
+                .semantic_watermark_get(tenant, model, dim, scope_name)
+                .unwrap()
+                .unwrap();
+            let wm = SemanticWatermark {
+                tenant_id: tenant.into(),
+                model_id: model.into(),
+                dim,
+                scope: scope_name.into(),
+                oldest_indexed_start_unix_nano: existing
+                    .oldest_indexed_start_unix_nano
+                    .min(candidate.0),
+                last_indexed_start_unix_nano: existing
+                    .last_indexed_start_unix_nano
+                    .max(candidate.1),
+                indexed_docs: 12,
+                updated_unix_nano: 200,
+            };
+            store.semantic_watermark_set(&wm).unwrap();
+        }
+        let can = store
+            .semantic_watermark_get(tenant, model, dim, "canonical")
+            .unwrap()
+            .unwrap();
+        assert_eq!(can.oldest_indexed_start_unix_nano, 1_000);
+        assert_eq!(can.last_indexed_start_unix_nano, 12_000);
     }
 }

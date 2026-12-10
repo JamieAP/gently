@@ -156,7 +156,7 @@ pub(crate) fn unwrap_file_keys(
     files: &[Vec<Stanza>],
     timeout: Duration,
 ) -> Result<Vec<UnwrappedKey>> {
-    let mut exact_capacity = 8usize; // "-> done\n\n"
+    let mut exact_capacity = b"-> done\n\n".len(); // 9 bytes
     for identity in &plugin.identities {
         // "-> add-identity " + identity + "\n\n"
         exact_capacity = exact_capacity.saturating_add(18 + identity.len());
@@ -184,14 +184,8 @@ pub(crate) fn unwrap_file_keys(
             {
                 return Err(Error::Oversized("secure enclave ciphertext stanza"));
             }
-            let b64_len = stanza.body.len().div_ceil(3) * 4;
-            let body_lines_bytes = b64_len
-                + (b64_len / COLUMNS)
-                + if b64_len.is_multiple_of(COLUMNS) {
-                    2
-                } else {
-                    1
-                };
+            let b64_len = (stanza.body.len() * 4).div_ceil(3);
+            let body_lines_bytes = b64_len + (b64_len / COLUMNS) + 1;
             // "-> recipient-stanza " (20) + index + " " + tag + space-prefixed args + "\n" + body
             let stanza_len = 22usize
                 .saturating_add(idx_len)
@@ -524,5 +518,36 @@ mod tests {
         let too_long = format!("{}\n", "B".repeat(MAX_PLUGIN_LINE_BYTES + 1));
         let mut long_reader = ZeroizingLineReader::new(too_long.as_bytes());
         assert!(long_reader.read_line().is_err());
+    }
+
+    #[test]
+    fn unwrap_request_preallocation_never_reallocates_across_body_lengths() {
+        let identity = "synthetic-se-identity-00000000000000000000000000000000000000000";
+        for body_len in 0..=128 {
+            let stanza = Stanza {
+                tag: "piv-p256".to_string(),
+                args: vec!["tag1".to_string(), "tag2".to_string()],
+                body: vec![0x42u8; body_len],
+            };
+            let b64_len = (stanza.body.len() * 4).div_ceil(3);
+            let body_lines_bytes = b64_len + (b64_len / COLUMNS) + 1;
+            let arg_bytes: usize = stanza.args.iter().map(String::len).sum();
+            let exact_capacity = b"-> done\n\n".len()
+                + (18 + identity.len())
+                + (22 + 1 + stanza.tag.len() + stanza.args.len() + arg_bytes + body_lines_bytes);
+            let mut request = Zeroizing::new(Vec::with_capacity(exact_capacity));
+            let initial_ptr = request.as_ptr();
+            write_stanza(&mut request, "add-identity", &[identity], &[]);
+            let mut args = vec!["0".to_string(), stanza.tag.clone()];
+            args.extend(stanza.args.iter().cloned());
+            write_stanza(&mut request, "recipient-stanza", &args, &stanza.body);
+            write_stanza(&mut request, "done", &[] as &[&str], &[]);
+            assert_eq!(request.len(), exact_capacity, "body_len={body_len}");
+            assert_eq!(
+                request.as_ptr(),
+                initial_ptr,
+                "reallocated at body_len={body_len}"
+            );
+        }
     }
 }

@@ -105,6 +105,8 @@ enum ToolFailure {
     FilterCompile,
     #[error("Local jq filter failed at runtime; check field types and null handling.")]
     FilterRuntime,
+    #[error("Tool payload exceeds the local jq worker input size limit; use a narrower query or get_trace_page.")]
+    FilterInputTooLarge,
     #[error(
         "tool result is {0} bytes, over the {limit}-byte limit; \
          select fields with jq (for example map({{span_id, name, tool_name, status}})) \
@@ -589,6 +591,8 @@ fn classify_jq_error(err: anyhow::Error) -> anyhow::Error {
         err.context(ToolFailure::FilterCompile)
     } else if msg.contains("jq execution failed") {
         err.context(ToolFailure::FilterRuntime)
+    } else if msg.contains("exceeds jq worker input limit") {
+        err.context(ToolFailure::FilterInputTooLarge)
     } else {
         err.context(ToolFailure::Filter)
     }

@@ -244,26 +244,34 @@ fn rejects_duplicate_raw_refs_counts_orphan_chunks_as_failed_and_redacts_json_er
     assert_eq!(orphan_json["values"].as_array().unwrap().len(), 0);
     assert_eq!(orphan_json["failed"], 1);
 
-    // 4. Forged chunk manifest referencing a legitimate event must not suppress that event.
-    let legit_event = seal(
+    // 4. Forged chunk manifest referencing a real chunked event's chunk (with a smaller raw_ref) must not suppress the real event.
+    let legit_text = "legitimate chunked prompt ".repeat(10_000);
+    let mut legit_ctx = context("tenant-a", "UserPromptSubmit");
+    legit_ctx.raw_ref = format!("f{}", &legit_ctx.raw_ref[1..]);
+    let legit_parts = seal_chunked(
         &verified,
-        context("tenant-a", "UserPromptSubmit"),
-        BTreeMap::from([(
-            "gently.prompt".to_owned(),
-            "legit prompt survives".to_owned(),
-        )]),
+        legit_ctx.clone(),
+        BTreeMap::from([("gently.prompt".to_owned(), legit_text.clone())]),
         BTreeMap::new(),
     )
     .unwrap();
+    let legit_chunk_ref = legit_parts[0].context.raw_ref.clone();
     let manifest_body = serde_json::json!({
         "version": 1,
-        "total_bytes": 100,
-        "chunks": [{"raw_ref": legit_event.context.raw_ref, "bytes": 100, "sha256": "0".repeat(64)}],
-        "fields": ["gently.prompt"]
+        "total_bytes": 131072,
+        "checksum": "1".repeat(64),
+        "chunks": [{
+            "index": 0,
+            "raw_ref": legit_chunk_ref,
+            "bytes": 131072,
+            "checksum": "0".repeat(64)
+        }],
     });
+    let mut forged_ctx = context("tenant-a", "UserPromptSubmit");
+    forged_ctx.raw_ref = format!("0{}", &forged_ctx.raw_ref[1..]);
     let forged_manifest = seal(
         &verified,
-        context("tenant-a", "UserPromptSubmit"),
+        forged_ctx,
         BTreeMap::from([(
             "gently.chunk_manifest".to_owned(),
             manifest_body.to_string(),
@@ -271,11 +279,13 @@ fn rejects_duplicate_raw_refs_counts_orphan_chunks_as_failed_and_redacts_json_er
         BTreeMap::new(),
     )
     .unwrap();
+    let mut objects = vec![forged_manifest];
+    objects.extend(legit_parts);
     let forged_req = json!({
         "encrypted_identity": enrollment.encrypted_identity,
         "manifest": enrollment.manifest,
         "trust": enrollment.trust,
-        "objects": [forged_manifest, legit_event.clone()],
+        "objects": objects,
     });
     let forged_out = Command::cargo_bin("gently")
         .unwrap()
@@ -289,6 +299,6 @@ fn rejects_duplicate_raw_refs_counts_orphan_chunks_as_failed_and_redacts_json_er
     assert_eq!(forged_json["failed"], 1);
     let vals = forged_json["values"].as_array().unwrap();
     assert_eq!(vals.len(), 1);
-    assert_eq!(vals[0]["raw_ref"], legit_event.context.raw_ref);
-    assert_eq!(vals[0]["fields"]["gently.prompt"], "legit prompt survives");
+    assert_eq!(vals[0]["raw_ref"], legit_ctx.raw_ref);
+    assert_eq!(vals[0]["fields"]["gently.prompt"], legit_text);
 }

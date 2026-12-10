@@ -495,8 +495,18 @@ class LauncherTests(unittest.TestCase):
                 self.assertFalse(sup._pid_is_collector_supervisor(12345))
             with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 other.py /repo/scripts/collector-supervise.py\n")):
                 self.assertFalse(sup._pid_is_collector_supervisor(12345))
+            with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 -um unittest /repo/scripts/collector-supervise.py\n")):
+                self.assertFalse(sup._pid_is_collector_supervisor(12345))
+            with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 -uc collector-supervise.py\n")):
+                self.assertFalse(sup._pid_is_collector_supervisor(12345))
+            with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 /usr/local/bin/pytest /repo/scripts/collector-supervise.py\n")):
+                self.assertFalse(sup._pid_is_collector_supervisor(12345))
             with mock.patch.object(sup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=f"{euid} /usr/bin/python3 -u /tmp/repo with spaces/scripts/collector-supervise.py node\n")):
                 self.assertTrue(sup._pid_is_collector_supervisor(12345))
+
+        self.assertTrue(sup._argv_is_python_script(["/Users/a b/python3", "-uW", "ignore", "/repo with spaces/collector-supervise.py"], "collector-supervise.py"))
+        self.assertFalse(sup._argv_is_python_script(["/usr/bin/python3", "-um", "unittest", "/repo/collector-supervise.py"], "collector-supervise.py"))
+        self.assertFalse(sup._argv_is_python_script(["/usr/bin/python3", "-mhttp.server", "/repo/collector-supervise.py"], "collector-supervise.py"))
 
 
 if __name__ == "__main__":

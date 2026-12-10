@@ -41,7 +41,11 @@ fn sanitize_with_newlines(input: &str, preserve_newlines: bool) -> String {
                 i = next_i;
             }
             '\r' => {
-                if !preserve_newlines {
+                if preserve_newlines {
+                    if bytes.get(next_i) != Some(&b'\n') {
+                        out.push('\n');
+                    }
+                } else {
                     out.push(' ');
                 }
                 i = next_i;
@@ -117,8 +121,14 @@ fn consume_string_sequence(input: &str, mut idx: usize, allow_bel: bool) -> usiz
         if bytes[idx] == 0x07 && allow_bel {
             return idx + 1;
         }
-        if bytes[idx] == 0x1b && idx + 1 < bytes.len() && bytes[idx + 1] == b'\\' {
-            return idx + 2;
+        if bytes[idx] == 0x18 || bytes[idx] == 0x1a {
+            return idx + 1;
+        }
+        if bytes[idx] == 0x1b {
+            if idx + 1 < bytes.len() && bytes[idx + 1] == b'\\' {
+                return idx + 2;
+            }
+            return idx;
         }
         let ch = input[idx..].chars().next().expect("valid UTF-8 boundary");
         idx += ch.len_utf8();
@@ -191,6 +201,16 @@ mod tests {
         assert_eq!(
             sanitize_multiline_text("line1\r\n\t\x1b[31mline2\x1b[0m\u{202e}\n"),
             "line1\n\tline2\n"
+        );
+        assert_eq!(
+            sanitize_multiline_text("error\rretry\r\ndone"),
+            "error\nretry\ndone"
+        );
+        assert_eq!(sanitize_terminal_text("\x1b]0;title\x18visible"), "visible");
+        assert_eq!(sanitize_terminal_text("\x1b]0;title\x1aok"), "ok");
+        assert_eq!(
+            sanitize_terminal_text("\x1b]0;title\x1b[31mvisible"),
+            "visible"
         );
     }
 }

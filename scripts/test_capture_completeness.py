@@ -251,6 +251,19 @@ class CaptureCompletenessTests(unittest.TestCase):
                     mod.open_read_only(empty)
             self.assertEqual(closed, [True])
 
+        # Empty-string end_unix_nano is classified as zero_width / open.
+        sp = mod.Span(("claude-code", "Bash", 3, 1, "1700000000000000000", "", "Bash", "t1", "[]", "[]"))
+        self.assertTrue(sp.zero_width)
+
+        # Out-of-int64 date range exits 2 cleanly without OverflowError traceback.
+        bad_date = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.db), "--until", "2300-01-01"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(bad_date.returncode, 2)
+        self.assertIn("bounds", bad_date.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

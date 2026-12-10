@@ -604,6 +604,16 @@ pub fn assemble_chunked(
     manifest_payload: &RawPayload,
     chunks: &[RawPayload],
 ) -> Result<RawPayload> {
+    let refs: Vec<&RawPayload> = chunks.iter().collect();
+    assemble_chunked_refs(manifest_payload, &refs)
+}
+
+/// Borrowed variant of [`assemble_chunked`] so callers can verify chunks and
+/// manifest checksums before moving or removing chunks from an untrusted map.
+pub fn assemble_chunked_refs(
+    manifest_payload: &RawPayload,
+    chunks: &[&RawPayload],
+) -> Result<RawPayload> {
     if manifest_payload.fields.len() != 1 {
         return Err(Error::Invalid("raw chunk manifest has unexpected fields"));
     }
@@ -613,7 +623,7 @@ pub fn assemble_chunked(
         return Err(Error::Invalid("raw chunk set is incomplete"));
     }
     let mut output = Zeroizing::new(Vec::with_capacity(manifest.total_bytes));
-    for (descriptor, payload) in manifest.chunks.iter().zip(chunks) {
+    for (descriptor, &payload) in manifest.chunks.iter().zip(chunks) {
         if payload.fields.len() != 1
             || payload.context.tenant_id != manifest_payload.context.tenant_id
             || payload.context.device_id != manifest_payload.context.device_id
@@ -1161,22 +1171,57 @@ fn decrypt_with<'a>(
     read_authenticated_plaintext(reader, max_bytes, bytes.len())
 }
 
+fn read_bounded_zeroizing(
+    mut reader: impl Read,
+    max_bytes: usize,
+    capacity_hint: usize,
+    oversized_err: Error,
+    io_error_mapper: impl FnOnce(std::io::Error) -> Error,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let cap = capacity_hint.max(1).min(max_bytes.saturating_add(1));
+    let mut output = Zeroizing::new(Vec::with_capacity(cap));
+    let mut buf = Zeroizing::new([0u8; 8192]);
+    loop {
+        let max_read = max_bytes
+            .saturating_add(1)
+            .saturating_sub(output.len())
+            .min(buf.len());
+        if max_read == 0 {
+            return Err(oversized_err);
+        }
+        match reader.read(&mut buf[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if output.len().saturating_add(n) > output.capacity() {
+                    let next_cap = max_bytes.saturating_add(1);
+                    let mut grown = Zeroizing::new(Vec::with_capacity(next_cap));
+                    grown.extend_from_slice(&output);
+                    output = grown;
+                }
+                output.extend_from_slice(&buf[..n]);
+                if output.len() > max_bytes {
+                    return Err(oversized_err);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(io_error_mapper(err)),
+        }
+    }
+    Ok(output)
+}
+
 fn read_authenticated_plaintext(
     reader: impl Read,
     max_bytes: usize,
     capacity_hint: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let mut output = Zeroizing::new(Vec::with_capacity(
-        capacity_hint.min(max_bytes.saturating_add(1)),
-    ));
-    reader
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut output)
-        .map_err(|_| Error::Crypto("ciphertext authentication failed"))?;
-    if output.len() > max_bytes {
-        return Err(Error::Oversized("decrypted data"));
-    }
-    Ok(output)
+    read_bounded_zeroizing(
+        reader,
+        max_bytes,
+        capacity_hint,
+        Error::Oversized("decrypted data"),
+        |_| Error::Crypto("ciphertext authentication failed"),
+    )
 }
 
 /// Explicit reader-only operation. Software identities require a private
@@ -1292,10 +1337,13 @@ fn load_identities_with_callbacks<C: age::Callbacks>(
     path: &Path,
     callbacks: C,
 ) -> Result<ReaderIdentities> {
-    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_IDENTITY_BYTES + 1));
-    open_regular_identity_file(path)?
-        .take(MAX_IDENTITY_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = read_bounded_zeroizing(
+        open_regular_identity_file(path)?,
+        MAX_IDENTITY_BYTES,
+        MAX_IDENTITY_BYTES + 1,
+        Error::Oversized("reader identity"),
+        Error::Io,
+    )?;
     load_identities_bytes(bytes, callbacks, path.to_str())
 }
 
@@ -1303,10 +1351,13 @@ fn load_identities_from_reader_with_callbacks<C: age::Callbacks>(
     reader: impl Read,
     callbacks: C,
 ) -> Result<ReaderIdentities> {
-    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_IDENTITY_BYTES + 1));
-    reader
-        .take(MAX_IDENTITY_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = read_bounded_zeroizing(
+        reader,
+        MAX_IDENTITY_BYTES,
+        MAX_IDENTITY_BYTES + 1,
+        Error::Oversized("reader identity"),
+        Error::Io,
+    )?;
     load_identities_bytes(bytes, callbacks, None)
 }
 

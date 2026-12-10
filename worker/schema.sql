@@ -24,6 +24,22 @@ CREATE TABLE IF NOT EXISTS spans (
 DROP INDEX IF EXISTS idx_spans_trace;
 DROP INDEX IF EXISTS idx_spans_session;
 DROP INDEX IF EXISTS idx_spans_tool;
+-- Expression indexes matching `nanoKey("start_unix_nano")` in worker/src/d1.ts
+-- so time-ordered scans and `since`/`until` range seeks use index seeks rather than temp B-trees.
+CREATE INDEX IF NOT EXISTS idx_spans_start_key ON spans(tenant_id,
+  (CASE WHEN substr(start_unix_nano, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(start_unix_nano)) || ':' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(start_unix_nano,'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q') ELSE '1:' || printf('%09d', length(start_unix_nano)) || ':' || start_unix_nano END));
+CREATE INDEX IF NOT EXISTS idx_spans_session_start_key ON spans(tenant_id, session_id,
+  (CASE WHEN substr(start_unix_nano, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(start_unix_nano)) || ':' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(start_unix_nano,'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q') ELSE '1:' || printf('%09d', length(start_unix_nano)) || ':' || start_unix_nano END));
+CREATE INDEX IF NOT EXISTS idx_spans_harness_start_key ON spans(tenant_id, harness,
+  (CASE WHEN substr(start_unix_nano, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(start_unix_nano)) || ':' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(start_unix_nano,'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q') ELSE '1:' || printf('%09d', length(start_unix_nano)) || ':' || start_unix_nano END));
+CREATE INDEX IF NOT EXISTS idx_spans_tool_start_key ON spans(tenant_id, tool_name,
+  (CASE WHEN substr(start_unix_nano, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(start_unix_nano)) || ':' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(start_unix_nano,'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q') ELSE '1:' || printf('%09d', length(start_unix_nano)) || ':' || start_unix_nano END));
+CREATE INDEX IF NOT EXISTS idx_spans_name_start_key ON spans(tenant_id, name,
+  (CASE WHEN substr(start_unix_nano, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(start_unix_nano)) || ':' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(start_unix_nano,'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q') ELSE '1:' || printf('%09d', length(start_unix_nano)) || ':' || start_unix_nano END));
+CREATE INDEX IF NOT EXISTS idx_spans_status_start_key ON spans(tenant_id, status,
+  (CASE WHEN substr(start_unix_nano, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(start_unix_nano)) || ':' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(start_unix_nano,'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q') ELSE '1:' || printf('%09d', length(start_unix_nano)) || ':' || start_unix_nano END));
+CREATE INDEX IF NOT EXISTS idx_spans_kind_start_key ON spans(tenant_id, kind,
+  (CASE WHEN substr(start_unix_nano, 1, 1) = '-' THEN '0:' || printf('%09d', 999999999 - length(start_unix_nano)) || ':' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(start_unix_nano,'0','z'),'1','y'),'2','x'),'3','w'),'4','v'),'5','u'),'6','t'),'7','s'),'8','r'),'9','q') ELSE '1:' || printf('%09d', length(start_unix_nano)) || ':' || start_unix_nano END));
 CREATE INDEX IF NOT EXISTS idx_spans_start ON spans(tenant_id, start_unix_nano);
 CREATE INDEX IF NOT EXISTS idx_spans_trace_start ON spans(tenant_id, trace_id, start_unix_nano);
 CREATE INDEX IF NOT EXISTS idx_spans_session_start ON spans(tenant_id, session_id, start_unix_nano);

@@ -584,11 +584,12 @@ enum UsageCommand {
 }
 
 fn main() {
-    // Query output is routinely piped into `head` or `jq`; a closed pipe should
-    // end the command quietly, not panic in `println!`.
+    // Keep SIGPIPE ignored while parsing or running daemons/subprocesses (such as
+    // `gently mcp` -> `__internal-jq-worker` or `QueryBroker`) so closed pipes/sockets
+    // return EPIPE/BrokenPipe cleanly without bypassing `Zeroize` destructors.
     #[cfg(unix)]
     unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     if std::env::args_os().len() == 2
         && std::env::args_os()
@@ -610,6 +611,31 @@ fn main() {
     if let Command::Hook { harness } = cli.command {
         cmd_hook::run(harness);
         return;
+    }
+
+    // Restore SIG_DFL only for short-lived query/display commands that stream to
+    // pipes (`gently spans | head`), never for daemons, capture, raw, semantic, or mcp.
+    #[cfg(unix)]
+    if matches!(
+        &cli.command,
+        Command::Traces { .. }
+            | Command::Turns { .. }
+            | Command::Trace { .. }
+            | Command::Waterfall
+            | Command::Spans { .. }
+            | Command::Search {
+                semantic: false,
+                ..
+            }
+            | Command::Status { .. }
+            | Command::Config { .. }
+            | Command::Stats { .. }
+            | Command::Usage { command: None, .. }
+            | Command::Whoami { .. }
+    ) {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
 
     if let Err(e) = dispatch(cli.command) {

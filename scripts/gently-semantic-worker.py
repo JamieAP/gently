@@ -212,7 +212,7 @@ class SemanticService:
                         file=sys.stderr,
                         flush=True,
                     )
-                    return {"ok": False, "error": f"health check failed: {exc}"}
+                    return {"ok": False, "error": f"health check failed ({exc.__class__.__name__})"}
             finally:
                 self._op_lock.release()
         else:
@@ -363,13 +363,25 @@ def _safe_error(err: Exception) -> str:
 
 
 def ensure_owner_dir(directory: Path) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
-    meta = directory.lstat()
-    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+    if directory.is_symlink():
         raise RuntimeError(f"Socket parent must be a real directory: {directory}")
-    if meta.st_uid != os.geteuid():
-        raise RuntimeError(f"Socket parent must be owned by current user: {directory}")
-    os.chmod(directory, 0o700)
+    directory.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    for attr in ("O_DIRECTORY", "O_NOFOLLOW"):
+        flags |= getattr(os, attr, 0)
+    try:
+        dfd = os.open(directory, flags)
+    except OSError:
+        raise RuntimeError(f"Socket parent must be a real directory: {directory}") from None
+    try:
+        meta = os.fstat(dfd)
+        if not stat.S_ISDIR(meta.st_mode):
+            raise RuntimeError(f"Socket parent must be a real directory: {directory}")
+        if meta.st_uid != os.geteuid():
+            raise RuntimeError(f"Socket parent must be owned by current user: {directory}")
+        os.fchmod(dfd, 0o700)
+    finally:
+        os.close(dfd)
 
 
 def refuse_unsafe_socket_path(socket_path: Path) -> None:
@@ -386,6 +398,75 @@ def refuse_unsafe_socket_path(socket_path: Path) -> None:
     socket_path.unlink()
 
 
+def _argv_is_python_script(args: list[str], script_name: str) -> bool:
+    if not args or not Path(args[0]).name.lower().startswith("python"):
+        return False
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in ("-c", "-m"):
+            return False
+        if arg == "--check-hash-based-pycs":
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            consume_next = False
+            for idx, ch in enumerate(arg[1:]):
+                if ch in ("c", "m"):
+                    return False
+                if ch in ("W", "X"):
+                    if idx + 1 == len(arg) - 1:
+                        consume_next = True
+                    break
+            i += 2 if consume_next else 1
+            continue
+        return Path(arg).name == script_name
+    return i < len(args) and Path(args[i]).name == script_name
+
+
+def _darwin_proc_args(pid: int) -> list[str] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc_path = ctypes.util.find_library("c")
+        if not libc_path:
+            return None
+        libc = ctypes.CDLL(libc_path, use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN=1, KERN_PROCARGS2=49
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[:size.value]
+        argc = struct.unpack("<i", raw[:4])[0]
+        if argc <= 0 or argc > 4096:
+            return None
+        end = raw.find(b"\0", 4)
+        if end < 0:
+            return None
+        pos = end
+        while pos < len(raw) and raw[pos] == 0:
+            pos += 1
+        args: list[str] = []
+        for _ in range(argc):
+            nxt = raw.find(b"\0", pos)
+            if nxt < 0:
+                break
+            args.append(raw[pos:nxt].decode("utf-8", errors="ignore"))
+            pos = nxt + 1
+        return args or None
+    except Exception:
+        return None
+
+
 def _pid_is_semantic_worker(pid: int) -> bool:
     euid = os.geteuid()
     proc_status = Path(f"/proc/{pid}/status")
@@ -396,29 +477,12 @@ def _pid_is_semantic_worker(pid: int) -> bool:
             for line in proc_status.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if line.startswith("Uid:"):
                     parts = line.split()[1:]
-                    uid_match = bool(parts) and int(parts[0]) == euid
+                    uid_match = len(parts) >= 2 and int(parts[1]) == euid
                     break
             if not uid_match:
                 return False
             args = [part for part in proc_cmdline.read_bytes().decode("utf-8", errors="ignore").split("\0") if part]
-            if not args or not Path(args[0]).name.lower().startswith("python"):
-                return False
-            i = 1
-            while i < len(args):
-                arg = args[i]
-                if arg == "--":
-                    i += 1
-                    break
-                if arg in ("-W", "-X", "--check-hash-based-pycs"):
-                    i += 2
-                    continue
-                if arg in ("-c", "-m"):
-                    return False
-                if arg.startswith("-"):
-                    i += 1
-                    continue
-                return Path(arg).name == "gently-semantic-worker.py"
-            return i < len(args) and Path(args[i]).name == "gently-semantic-worker.py"
+            return _argv_is_python_script(args, "gently-semantic-worker.py")
         except (OSError, ValueError):
             return False
     try:
@@ -437,6 +501,9 @@ def _pid_is_semantic_worker(pid: int) -> bool:
         parts = stripped.split(None, 1)
         if len(parts) != 2 or int(parts[0]) != euid:
             return False
+        darwin_args = _darwin_proc_args(pid)
+        if darwin_args is not None:
+            return _argv_is_python_script(darwin_args, "gently-semantic-worker.py")
         cmd = parts[1]
         exe_match = re.match(r"^(?:[^\s]*[/\\])?python[^\s]*\s+(.*)$", cmd, re.IGNORECASE)
         if not exe_match:
@@ -449,20 +516,39 @@ def _pid_is_semantic_worker(pid: int) -> bool:
             if tok == "--":
                 rest = tail
                 break
-            if tok in ("-c", "-m") or tok.startswith(("-c", "-m")):
-                return False
-            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            if tok == "--check-hash-based-pycs":
                 rest_tokens = rest.split(None, 2)
                 if len(rest_tokens) < 3:
                     return False
                 rest = rest_tokens[2].lstrip()
                 continue
-            rest = tail
+            if tok.startswith("--"):
+                rest = tail
+                continue
+            consume_next = False
+            for idx, ch in enumerate(tok[1:]):
+                if ch in ("c", "m"):
+                    return False
+                if ch in ("W", "X"):
+                    if idx + 1 == len(tok) - 1:
+                        consume_next = True
+                    break
+            if consume_next:
+                rest_tokens = rest.split(None, 2)
+                if len(rest_tokens) < 3:
+                    return False
+                rest = rest_tokens[2].lstrip()
+            else:
+                rest = tail
         m = re.match(r"^(?:(?P<prefix>[^\n]*?)[/\\])?gently-semantic-worker\.py(?:\s|$)", rest)
         if not m:
             return False
         prefix = m.group("prefix") or ""
-        return not re.search(r"\.(?:py|pyc|pyo|sh)\s", prefix, re.IGNORECASE)
+        if re.search(r"\.(?:py|pyc|pyo|sh)\s", prefix, re.IGNORECASE):
+            return False
+        if re.search(r"\s[/\\]", prefix):
+            return False
+        return True
     except Exception:
         return False
 
@@ -579,45 +665,61 @@ class _UdsServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             self._conn_sem.release()
 
 
-class _LineJsonHandler(socketserver.StreamRequestHandler):
-    def setup(self) -> None:
-        self.request.settimeout(SOCKET_IO_TIMEOUT_S)
-        super().setup()
-
+class _LineJsonHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         server: _UdsServer = self.server  # type: ignore[assignment]
-        conn_deadline = time.monotonic() + SOCKET_IO_TIMEOUT_S
+        buf = bytearray()
+        line_deadline = time.monotonic() + SOCKET_IO_TIMEOUT_S
         empty_lines = 0
+        invalid_lines = 0
         while True:
-            remaining = conn_deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                self.request.settimeout(remaining)
-                raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
-            except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
-                break
-            if not raw:
-                break
-            if len(raw) > MAX_REQUEST_BYTES:
-                resp = {"ok": False, "error": "request exceeds 16 MiB limit"}
-                self._safe_send_json(resp)
-                break
+            raw: bytes | None = None
+            while True:
+                nl = buf.find(b"\n")
+                if nl >= 0:
+                    if nl + 1 > MAX_REQUEST_BYTES:
+                        self._safe_send_json({"ok": False, "error": "request exceeds 16 MiB limit"})
+                        return
+                    raw = bytes(buf[:nl + 1])
+                    del buf[:nl + 1]
+                    break
+                if len(buf) > MAX_REQUEST_BYTES:
+                    self._safe_send_json({"ok": False, "error": "request exceeds 16 MiB limit"})
+                    return
+                remaining = line_deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                try:
+                    self.request.settimeout(remaining)
+                    chunk = self.request.recv(min(65536, MAX_REQUEST_BYTES + 1 - len(buf)))
+                except (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            if raw is None:
+                return
             line = raw.strip()
             if not line:
                 empty_lines += 1
                 if empty_lines > 8:
-                    break
+                    return
                 continue
             try:
                 req = json.loads(line.decode("utf-8"))
             except Exception:
+                invalid_lines += 1
                 if not self._safe_send_json({"ok": False, "error": "invalid UTF-8 JSON request"}):
-                    break
+                    return
+                if invalid_lines > 8:
+                    return
                 continue
+            empty_lines = 0
+            invalid_lines = 0
             resp = server.service.handle_request(req)
             if not self._safe_send_json(resp):
-                break
+                return
+            line_deadline = time.monotonic() + SOCKET_IO_TIMEOUT_S
 
     def _safe_send_json(self, resp: dict[str, Any]) -> bool:
         try:
@@ -629,8 +731,7 @@ class _LineJsonHandler(socketserver.StreamRequestHandler):
 
     def _send_json(self, resp: dict[str, Any]) -> None:
         encoded = (json.dumps(resp, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-        self.wfile.write(encoded)
-        self.wfile.flush()
+        self.request.sendall(encoded)
 
 
 def check_socket(socket_path: Path, timeout: float = 5.0) -> dict[str, Any]:
@@ -759,13 +860,15 @@ def main(argv: list[str] | None = None) -> int:
     start_idle_reaper(service, stop_event, args.idle_timeout)
 
     def _on_signal(signum: int, _frame: Any) -> None:
-        print(
-            f"gently-semantic-worker: received signal {signum}, shutting down",
-            file=sys.stderr,
-            flush=True,
-        )
         stop_event.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
+        try:
+            os.write(
+                2,
+                f"gently-semantic-worker: received signal {signum}, shutting down\n".encode("ascii", errors="ignore"),
+            )
+        except OSError:
+            pass
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)

@@ -337,7 +337,7 @@ impl Window {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as u64);
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         match (self.since, modified) {
             (Some(since), Some(modified)) => modified >= since,
             _ => true,

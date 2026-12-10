@@ -77,7 +77,7 @@ const nonEmpty = (s: string | null) => (s === null || s === "" ? null : s);
 
 const RAW_FIELDS = new Set([
   "prompt", "user", "user_prompt", "lastuserinput", "last_user_input", "assistant", "assistant_message", "assistantmessage", "last_assistant_message", "lastassistantmessage",
-  "tool_input", "tool_response", "input", "output", "tool_output", "tool_result", "response", "result", "raw", "delta", "file_path", "toolcall",
+  "tool_input", "tool_response", "input", "output", "tool_output", "tool_result", "tool_error", "response", "result", "raw", "delta", "file_path", "toolcall",
   "session_title", "command_name",
   "compact_instructions", "compact_summary", "custom_instructions", "tool_calls", "error", "error_details", "hook_payload", "message.delta", "instruction_file",
 ]);
@@ -87,7 +87,7 @@ const SAFE_REASONS = new Set(["clear", "logout", "prompt_input_exit", "bypass_pe
 // plan's 50-query budget.
 const MAX_INGEST_SPANS = 32;
 const MAX_USAGE_TOKEN_COUNT = 1_000_000_000_000;
-const SIGNED_DIGITS_RE = /^-?[0-9]+$/;
+const SIGNED_DIGITS_RE = /^(?:0|-?[1-9][0-9]*)$/;
 
 function validStartNanos(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && value.length <= 128 && SIGNED_DIGITS_RE.test(value);
@@ -97,16 +97,20 @@ function validEndNanos(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && SIGNED_DIGITS_RE.test(value);
 }
 
-function forbiddenRawKey(key: string): boolean {
-  const lower = key.toLowerCase();
-  if (lower.endsWith(".sha256")) return true;
-  let unprefixed = lower;
+function unprefixKey(key: string): string {
+  let unprefixed = key.toLowerCase();
   while (unprefixed.startsWith("gently.") || unprefixed.startsWith("hook.")) {
     unprefixed = unprefixed.startsWith("gently.")
       ? unprefixed.slice("gently.".length)
       : unprefixed.slice("hook.".length);
   }
-  return RAW_FIELDS.has(unprefixed);
+  return unprefixed;
+}
+
+function forbiddenRawKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  if (lower.endsWith(".sha256")) return true;
+  return RAW_FIELDS.has(unprefixKey(lower));
 }
 
 function validSpanIdString(value: unknown, maxLen = 256): value is string {
@@ -155,12 +159,14 @@ function validateMetadata(req: OtlpRequest): void {
     if (Array.isArray(value)) {
       for (const child of value) visit(child, depth + 1);
     } else if (value && typeof value === "object") {
-      const attribute = value as { key?: unknown; value?: unknown };
-      const lowerAttrKey = typeof attribute.key === "string" ? attribute.key.toLowerCase() : "";
-      if (lowerAttrKey === "gently.reason" || lowerAttrKey === "reason") {
+      const entries = Object.entries(value);
+      const attrKeyEntry = entries.find(([k]) => k.toLowerCase() === "key");
+      const attrValEntry = entries.find(([k]) => k.toLowerCase() === "value");
+      if (attrKeyEntry && typeof attrKeyEntry[1] === "string" && unprefixKey(attrKeyEntry[1]) === "reason") {
+        const rawVal = attrValEntry?.[1];
         const valObj =
-          attribute.value && typeof attribute.value === "object" && !Array.isArray(attribute.value)
-            ? (attribute.value as Record<string, unknown>)
+          rawVal && typeof rawVal === "object" && !Array.isArray(rawVal)
+            ? (rawVal as Record<string, unknown>)
             : null;
         const valKeys = valObj ? Object.keys(valObj) : [];
         const reason = valObj?.stringValue;
@@ -168,12 +174,11 @@ function validateMetadata(req: OtlpRequest): void {
           throw new ClientError(400, "Raw content cannot be uploaded as metadata");
         }
       }
-      for (const [key, child] of Object.entries(value)) {
-        const lowerKey = key.toLowerCase();
-        if ((lowerKey === "reason" || lowerKey === "gently.reason") && (typeof child !== "string" || !SAFE_REASONS.has(child))) {
+      for (const [key, child] of entries) {
+        if (unprefixKey(key) === "reason" && (typeof child !== "string" || !SAFE_REASONS.has(child))) {
           throw new ClientError(400, "Raw content cannot be uploaded as metadata");
         }
-        if (forbiddenRawKey(key) || (lowerKey === "key" && typeof child === "string" && forbiddenRawKey(child))) {
+        if (forbiddenRawKey(key) || (key.toLowerCase() === "key" && typeof child === "string" && forbiddenRawKey(child))) {
           throw new ClientError(400, "Raw content cannot be uploaded as metadata");
         }
         visit(child, depth + 1);

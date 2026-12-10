@@ -115,7 +115,7 @@ fn read_file(path: &Path, maximum: u64, private_secret: bool) -> Result<Vec<u8>>
     Ok(bytes)
 }
 fn read_frame(mut reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(Vec::new());
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FRAME as usize));
     let mut chunk = Zeroizing::new([0u8; 4096]);
     loop {
         let n = reader.read(&mut chunk[..])?;
@@ -124,8 +124,11 @@ fn read_frame(mut reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
         }
         let slice = &chunk[..n];
         if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            ensure!(
+                (bytes.len() + pos + 1) as u64 <= MAX_FRAME,
+                "invalid enrollment frame"
+            );
             bytes.extend_from_slice(&slice[..=pos]);
-            ensure!(bytes.len() as u64 <= MAX_FRAME, "invalid enrollment frame");
             return Ok(bytes);
         }
         ensure!(
@@ -212,7 +215,7 @@ fn serve(
         inode: fs::symlink_metadata(path)?.ino(),
     };
     let mut issued: BTreeMap<String, CachedEnrollment> = BTreeMap::new();
-    let mut max_epochs: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut max_epochs: BTreeMap<String, u64> = BTreeMap::new();
     loop {
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -248,7 +251,6 @@ fn serve(
             );
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             issued.retain(|_, cached| now.saturating_add(60) < cached.expires_unix_secs);
-            max_epochs.retain(|tenant, &mut (_, exp)| now < exp || issued.contains_key(tenant));
             let retained_digest = if let Some(ref retained) = request.retained {
                 ensure!(
                     retained.manifest.manifest.tenant_id == request.tenant_id
@@ -276,19 +278,16 @@ fn serve(
                 .get(&request.tenant_id)
                 .is_some_and(|cached| cached.retained_digest == retained_digest);
             if !cache_valid {
-                if let Some(ref retained) = request.retained {
-                    if let Some(&(min_epoch, _)) = max_epochs.get(&request.tenant_id) {
-                        ensure!(
-                            retained.manifest.manifest.key_epoch >= min_epoch,
-                            "retained manifest rolls back enrolled epoch"
-                        );
-                    }
-                }
-                ensure!(
-                    issued.contains_key(&request.tenant_id)
-                        || issued.len() < MAX_CACHED_ENROLLMENTS,
-                    "enrollment cache capacity reached"
-                );
+                check_enrollment_issue_policy(
+                    &request.tenant_id,
+                    request
+                        .retained
+                        .as_ref()
+                        .map(|r| r.manifest.manifest.key_epoch),
+                    &issued_keys_contains(&issued, &request.tenant_id),
+                    issued.len(),
+                    &max_epochs,
+                )?;
                 let expiry = now + 86400;
                 let value = if let Some(retained) = request.retained {
                     enrollment::resume_workspace(
@@ -302,18 +301,11 @@ fn serve(
                 } else {
                     enrollment::issue_workspace(owner, recipients, &request.tenant_id, expiry)?
                 };
-                if max_epochs.contains_key(&request.tenant_id)
-                    || max_epochs.len() < MAX_CACHED_ENROLLMENTS
-                {
-                    let next_epoch = value.manifest.manifest.key_epoch;
-                    max_epochs
-                        .entry(request.tenant_id.clone())
-                        .and_modify(|(e, exp)| {
-                            *e = (*e).max(next_epoch);
-                            *exp = (*exp).max(expiry);
-                        })
-                        .or_insert((next_epoch, expiry));
-                }
+                let next_epoch = value.manifest.manifest.key_epoch;
+                max_epochs
+                    .entry(request.tenant_id.clone())
+                    .and_modify(|e| *e = (*e).max(next_epoch))
+                    .or_insert(next_epoch);
                 issued.insert(
                     request.tenant_id.clone(),
                     CachedEnrollment {
@@ -386,4 +378,71 @@ fn request(path: &Path, tenant: &str) -> Result<()> {
     );
     std::io::stdout().write_all(&response)?;
     Ok(())
+}
+
+fn issued_keys_contains<T>(issued: &BTreeMap<String, T>, tenant_id: &str) -> bool {
+    issued.contains_key(tenant_id)
+}
+
+fn check_enrollment_issue_policy(
+    tenant_id: &str,
+    retained_epoch: Option<u64>,
+    issued_hit: &bool,
+    issued_len: usize,
+    max_epochs: &BTreeMap<String, u64>,
+) -> Result<()> {
+    match (retained_epoch, max_epochs.get(tenant_id)) {
+        (Some(epoch), Some(&min_epoch)) => {
+            ensure!(
+                epoch >= min_epoch,
+                "retained manifest rolls back enrolled epoch"
+            );
+        }
+        (None, Some(_)) => {
+            anyhow::bail!("previously enrolled tenant requires retained manifest");
+        }
+        _ => {}
+    }
+    ensure!(
+        *issued_hit || issued_len < MAX_CACHED_ENROLLMENTS,
+        "enrollment cache capacity reached"
+    );
+    ensure!(
+        max_epochs.contains_key(tenant_id) || max_epochs.len() < MAX_CACHED_ENROLLMENTS,
+        "enrollment epoch tracking capacity reached"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_policy_blocks_fresh_reset_and_full_epoch_tracking() {
+        let mut epochs = BTreeMap::new();
+        epochs.insert("tenant-a".to_string(), 4);
+
+        // Once enrolled, retained: None cannot reset epoch 4 back to epoch 1 even after cache expiry.
+        assert!(check_enrollment_issue_policy("tenant-a", None, &false, 0, &epochs).is_err());
+        // Lower retained epoch is rejected.
+        assert!(check_enrollment_issue_policy("tenant-a", Some(3), &false, 0, &epochs).is_err());
+        // Same or higher epoch passes even when cache is empty.
+        assert!(check_enrollment_issue_policy("tenant-a", Some(4), &false, 0, &epochs).is_ok());
+
+        // When max_epochs is full, new tenants fail closed rather than dropping rollback tracking.
+        for i in 1..MAX_CACHED_ENROLLMENTS {
+            epochs.insert(format!("t-{i}"), 1);
+        }
+        assert!(check_enrollment_issue_policy("new-tenant", None, &false, 0, &epochs).is_err());
+    }
+
+    #[test]
+    fn read_frame_preallocates_without_reallocating() {
+        let mut data = vec![b'a'; 16_384];
+        data.push(b'\n');
+        let frame = read_frame(std::io::Cursor::new(data)).unwrap();
+        assert_eq!(frame.capacity(), MAX_FRAME as usize);
+        assert_eq!(frame.len(), 16_385);
+    }
 }

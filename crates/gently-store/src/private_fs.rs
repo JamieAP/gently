@@ -25,6 +25,15 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         while raw.len() > 1 && raw.ends_with(b"/") {
             raw.pop();
         }
+        if raw
+            .split(|&b| b == b'/')
+            .any(|segment| segment == b"." || segment == b"..")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private state directory must not contain '.' or '..' segments",
+            ));
+        }
         std::path::PathBuf::from(std::ffi::OsString::from_vec(raw))
     };
     #[cfg(unix)]
@@ -558,5 +567,9 @@ mod tests {
         assert!(ensure_private_dir(&sym_dir).is_err());
         let trailing_sym_dir = std::path::PathBuf::from(format!("{}/", sym_dir.display()));
         assert!(ensure_private_dir(&trailing_sym_dir).is_err());
+        let dot_sym_dir = std::path::PathBuf::from(format!("{}/.", sym_dir.display()));
+        assert!(ensure_private_dir(&dot_sym_dir).is_err());
+        let dot_slash_sym_dir = std::path::PathBuf::from(format!("{}/./", sym_dir.display()));
+        assert!(ensure_private_dir(&dot_slash_sym_dir).is_err());
     }
 }

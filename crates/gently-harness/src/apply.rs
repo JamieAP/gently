@@ -513,7 +513,21 @@ pub fn apply(
             }
         }
     }
+    for span in &mut emitted {
+        truncate_utf8_bytes(&mut span.name, 512);
+    }
     Ok(emitted)
+}
+
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
 }
 
 /// Maximum `turn_id` length accepted by the collector's query validator.
@@ -2731,5 +2745,22 @@ mod tests {
         let child = apply(&s, &response(RequestParent::Agent("thread-a".into())), 40).unwrap();
         assert_eq!(main[0].span_id, child[0].span_id);
         assert_eq!(main[0].span_id, SpanId::derive("s", "api:msg_1"));
+
+        let long_name = format!("tool-{}", "é".repeat(300));
+        let long_tool = Parsed {
+            event_name: "PreToolUse".into(),
+            session_id: "s".into(),
+            cwd: String::new(),
+            transcript_path: None,
+            turn_id: None,
+            agent_id: None,
+            ops: vec![SpanOp::OpenTool {
+                tool_use_id: None,
+                tool_name: long_name,
+                attrs: vec![],
+            }],
+        };
+        let bounded = apply(&s, &long_tool, 50).unwrap();
+        assert!(bounded.iter().all(|sp| sp.name.len() <= 512));
     }
 }

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 /// A watcher rejected a query parameter. Watchers started before paged trace
@@ -23,7 +23,7 @@ impl std::fmt::Display for UnsupportedQueryParameter {
 }
 impl std::error::Error for UnsupportedQueryParameter {}
 
-const MAX_REQUEST: u64 = 64 * 1024;
+const MAX_REQUEST: u64 = 512 * 1024;
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -111,6 +111,7 @@ impl QueryBroker {
             &cfg.tenant_id,
             cfg.query_timeout_secs.max(1),
         )?);
+        let raw_resolve_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
         let mut requests = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -128,6 +129,7 @@ impl QueryBroker {
                     let url = cfg.collector_url.trim_end_matches('/').to_string();
                     let tenant = cfg.tenant_id.clone();
                     let raw_identities = raw_identities.clone();
+                    let raw_resolve_sem = raw_resolve_sem.clone();
                     requests.spawn(async move {
                         let _ = respond(
                             stream,
@@ -135,6 +137,7 @@ impl QueryBroker {
                             &url,
                             &tenant,
                             raw_identities,
+                            raw_resolve_sem,
                             timeout,
                         )
                         .await;
@@ -178,15 +181,50 @@ impl Drop for QueryBroker {
 }
 
 async fn read_line(
-    stream: impl tokio::io::AsyncRead + Unpin,
+    mut stream: impl tokio::io::AsyncRead + Unpin,
     cap: u64,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
-    BufReader::new(stream.take(cap + 1))
-        .read_until(b'\n', &mut bytes)
-        .await?;
+    let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(cap_usize.min(8192)));
+    let mut chunk = zeroize::Zeroizing::new([0u8; 8192]);
+    loop {
+        let max_read = cap_usize
+            .saturating_add(1)
+            .saturating_sub(bytes.len())
+            .min(chunk.len());
+        if max_read == 0 {
+            anyhow::bail!("invalid query message size or framing");
+        }
+        let n = stream.read(&mut chunk[..max_read]).await?;
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        let take_len = slice
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(n, |pos| pos + 1);
+        let new_len = bytes.len().saturating_add(take_len);
+        if new_len > cap_usize {
+            anyhow::bail!("invalid query message size or framing");
+        }
+        if new_len > bytes.capacity() {
+            let next_cap = bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(new_len)
+                .min(cap_usize);
+            let mut grown = zeroize::Zeroizing::new(Vec::with_capacity(next_cap));
+            grown.extend_from_slice(&bytes);
+            bytes = grown;
+        }
+        bytes.extend_from_slice(&slice[..take_len]);
+        if bytes.last() == Some(&b'\n') {
+            return Ok(bytes);
+        }
+    }
     anyhow::ensure!(
-        bytes.len() as u64 <= cap && bytes.last() == Some(&b'\n'),
+        !bytes.is_empty() && bytes.len() <= cap_usize && bytes.last() == Some(&b'\n'),
         "invalid query message size or framing"
     );
     Ok(bytes)
@@ -203,6 +241,7 @@ async fn respond(
     url: &str,
     tenant: &str,
     raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
+    raw_resolve_sem: std::sync::Arc<tokio::sync::Semaphore>,
     timeout: Duration,
 ) -> Result<()> {
     let read_res = tokio::time::timeout(
@@ -232,7 +271,7 @@ async fn respond(
     let is_long_op = request
         .params
         .iter()
-        .any(|(k, v)| k == "op" && v == "raw_resolve");
+        .any(|(k, v)| k == "op" && matches!(v.as_str(), "raw_resolve" | "raw_resolve_batch"));
     let op_timeout = if is_long_op {
         timeout.max(Duration::from_secs(120))
     } else {
@@ -241,7 +280,15 @@ async fn respond(
     let peer_pid = stream.peer_cred().ok().and_then(|peer| peer.pid());
     let (bytes, needs_newline) = match tokio::time::timeout(
         op_timeout,
-        forward(request, peer_pid, client, url, tenant, raw_identities),
+        forward(
+            request,
+            peer_pid,
+            client,
+            url,
+            tenant,
+            raw_identities,
+            raw_resolve_sem,
+        ),
     )
     .await
     {
@@ -280,6 +327,7 @@ async fn forward(
     url: &str,
     tenant: &str,
     raw_identities: Option<std::sync::Arc<gently_raw::ReaderIdentities>>,
+    raw_resolve_sem: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<ForwardReply> {
     anyhow::ensure!(
         request.collector_url.trim_end_matches('/') == url,
@@ -293,6 +341,179 @@ async fn forward(
         return Ok(ForwardReply::Json(resolver_status(
             raw_identities.is_some(),
         )));
+    }
+    if request
+        .params
+        .iter()
+        .any(|(key, value)| key == "op" && value == "raw_resolve_batch")
+    {
+        let mut items_json: Option<&str> = None;
+        let mut op_count = 0usize;
+        for (key, value) in &request.params {
+            match key.as_str() {
+                "op" if value == "raw_resolve_batch" => op_count += 1,
+                "items" if items_json.is_none() => items_json = Some(value.as_str()),
+                _ => anyhow::bail!("unsupported raw query parameters"),
+            }
+        }
+        anyhow::ensure!(op_count == 1, "unsupported raw query parameters");
+        let items_str = items_json.context("raw_resolve_batch requires items")?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawBatchItem {
+            raw_ref: String,
+            device_id: String,
+            session_id: String,
+            harness: String,
+        }
+        let items: Vec<RawBatchItem> =
+            serde_json::from_str(items_str).context("invalid raw_resolve_batch items")?;
+        anyhow::ensure!(
+            !items.is_empty() && items.len() <= gently_raw::MAX_BATCH_OBJECTS,
+            "raw_resolve_batch item count exceeds limit"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for item in &items {
+            anyhow::ensure!(
+                !item.raw_ref.is_empty()
+                    && !item.device_id.is_empty()
+                    && !item.session_id.is_empty()
+                    && !item.harness.is_empty()
+                    && seen.insert(item.raw_ref.as_str()),
+                "raw_resolve_batch item is invalid or duplicate"
+            );
+        }
+        let _permit = raw_resolve_sem
+            .acquire()
+            .await
+            .context("raw resolver unavailable")?;
+        let result = async {
+            let identities = raw_identities.context("raw reader is unavailable")?;
+            let mut heads: Vec<gently_raw::RawObject> = Vec::new();
+            for item in &items {
+                let Some(object) = client.fetch_raw(&item.raw_ref).await? else {
+                    continue;
+                };
+                anyhow::ensure!(
+                    object.context.tenant_id == tenant
+                        && object.context.raw_ref == item.raw_ref
+                        && object.context.device_id == item.device_id
+                        && object.context.session_id == item.session_id
+                        && object.context.harness == item.harness,
+                    "ciphertext object namespace or reference mismatch"
+                );
+                heads.push(object);
+            }
+            let opened_heads = if heads.is_empty() {
+                Vec::new()
+            } else {
+                let id_clone = identities.clone();
+                tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&gently_raw::RawObject> = heads.iter().collect();
+                    gently_raw::open_all(&refs, &id_clone)
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("raw reader task failed"))?
+                .map_err(|_| anyhow::anyhow!("raw reader could not resolve this object"))?
+            };
+            let mut manifests: Vec<(usize, gently_raw::RawChunkManifest)> = Vec::new();
+            let mut chunk_objects: Vec<gently_raw::RawObject> = Vec::new();
+            let mut seen_chunks = std::collections::BTreeSet::new();
+            for (head_idx, head_payload) in opened_heads.iter().enumerate() {
+                if let Some(manifest) = gently_raw::chunk_manifest(head_payload)? {
+                    anyhow::ensure!(
+                        manifest.total_bytes <= gently_raw::MAX_CHUNKED_BYTES,
+                        "raw event exceeds the 8 MiB resolution limit"
+                    );
+                    for chunk in &manifest.chunks {
+                        anyhow::ensure!(
+                            seen_chunks.insert(chunk.raw_ref.clone())
+                                && chunk_objects.len() < gently_raw::MAX_BATCH_OBJECTS,
+                            "raw chunk set is invalid"
+                        );
+                        let chunk_obj = client
+                            .fetch_raw(&chunk.raw_ref)
+                            .await?
+                            .context("raw chunk set is incomplete")?;
+                        anyhow::ensure!(
+                            chunk_obj.context.tenant_id == head_payload.context.tenant_id
+                                && chunk_obj.context.device_id == head_payload.context.device_id
+                                && chunk_obj.context.key_epoch == head_payload.context.key_epoch
+                                && chunk_obj.context.session_id == head_payload.context.session_id
+                                && chunk_obj.context.harness == head_payload.context.harness
+                                && chunk_obj.context.event == head_payload.context.event
+                                && chunk_obj.context.raw_ref == chunk.raw_ref,
+                            "raw chunk context does not match manifest"
+                        );
+                        chunk_objects.push(chunk_obj);
+                    }
+                    manifests.push((head_idx, manifest));
+                }
+            }
+            let mut opened_chunks = if chunk_objects.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                let id_clone = identities.clone();
+                let chunk_refs_keys: Vec<String> = chunk_objects
+                    .iter()
+                    .map(|c| c.context.raw_ref.clone())
+                    .collect();
+                let unwrapped = tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&gently_raw::RawObject> = chunk_objects.iter().collect();
+                    gently_raw::open_all(&refs, &id_clone)
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("raw reader task failed"))?
+                .map_err(|_| anyhow::anyhow!("raw reader could not resolve every chunk"))?;
+                chunk_refs_keys
+                    .into_iter()
+                    .zip(unwrapped)
+                    .collect::<std::collections::HashMap<_, _>>()
+            };
+            let manifest_set: std::collections::HashMap<usize, gently_raw::RawChunkManifest> =
+                manifests.into_iter().collect();
+            let mut resolved_map: std::collections::BTreeMap<String, gently_raw::RawPayload> =
+                std::collections::BTreeMap::new();
+            for (head_idx, head_payload) in opened_heads.into_iter().enumerate() {
+                let final_payload = if let Some(manifest) = manifest_set.get(&head_idx) {
+                    let mut pieces = Vec::with_capacity(manifest.chunks.len());
+                    for desc in &manifest.chunks {
+                        pieces.push(
+                            opened_chunks
+                                .remove(&desc.raw_ref)
+                                .context("raw chunk set is incomplete")?,
+                        );
+                    }
+                    gently_raw::assemble_chunked(&head_payload, &pieces)?
+                } else {
+                    head_payload
+                };
+                resolved_map.insert(final_payload.context.raw_ref.clone(), final_payload);
+            }
+            #[derive(Serialize)]
+            struct RawBatchEnvelope<'a> {
+                result: &'a std::collections::BTreeMap<String, gently_raw::RawPayload>,
+            }
+            let encoded = zeroize::Zeroizing::new(
+                serde_json::to_vec(&RawBatchEnvelope {
+                    result: &resolved_map,
+                })
+                .context("invalid raw reader response")?,
+            );
+            drop(resolved_map);
+            anyhow::ensure!(
+                encoded.len() <= gently_raw::MAX_CHUNKED_BYTES + 2 * 1024 * 1024,
+                "raw resolution exceeds the 8 MiB response limit"
+            );
+            Ok(ForwardReply::PreEncoded(encoded))
+        }
+        .await;
+        tracing::info!(
+            peer_pid = peer_pid.unwrap_or(-1),
+            outcome = if result.is_ok() { "granted" } else { "failed" },
+            "local query broker raw resolution batch"
+        );
+        return result;
     }
     if request
         .params
@@ -337,6 +558,10 @@ async fn forward(
             let expected_harness = expected_harness
                 .filter(|s| !s.is_empty())
                 .context("raw resolution requires device_id, session_id, and harness")?;
+            let _permit = raw_resolve_sem
+                .acquire()
+                .await
+                .context("raw resolver unavailable")?;
             let result = async {
                 let object = client.fetch_raw(reference).await?;
                 let scope = ExpectedRawScope {
@@ -585,6 +810,57 @@ pub async fn query_raw_payload(
         None => Err(anyhow::anyhow!("query response missing result"))
             .context(QueryFailure::WatcherRelayed),
     }
+}
+
+/// Ask the watcher to decrypt a batch of raw objects in a single reader session,
+/// decoding directly from the zeroized response line.
+pub async fn query_raw_payload_batch(
+    path: &Path,
+    base: &str,
+    tenant: &str,
+    items: &[(&str, &str, &str, &str)],
+    timeout: Duration,
+) -> Result<std::collections::BTreeMap<String, gently_raw::RawPayload>> {
+    #[derive(Serialize)]
+    struct Item<'a> {
+        raw_ref: &'a str,
+        device_id: &'a str,
+        session_id: &'a str,
+        harness: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct BatchReply {
+        #[serde(default)]
+        result: Option<std::collections::BTreeMap<String, gently_raw::RawPayload>>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    let payload_items: Vec<Item<'_>> = items
+        .iter()
+        .map(|&(raw_ref, device_id, session_id, harness)| Item {
+            raw_ref,
+            device_id,
+            session_id,
+            harness,
+        })
+        .collect();
+    let params = [
+        ("op", "raw_resolve_batch".to_owned()),
+        ("items", serde_json::to_string(&payload_items)?),
+    ];
+    let raw_line = exchange_raw(path, base, tenant, &params, timeout)
+        .await
+        .context(QueryFailure::WatcherUnavailable)?;
+    let parsed: BatchReply = serde_json::from_slice(&raw_line)
+        .map_err(|_| anyhow::anyhow!("invalid local query response"))
+        .context(QueryFailure::WatcherRelayed)?;
+    if let Some(error) = parsed.error {
+        return Err(relayed_error(&error));
+    }
+    parsed
+        .result
+        .context("query response missing result")
+        .context(QueryFailure::WatcherRelayed)
 }
 
 async fn exchange_raw(

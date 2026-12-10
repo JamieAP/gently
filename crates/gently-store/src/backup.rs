@@ -91,35 +91,23 @@ fn validate_encrypted_schema(connection: &Connection, require_backup_metadata: b
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type NOT IN ('table', 'index'))
          AND NOT EXISTS(SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND type = 'virtual')
          AND NOT EXISTS(
-           SELECT 1 FROM sqlite_master
-           WHERE type = 'table'
-             AND name NOT IN ('health', 'backup_metadata')
-             AND (
-               upper(COALESCE(sql, '')) LIKE '%GENERATED%'
-               OR upper(COALESCE(sql, '')) LIKE '%CHECK%'
-               OR replace(upper(COALESCE(sql, '')), ' ', '') LIKE '%DEFAULT(%'
-             )
+           SELECT 1 FROM sqlite_master t
+           JOIN pragma_table_xinfo(t.name) c
+           WHERE t.type = 'table' AND c.hidden IN (2, 3)
          )
          AND NOT EXISTS(
-           SELECT 1 FROM sqlite_master
-           WHERE type = 'table'
-             AND name IN ('health', 'backup_metadata')
-             AND (
-               upper(COALESCE(sql, '')) LIKE '%GENERATED%'
-               OR replace(upper(COALESCE(sql, '')), ' ', '') LIKE '%DEFAULT(%'
-               OR (
-                 upper(COALESCE(sql, '')) LIKE '%CHECK%'
-                 AND replace(upper(COALESCE(sql, '')), ' ', '') NOT LIKE '%CHECK(ID=1)%'
-               )
-             )
+           SELECT 1 FROM sqlite_master t
+           JOIN pragma_index_list(t.name) idx
+           WHERE t.type = 'table' AND idx.partial != 0
          )
          AND NOT EXISTS(
            SELECT 1 FROM sqlite_master m
            WHERE m.type = 'index'
-             AND (
-               upper(COALESCE(m.sql, '')) LIKE '% WHERE %'
-               OR EXISTS(SELECT 1 FROM pragma_index_xinfo(m.name) WHERE cid = -2)
-             )
+             AND EXISTS(SELECT 1 FROM pragma_index_xinfo(m.name) WHERE cid = -2)
+         )
+         AND NOT EXISTS(
+           SELECT 1 FROM sqlite_master
+           WHERE type = 'index' AND name LIKE 'sqlite_autoindex_%' AND sql IS NOT NULL
          )
          AND (?1 = 0 OR EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backup_metadata'))
          AND (?1 = 0 OR (
@@ -149,6 +137,49 @@ fn validate_encrypted_schema(connection: &Connection, require_backup_metadata: b
     )?;
     if !no_executable_objects {
         return Err(StoreError::InvalidBackup);
+    }
+
+    // Verify column DEFAULT clauses use literals only (no DEFAULT(expr) variants).
+    let mut dflt_stmt = connection.prepare(
+        "SELECT c.dflt_value
+         FROM sqlite_master t
+         JOIN pragma_table_xinfo(t.name) c
+         WHERE t.type = 'table' AND c.dflt_value IS NOT NULL",
+    )?;
+    let dflt_rows = dflt_stmt.query_map([], |row| row.get::<_, String>(0))?;
+    for dflt in dflt_rows {
+        if !is_safe_literal_default(&dflt?) {
+            return Err(StoreError::InvalidBackup);
+        }
+    }
+
+    // Reject SQL comments and arbitrary CHECK(...) constraints on tables.
+    let mut ddl_stmt =
+        connection.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'")?;
+    let ddl_rows = ddl_stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    for row in ddl_rows {
+        let (name, sql_opt) = row?;
+        let Some(sql) = sql_opt else {
+            return Err(StoreError::InvalidBackup);
+        };
+        if sql.contains("--") || sql.contains("/*") {
+            return Err(StoreError::InvalidBackup);
+        }
+        let compact: String = sql
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let has_disallowed_check = if name == "health" || name == "backup_metadata" {
+            compact.replacen("CHECK(ID=1)", "", 1).contains("CHECK(")
+        } else {
+            compact.contains("CHECK(")
+        };
+        if has_disallowed_check {
+            return Err(StoreError::InvalidBackup);
+        }
     }
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let valid: bool = match version {
@@ -182,6 +213,32 @@ fn validate_encrypted_schema(connection: &Connection, require_backup_metadata: b
     } else {
         Err(StoreError::InvalidBackup)
     }
+}
+
+fn is_safe_literal_default(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("NULL") {
+        return true;
+    }
+    let digits = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('+'))
+        .unwrap_or(trimmed);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut bytes = inner.as_bytes();
+        while let Some(pos) = bytes.iter().position(|&b| b == b'\'') {
+            if pos + 1 >= bytes.len() || bytes[pos + 1] != b'\'' {
+                return false;
+            }
+            bytes = &bytes[pos + 2..];
+        }
+        return true;
+    }
+    false
 }
 
 const TEMPORARY_PREFIX: &str = ".gently-recovery-";
@@ -833,5 +890,81 @@ mod tests {
                 0o400
             );
         }
+
+        // DDL bypass regressions (generated without keyword, DEFAULT\t/(/**/), extra CHECK, partial WHERE without spaces, spoofed sqlite_autoindex).
+        for (idx, sql) in [
+            "ALTER TABLE outbox ADD COLUMN gen_col TEXT AS ('evil') VIRTUAL;",
+            "ALTER TABLE outbox ADD COLUMN def_tab TEXT DEFAULT\t(hex(zeroblob(4)));",
+            "ALTER TABLE outbox ADD COLUMN def_cmt TEXT DEFAULT/*c*/(hex(zeroblob(4)));",
+            "CREATE INDEX raw_objects_pending_bad ON raw_objects(tenant_id)WHERE(tenant_id!='');",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad = dir.path().join(format!("ddl-bypass-{idx}.db"));
+            std::fs::copy(&backup, &bad).unwrap();
+            let c = Connection::open(&bad).unwrap();
+            if idx == 3 {
+                c.execute_batch("DROP INDEX IF EXISTS raw_objects_pending; CREATE INDEX raw_objects_pending ON raw_objects(tenant_id)WHERE(tenant_id!='');").unwrap();
+            } else {
+                c.execute_batch(sql).unwrap();
+            }
+            drop(c);
+            assert!(
+                matches!(
+                    Store::restore_backup(
+                        &bad,
+                        &dir.path().join(format!("out-bypass-{idx}.db")),
+                        "synthetic",
+                        "writer"
+                    ),
+                    Err(StoreError::InvalidBackup)
+                ),
+                "expected InvalidBackup for {sql}"
+            );
+        }
+
+        let extra_check = dir.path().join("extra-check.db");
+        std::fs::copy(&backup, &extra_check).unwrap();
+        let c = Connection::open(&extra_check).unwrap();
+        c.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_master
+             SET sql = 'CREATE TABLE backup_metadata (id INTEGER PRIMARY KEY CHECK(id = 1) CHECK(hex(zeroblob(4)) != ''''), version INTEGER NOT NULL, tenant_id TEXT NOT NULL, device_id TEXT NOT NULL)'
+             WHERE type = 'table' AND name = 'backup_metadata';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+        drop(c);
+        assert!(matches!(
+            Store::restore_backup(
+                &extra_check,
+                &dir.path().join("out-extra-check.db"),
+                "synthetic",
+                "writer"
+            ),
+            Err(StoreError::InvalidBackup)
+        ));
+
+        let spoofed_auto = dir.path().join("spoofed-autoindex.db");
+        std::fs::copy(&backup, &spoofed_auto).unwrap();
+        let c = Connection::open(&spoofed_auto).unwrap();
+        c.execute_batch(
+            "PRAGMA writable_schema = ON;
+             INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql)
+             VALUES ('index', 'sqlite_autoindex_evil_1', 'outbox', 0, 'CREATE INDEX sqlite_autoindex_evil_1 ON outbox(id)');
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+        drop(c);
+        assert!(matches!(
+            Store::restore_backup(
+                &spoofed_auto,
+                &dir.path().join("out-spoofed-auto.db"),
+                "synthetic",
+                "writer"
+            ),
+            Err(StoreError::InvalidBackup)
+        ));
     }
 }

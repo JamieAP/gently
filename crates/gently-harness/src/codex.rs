@@ -294,7 +294,7 @@ fn model_request(raw: &serde_json::Value, event: &str) -> Option<SpanOp> {
     push_first_str_length(&mut attrs, "gently.error", raw, &["error"]);
     if let Some(usage) = raw.get("token_usage").filter(|usage| usage.is_object()) {
         for field in TOKEN_USAGE_FIELDS {
-            if let Some(count) = u64_field(usage, field) {
+            if let Some(count) = u64_field(usage, field).filter(|&c| c <= 1_000_000_000_000) {
                 attrs.push((format!("gently.usage.{field}"), count.to_string()));
             }
         }
@@ -1009,5 +1009,15 @@ mod tests {
         assert!(
             matches!(&pre.ops[..], [SpanOp::OpenTool { tool_name, .. }] if tool_name == "unknown")
         );
+
+        let mut huge_usage = post_model_request();
+        huge_usage["token_usage"]["input_tokens"] = json!(1_000_000_000_001u64);
+        let parsed = Codex.parse(&huge_usage).unwrap();
+        match &parsed.ops[..] {
+            [SpanOp::ModelRequest { attrs, .. }] => {
+                assert!(!attrs.iter().any(|(k, _)| k == "gently.usage.input_tokens"));
+            }
+            other => panic!("expected ModelRequest, got {other:?}"),
+        }
     }
 }

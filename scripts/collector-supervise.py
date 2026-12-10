@@ -177,19 +177,24 @@ def vault_identity_descriptor():
     if len(data) > 16384:
         raise RuntimeError("GENTLY_READER_IDENTITY must hold a reader identity of at most 16 KiB.")
     read_end, write_end = os.pipe()
-    if read_end < 3:
-        duped = fcntl.fcntl(read_end, fcntl.F_DUPFD_CLOEXEC, 3)
-        os.close(read_end)
-        read_end = duped
+    write_open = True
     try:
+        if read_end < 3:
+            duped = fcntl.fcntl(read_end, fcntl.F_DUPFD_CLOEXEC, 3)
+            os.close(read_end)
+            read_end = duped
         view = memoryview(data)
         while view:
             written = os.write(write_end, view)
             if written <= 0:
                 raise RuntimeError("Failed writing reader identity pipe.")
             view = view[written:]
-    finally:
-        os.close(write_end)
+    except Exception:
+        os.close(read_end)
+        if write_open:
+            os.close(write_end)
+        raise
+    os.close(write_end)
     return read_end
 
 
@@ -212,6 +217,79 @@ def signal_group(child, value):
         pass
 
 
+def _argv_is_python_script(args, script_name):
+    if not args or not Path(args[0]).name.lower().startswith("python"):
+        return False
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in ("-c", "-m"):
+            return False
+        if arg == "--check-hash-based-pycs":
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            consume_next = False
+            for idx, ch in enumerate(arg[1:]):
+                if ch in ("c", "m"):
+                    return False
+                if ch in ("W", "X"):
+                    if idx + 1 == len(arg) - 1:
+                        consume_next = True
+                    break
+            i += 2 if consume_next else 1
+            continue
+        return Path(arg).name == script_name
+    return i < len(args) and Path(args[i]).name == script_name
+
+
+def _darwin_proc_args(pid):
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+        import struct
+
+        libc_path = ctypes.util.find_library("c")
+        if not libc_path:
+            return None
+        libc = ctypes.CDLL(libc_path, use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN=1, KERN_PROCARGS2=49
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[:size.value]
+        argc = struct.unpack("<i", raw[:4])[0]
+        if argc <= 0 or argc > 4096:
+            return None
+        end = raw.find(b"\0", 4)
+        if end < 0:
+            return None
+        pos = end
+        while pos < len(raw) and raw[pos] == 0:
+            pos += 1
+        args = []
+        for _ in range(argc):
+            nxt = raw.find(b"\0", pos)
+            if nxt < 0:
+                break
+            args.append(raw[pos:nxt].decode("utf-8", errors="ignore"))
+            pos = nxt + 1
+        return args or None
+    except Exception:
+        return None
+
+
 def _pid_is_collector_supervisor(pid):
     euid = os.geteuid()
     proc_status = Path(f"/proc/{pid}/status")
@@ -222,29 +300,12 @@ def _pid_is_collector_supervisor(pid):
             for line in proc_status.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if line.startswith("Uid:"):
                     parts = line.split()[1:]
-                    uid_match = bool(parts) and int(parts[0]) == euid
+                    uid_match = len(parts) >= 2 and int(parts[1]) == euid
                     break
             if not uid_match:
                 return False
             args = [part for part in proc_cmdline.read_bytes().decode("utf-8", errors="ignore").split("\0") if part]
-            if not args or not Path(args[0]).name.lower().startswith("python"):
-                return False
-            i = 1
-            while i < len(args):
-                arg = args[i]
-                if arg == "--":
-                    i += 1
-                    break
-                if arg in ("-W", "-X", "--check-hash-based-pycs"):
-                    i += 2
-                    continue
-                if arg in ("-c", "-m"):
-                    return False
-                if arg.startswith("-"):
-                    i += 1
-                    continue
-                return Path(arg).name == "collector-supervise.py"
-            return i < len(args) and Path(args[i]).name == "collector-supervise.py"
+            return _argv_is_python_script(args, "collector-supervise.py")
         except (OSError, ValueError):
             return False
     try:
@@ -262,6 +323,9 @@ def _pid_is_collector_supervisor(pid):
         parts = stripped.split(None, 1)
         if len(parts) != 2 or int(parts[0]) != euid:
             return False
+        darwin_args = _darwin_proc_args(pid)
+        if darwin_args is not None:
+            return _argv_is_python_script(darwin_args, "collector-supervise.py")
         cmd = parts[1]
         exe_match = re.match(r"^(?:[^\s]*[/\\])?python[^\s]*\s+(.*)$", cmd, re.IGNORECASE)
         if not exe_match:
@@ -274,20 +338,39 @@ def _pid_is_collector_supervisor(pid):
             if tok == "--":
                 rest = tail
                 break
-            if tok in ("-c", "-m") or tok.startswith(("-c", "-m")):
-                return False
-            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            if tok == "--check-hash-based-pycs":
                 rest_tokens = rest.split(None, 2)
                 if len(rest_tokens) < 3:
                     return False
                 rest = rest_tokens[2].lstrip()
                 continue
-            rest = tail
+            if tok.startswith("--"):
+                rest = tail
+                continue
+            consume_next = False
+            for idx, ch in enumerate(tok[1:]):
+                if ch in ("c", "m"):
+                    return False
+                if ch in ("W", "X"):
+                    if idx + 1 == len(tok) - 1:
+                        consume_next = True
+                    break
+            if consume_next:
+                rest_tokens = rest.split(None, 2)
+                if len(rest_tokens) < 3:
+                    return False
+                rest = rest_tokens[2].lstrip()
+            else:
+                rest = tail
         m = re.match(r"^(?:(?P<prefix>[^\n]*?)[/\\])?collector-supervise\.py(?:\s|$)", rest)
         if not m:
             return False
         prefix = m.group("prefix") or ""
-        return not re.search(r"\.(?:py|pyc|pyo|sh)\s", prefix, re.IGNORECASE)
+        if re.search(r"\.(?:py|pyc|pyo|sh)\s", prefix, re.IGNORECASE):
+            return False
+        if re.search(r"\s[/\\]", prefix):
+            return False
+        return True
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False
 
@@ -325,12 +408,30 @@ def acquire_supervisor_lock(setup, replace=False):
     """Hold an exclusive flock on a private per-tenant/device lock file.
     With replace=True, gracefully SIGTERM the lock-holding supervisor and wait
     for it to tear down its children before acquiring the lock."""
-    runtime_dir = Path(setup["state_dir"]) / "tenants" / setup["tenant_id"] / "devices" / setup["device_id"]
+    state_root = Path(setup["state_dir"])
+    cur = state_root
+    for segment in ("tenants", setup["tenant_id"], "devices", setup["device_id"]):
+        cur = cur / segment
+        if cur.exists() or cur.is_symlink():
+            meta = cur.lstat()
+            if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid():
+                raise RuntimeError("Local collector runtime directory must be an owned non-symlink directory.")
+    runtime_dir = cur
     runtime_dir.mkdir(parents=True, exist_ok=True)
-    dir_meta = runtime_dir.lstat()
-    if not stat.S_ISDIR(dir_meta.st_mode) or dir_meta.st_uid != os.geteuid():
-        raise RuntimeError("Local collector runtime directory must be an owned directory.")
-    os.chmod(runtime_dir, 0o700)
+    dir_flags = os.O_RDONLY | os.O_CLOEXEC
+    for attr in ("O_DIRECTORY", "O_NOFOLLOW"):
+        dir_flags |= getattr(os, attr, 0)
+    try:
+        dfd = os.open(runtime_dir, dir_flags)
+    except OSError:
+        raise RuntimeError("Local collector runtime directory must be a non-symlink directory.") from None
+    try:
+        dir_meta = os.fstat(dfd)
+        if not stat.S_ISDIR(dir_meta.st_mode) or dir_meta.st_uid != os.geteuid():
+            raise RuntimeError("Local collector runtime directory must be an owned directory.")
+        os.fchmod(dfd, 0o700)
+    finally:
+        os.close(dfd)
     lock_path = runtime_dir / "collector.lock"
     flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC
     if hasattr(os, "O_NOFOLLOW"):

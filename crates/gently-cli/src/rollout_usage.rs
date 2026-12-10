@@ -160,7 +160,8 @@ fn record(line: &Value, payload: &Value) -> Option<Record> {
             .iter()
             .filter_map(
                 |field| match (*field, usage.get(field).and_then(Value::as_u64)) {
-                    (field, Some(count)) => Some((field, count)),
+                    (field, Some(count)) if count <= 1_000_000_000_000 => Some((field, count)),
+                    (field, Some(_)) => Some((field, 1_000_000_000_001)),
                     // Always present: without it a span carries no usage source
                     // either, and the collector would read its input as uncached.
                     ("cached_input_tokens", None) => Some(("cached_input_tokens", 0)),
@@ -168,6 +169,11 @@ fn record(line: &Value, payload: &Value) -> Option<Record> {
                 },
             )
             .collect(),
+    })
+    .filter(|rec| {
+        rec.usage
+            .iter()
+            .all(|(_, count)| *count <= 1_000_000_000_000)
     })
 }
 

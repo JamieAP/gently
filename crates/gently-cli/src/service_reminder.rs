@@ -3,7 +3,6 @@ use crate::{cmd_service, config::Config};
 use anyhow::{ensure, Context, Result};
 use fs4::fs_std::FileExt;
 use gently_store::private_fs;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -64,14 +63,15 @@ fn ensure_owned_real_dir(dir: &Path) -> Result<()> {
     }
 }
 
-fn executable(path: &Path, content: &str) -> Result<()> {
-    if symlink_free_exists(path)? {
-        private_fs::harden_existing_file(path)?;
-        ensure!(
-            std::fs::read_to_string(path)?.contains(MARKER),
-            "refusing to overwrite an unmanaged launcher"
-        );
+fn validate_existing_contains(path: &Path, marker: &str, message: &str) -> Result<()> {
+    if let Some(text) = cmd_service::read_existing_owned_bounded(path, 64 * 1024)? {
+        ensure!(text.contains(marker), "{message}");
     }
+    Ok(())
+}
+
+fn executable(path: &Path, content: &str) -> Result<()> {
+    validate_existing_contains(path, MARKER, "refusing to overwrite an unmanaged launcher")?;
     private_fs::write_private_executable(path, content)?;
     Ok(())
 }
@@ -115,12 +115,21 @@ pub fn install(project: &Path, unlock: &Path, terminal: Option<&Path>) -> Result
     let terminal = terminal.map(command_path).transpose()?;
     let gently = std::env::current_exe()?;
     let script = cfg.runtime_dir().join("unlock-service.command");
-    executable(&script, &unlock_script(&cfg, &project, &unlock, &gently))?;
     let app = app_path()?;
     if let Some(apps_dir) = app.parent() {
         ensure_owned_real_dir(apps_dir)?;
     }
     let launcher = app.join("Contents/MacOS/unlock-gently");
+    let path = agent_path()?;
+    if let Some(launch_agents_dir) = path.parent() {
+        ensure_owned_real_dir(launch_agents_dir)?;
+    }
+    // Validate ALL existing targets BEFORE modifying or writing any artifact.
+    validate_existing_contains(
+        &script,
+        MARKER,
+        "refusing to overwrite an unmanaged launcher",
+    )?;
     if symlink_free_exists(&app)? {
         ensure_owned_real_dir(&app)?;
         for dir in [app.join("Contents"), app.join("Contents/MacOS")] {
@@ -128,22 +137,20 @@ pub fn install(project: &Path, unlock: &Path, terminal: Option<&Path>) -> Result
                 ensure_owned_real_dir(&dir)?;
             }
         }
-        let launcher_meta = std::fs::symlink_metadata(&launcher)
-            .context("refusing to replace an unmanaged application")?;
-        ensure!(
-            !launcher_meta.file_type().is_symlink() && launcher_meta.is_file(),
-            "refusing to replace an unmanaged application"
-        );
-        let mut launcher_text = String::new();
-        crate::local_raw::open_regular_owned_file(&launcher)
+        let launcher_text = cmd_service::read_existing_owned_bounded(&launcher, 64 * 1024)
             .context("refusing to replace an unmanaged application")?
-            .take(64 * 1024 + 1)
-            .read_to_string(&mut launcher_text)?;
+            .context("refusing to replace an unmanaged application")?;
         ensure!(
             launcher_text.contains(MARKER),
             "refusing to replace an unmanaged application"
         );
     }
+    validate_existing_contains(
+        &path,
+        "<!-- Gently managed login service -->",
+        "unmanaged reminder registration",
+    )?;
+    executable(&script, &unlock_script(&cfg, &project, &unlock, &gently))?;
     for dir in [
         app.clone(),
         app.join("Contents"),
@@ -158,17 +165,6 @@ pub fn install(project: &Path, unlock: &Path, terminal: Option<&Path>) -> Result
         &info_plist,
         r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.gently.unlock</string><key>CFBundleName</key><string>Unlock Gently</string><key>CFBundleExecutable</key><string>unlock-gently</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>"#,
     )?;
-    let path = agent_path()?;
-    if let Some(launch_agents_dir) = path.parent() {
-        ensure_owned_real_dir(launch_agents_dir)?;
-    }
-    if symlink_free_exists(&path)? {
-        private_fs::harden_existing_file(&path)?;
-        ensure!(
-            std::fs::read_to_string(&path)?.contains("<!-- Gently managed login service -->"),
-            "unmanaged reminder registration"
-        );
-    }
     private_fs::write_private_file(
         &path,
         cmd_service::job_plist(&gently, &cfg, LABEL, "remind", false),
@@ -235,14 +231,11 @@ pub fn remind() -> Result<()> {
 
 pub fn uninstall() -> Result<()> {
     let path = agent_path()?;
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    }
-    private_fs::harden_existing_file(&path)?;
+    let Some(text) = cmd_service::read_existing_owned_bounded(&path, 64 * 1024)? else {
+        return Ok(());
+    };
     ensure!(
-        std::fs::read_to_string(&path)?.contains("<!-- Gently managed login service -->"),
+        text.contains("<!-- Gently managed login service -->"),
         "unmanaged reminder registration"
     );
     let target = format!("gui/{}/{LABEL}", unsafe { libc::geteuid() });

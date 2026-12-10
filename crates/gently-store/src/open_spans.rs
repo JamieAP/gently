@@ -263,11 +263,12 @@ impl Store {
     /// Record when a keyed turn was first seen in a scope; the earliest
     /// observation wins. Usage read later is assigned to turns by time.
     pub fn record_turn_start(&self, session_id: &str, turn_id: &str, at: u64) -> Result<()> {
+        let at_i64 = at.min(i64::MAX as u64) as i64;
         self.conn.execute(
             "INSERT INTO turn_starts (session_id, turn_id, start_unix_nano) VALUES (?1, ?2, ?3)
              ON CONFLICT(session_id, turn_id) DO UPDATE SET
                start_unix_nano = MIN(start_unix_nano, excluded.start_unix_nano)",
-            rusqlite::params![session_id, turn_id, at as i64],
+            rusqlite::params![session_id, turn_id, at_i64],
         )?;
         Ok(())
     }
@@ -275,12 +276,13 @@ impl Store {
     /// The turn running in a scope at `at`: the latest one started at or
     /// before it. None when `at` predates every known turn.
     pub fn turn_at(&self, session_id: &str, at: u64) -> Result<Option<String>> {
+        let at_i64 = at.min(i64::MAX as u64) as i64;
         Ok(self
             .conn
             .query_row(
                 "SELECT turn_id FROM turn_starts WHERE session_id = ?1 AND start_unix_nano <= ?2
                  ORDER BY start_unix_nano DESC, turn_id DESC LIMIT 1",
-                rusqlite::params![session_id, at as i64],
+                rusqlite::params![session_id, at_i64],
                 |r| r.get(0),
             )
             .optional()?)

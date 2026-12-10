@@ -345,6 +345,10 @@ describe("metadata ingest plaintext guards", () => {
       otlp([{ key: "gently.usage.input_tokens", value: { intValue: 100 } }]),
       otlp([{ key: "gently.tool_name", value: { stringValue: { nested: 1 } } }]),
       otlp([{ key: "gently.hook.prompt", value: { stringValue: "secret" } }]),
+      otlp([{ key: "gently.tool_error", value: { stringValue: "secret" } }]),
+      otlp([{ key: "gently.hook.reason", value: { stringValue: "secret" } }]),
+      otlp([{ key: "hook.reason", value: { stringValue: "secret" } }]),
+      otlp([{ key: "gently.metadata", value: { nested: { KEY: "gently.reason", value: { stringValue: "secret" } } } }]),
       otlp([{ key: "gently.session_title", value: { stringValue: "secret" } }]),
       otlp([{ key: "gently.command_name", value: { stringValue: "secret" } }]),
       otlp([{ key: "gently.reason", value: { stringValue: "shutdown", bytesValue: "c2VjcmV0" } }]),
@@ -355,6 +359,11 @@ describe("metadata ingest plaintext guards", () => {
     const badStart = otlp();
     (badStart.resourceSpans[0].scopeSpans[0].spans[0] as unknown as Record<string, unknown>).startTimeUnixNano = "1" + "0".repeat(128);
     expect((await postSpans(badStart)).status).toBe(400);
+    for (const nonCanon of ["00001", "-0"]) {
+      const bad = otlp();
+      (bad.resourceSpans[0].scopeSpans[0].spans[0] as unknown as Record<string, unknown>).startTimeUnixNano = nonCanon;
+      expect((await postSpans(bad)).status).toBe(400);
+    }
     const badEnd = otlp();
     (badEnd.resourceSpans[0].scopeSpans[0].spans[0] as unknown as Record<string, unknown>).endTimeUnixNano = "";
     expect((await postSpans(badEnd)).status).toBe(400);

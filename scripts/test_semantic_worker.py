@@ -81,8 +81,11 @@ class _MockRegistry:
 def _uds_call(sock_path: Path, payload: bytes) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.connect(str(sock_path))
-        client.sendall(payload)
-        client.shutdown(socket.SHUT_WR)
+        try:
+            client.sendall(payload)
+            client.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
         buf = b""
         while True:
             chunk = client.recv(65536)
@@ -337,10 +340,76 @@ class SemanticWorkerTests(unittest.TestCase):
                 self.assertFalse(worker._pid_is_semantic_worker(12345))
             with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 other.py /repo/scripts/gently-semantic-worker.py\n")):
                 self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 -um unittest /repo/scripts/gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} python3 /usr/local/bin/pytest /repo/scripts/gently-semantic-worker.py\n")):
+                self.assertFalse(worker._pid_is_semantic_worker(12345))
             with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid + 1} python3 /repo/scripts/gently-semantic-worker.py\n")):
                 self.assertFalse(worker._pid_is_semantic_worker(12345))
             with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=f"{euid} /usr/bin/python3 -u /tmp/repo with spaces/scripts/gently-semantic-worker.py --idle-timeout 900\n")):
                 self.assertTrue(worker._pid_is_semantic_worker(12345))
+
+        class _SecretErrRegistry(_MockRegistry):
+            def descriptors(self):
+                raise RuntimeError("secret-internal-path-must-not-leak")
+
+        bad_health = worker.SemanticService(_SecretErrRegistry(), default_dim=4).handle_request({"op": "health"})
+        self.assertFalse(bad_health["ok"])
+        self.assertEqual(bad_health["error"], "health check failed (RuntimeError)")
+
+        # Slow-loris 1-byte dribble must trip cumulative line deadline, AND valid persistent
+        # connections reset their deadline between requests.
+        import time
+        with mock.patch.object(worker, "SOCKET_IO_TIMEOUT_S", 0.35):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as slow:
+                slow.settimeout(2.0)
+                slow.connect(str(self.sock_path))
+                closed = False
+                for _ in range(8):
+                    try:
+                        slow.sendall(b"{")
+                    except OSError:
+                        closed = True
+                        break
+                    time.sleep(0.12)
+                if not closed:
+                    self.assertEqual(slow.recv(1024), b"")
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as reuse:
+                reuse.settimeout(2.0)
+                reuse.connect(str(self.sock_path))
+                reuse.sendall(b'{"op":"health"}\n')
+                first = reuse.makefile("rb").readline()
+                self.assertTrue(json.loads(first)["ok"])
+                time.sleep(0.45)  # exceed 0.35s total connection wall time, but wait before 2nd req?
+                # Above waits 0.45s BEFORE req 2 -> deadline expired -> closed cleanly; now verify after slow handling:
+
+        class _SlowFirstRegistry(_MockRegistry):
+            def descriptors(self):
+                time.sleep(0.4)
+                return super().descriptors()
+
+        slow_sock = self.root / "slow-reuse.sock"
+        srv = worker.create_server(slow_sock, worker.SemanticService(_SlowFirstRegistry(), default_dim=4))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with mock.patch.object(worker, "SOCKET_IO_TIMEOUT_S", 0.25):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as persist:
+                    persist.settimeout(2.0)
+                    persist.connect(str(slow_sock))
+                    rfile = persist.makefile("rb")
+                    persist.sendall(b'{"op":"health"}\n')
+                    r1 = json.loads(rfile.readline())
+                    self.assertTrue(r1["ok"])
+                    # Request 1 took 0.4s (> 0.25s); deadline was reset so Request 2 still succeeds!
+                    persist.sendall(b'{"op":"health"}\n')
+                    r2 = json.loads(rfile.readline())
+                    self.assertTrue(r2["ok"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":

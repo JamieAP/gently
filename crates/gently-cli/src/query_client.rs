@@ -1375,48 +1375,108 @@ impl QueryClient {
         let mut fetched_bytes = hydrated_bytes;
         let mut payloads = BTreeMap::new();
         let rpc_timeout = self.timeout.max(Duration::from_secs(120));
-        for (reference, (device_id, session_id, harness)) in references {
-            let params = vec![
-                ("op", "raw_resolve".into()),
-                ("raw_ref", reference.clone()),
-                ("device_id", device_id.clone()),
-                ("session_id", session_id.clone()),
-                ("harness", harness.clone()),
-            ];
-            let payload_opt = crate::query_broker::query_raw_payload(
+        if !references.is_empty() {
+            let batch_items: Vec<(&str, &str, &str, &str)> = references
+                .iter()
+                .map(|(reference, (device_id, session_id, harness))| {
+                    (
+                        reference.as_str(),
+                        device_id.as_str(),
+                        session_id.as_str(),
+                        harness.as_str(),
+                    )
+                })
+                .collect();
+            match crate::query_broker::query_raw_payload_batch(
                 path,
                 &self.broker_base,
                 &self.tenant_id,
-                &params,
+                &batch_items,
                 rpc_timeout,
             )
-            .await?;
-            let Some(mut payload) = payload_opt else {
-                continue;
-            };
-            anyhow::ensure!(
-                payload.context.tenant_id == self.tenant_id
-                    && payload.context.raw_ref == reference
-                    && payload.context.device_id == device_id
-                    && payload.context.session_id == session_id
-                    && payload.context.harness == harness,
-                "raw resolver returned a different namespace or reference"
-            );
-            if let Some(allowed) = allowed_fields {
-                payload.fields.retain(|k, v| {
-                    let keep = allowed.contains(&k.as_str());
-                    if !keep {
-                        v.zeroize();
+            .await
+            {
+                Ok(mut batch_map) => {
+                    for (reference, (device_id, session_id, harness)) in &references {
+                        let Some(mut payload) = batch_map.remove(reference) else {
+                            continue;
+                        };
+                        anyhow::ensure!(
+                            payload.context.tenant_id == self.tenant_id
+                                && payload.context.raw_ref == *reference
+                                && payload.context.device_id == *device_id
+                                && payload.context.session_id == *session_id
+                                && payload.context.harness == *harness,
+                            "raw resolver returned a different namespace or reference"
+                        );
+                        if let Some(allowed) = allowed_fields {
+                            payload.fields.retain(|k, v| {
+                                let keep = allowed.contains(&k.as_str());
+                                if !keep {
+                                    v.zeroize();
+                                }
+                                keep
+                            });
+                            payload
+                                .bindings
+                                .retain(|k, _| allowed.contains(&k.as_str()));
+                        }
+                        let field_bytes: usize = payload.fields.values().map(String::len).sum();
+                        account_raw_query_bytes(&mut fetched_bytes, field_bytes)?;
+                        payloads.insert(reference.clone(), payload);
                     }
-                    keep
-                });
-                payload
-                    .bindings
-                    .retain(|k, _| allowed.contains(&k.as_str()));
+                }
+                Err(err)
+                    if err
+                        .downcast_ref::<crate::query_broker::UnsupportedQueryOperation>()
+                        .is_some() =>
+                {
+                    for (reference, (device_id, session_id, harness)) in references {
+                        let params = vec![
+                            ("op", "raw_resolve".into()),
+                            ("raw_ref", reference.clone()),
+                            ("device_id", device_id.clone()),
+                            ("session_id", session_id.clone()),
+                            ("harness", harness.clone()),
+                        ];
+                        let payload_opt = crate::query_broker::query_raw_payload(
+                            path,
+                            &self.broker_base,
+                            &self.tenant_id,
+                            &params,
+                            rpc_timeout,
+                        )
+                        .await?;
+                        let Some(mut payload) = payload_opt else {
+                            continue;
+                        };
+                        anyhow::ensure!(
+                            payload.context.tenant_id == self.tenant_id
+                                && payload.context.raw_ref == reference
+                                && payload.context.device_id == device_id
+                                && payload.context.session_id == session_id
+                                && payload.context.harness == harness,
+                            "raw resolver returned a different namespace or reference"
+                        );
+                        if let Some(allowed) = allowed_fields {
+                            payload.fields.retain(|k, v| {
+                                let keep = allowed.contains(&k.as_str());
+                                if !keep {
+                                    v.zeroize();
+                                }
+                                keep
+                            });
+                            payload
+                                .bindings
+                                .retain(|k, _| allowed.contains(&k.as_str()));
+                        }
+                        let field_bytes: usize = payload.fields.values().map(String::len).sum();
+                        account_raw_query_bytes(&mut fetched_bytes, field_bytes)?;
+                        payloads.insert(reference, payload);
+                    }
+                }
+                Err(err) => return Err(err),
             }
-            let field_bytes: usize = payload.fields.values().map(String::len).sum();
-            account_raw_query_bytes(&mut fetched_bytes, field_bytes)?;
-            payloads.insert(reference, payload);
         }
         let originals: Vec<Option<String>> = rows.iter().map(|r| r.attrs_json.clone()).collect();
         for row in rows.iter_mut() {
@@ -1520,6 +1580,8 @@ impl QueryClient {
             return Ok(blob_plaintexts);
         };
         let mut bytes = 0;
+        let mut cipher_bytes = 0usize;
+        let max_cipher_bytes = MAX_RAW_QUERY_BYTES * 3;
         for row in rows.iter() {
             account_raw_query_bytes(&mut bytes, row.attrs_json.as_deref().map_or(0, str::len))?;
             account_raw_query_bytes(&mut bytes, row.resource_json.as_deref().map_or(0, str::len))?;
@@ -1547,6 +1609,10 @@ impl QueryClient {
                             "raw object namespace or reference mismatch"
                         );
                         account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
+                        cipher_bytes = cipher_bytes
+                            .checked_add(object.ciphertext_b64.len())
+                            .filter(|total| *total <= max_cipher_bytes)
+                            .ok_or(QueryFailure::RawBudget)?;
                     }
                     objects.insert(reference.clone(), object.map(|o| (o, from_store)));
                 }
@@ -1621,7 +1687,10 @@ impl QueryClient {
                             && object.context.raw_ref == chunk.raw_ref,
                         "raw chunk context does not match manifest"
                     );
-                    account_raw_query_bytes(&mut bytes, object.ciphertext_b64.len())?;
+                    cipher_bytes = cipher_bytes
+                        .checked_add(object.ciphertext_b64.len())
+                        .filter(|total| *total <= max_cipher_bytes)
+                        .ok_or(QueryFailure::RawBudget)?;
                     chunk_objects.insert(chunk.raw_ref, (object, from_store));
                 }
             }
@@ -1801,9 +1870,13 @@ pub(crate) fn validate_public_attributes(blob: &str) -> Result<()> {
             Value::Object(object) => {
                 for (key, child) in object {
                     check_key(key, child)?;
-                    if key == "key" {
+                    if key.eq_ignore_ascii_case("key") {
                         let attr_key = child.as_str().context("invalid collector attribute key")?;
-                        let attr_value = object.get("value").unwrap_or(&Value::Null);
+                        let attr_value = object
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("value"))
+                            .map(|(_, v)| v)
+                            .unwrap_or(&Value::Null);
                         check_key(attr_key, attr_value)?;
                     }
                     visit(child, depth + 1)?;
@@ -1958,6 +2031,15 @@ mod raw_guard_tests {
             .trace_assembly("trace", None, RawMode::Metadata)
             .accept(page(0..9))
             .is_ok());
+    }
+
+    #[test]
+    fn validate_public_attributes_matches_key_case_insensitively() {
+        let spoof = json!([
+            {"Key": "gently.prompt", "Value": {"stringValue": "spoofed"}}
+        ])
+        .to_string();
+        assert!(validate_public_attributes(&spoof).is_err());
     }
 
     fn turn_tagged(id: usize, turn: Option<&str>) -> SpanRow {
@@ -2588,34 +2670,36 @@ mod raw_guard_tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let c = calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let raw_ref = if c == 0 {
-                    r1_srv.clone()
-                } else {
-                    r2_srv.clone()
-                };
+                let calls_srv = calls_srv.clone();
+                let (r1_srv, r2_srv) = (r1_srv.clone(), r2_srv.clone());
                 let payload_val = big_payload.clone();
                 tokio::spawn(async move {
                     let mut line = Vec::new();
                     let _ = BufReader::new(&mut stream)
                         .read_until(b'\n', &mut line)
                         .await;
-                    let resp = serde_json::json!({
-                        "result": {
-                            "version": 1,
-                            "context": {
-                                "tenant_id": "personal",
-                                "device_id": "writer",
-                                "key_epoch": 1,
-                                "raw_ref": raw_ref,
-                                "session_id": "session",
-                                "harness": "codex",
-                                "event": "UserPromptSubmit"
-                            },
-                            "fields": { "gently.prompt": payload_val },
-                            "bindings": { "gently.prompt": ["0123456789abcdef"] }
-                        }
-                    });
+                    let resp = if String::from_utf8_lossy(&line).contains("raw_resolve_batch") {
+                        serde_json::json!({ "error": "query operation is not read-only" })
+                    } else {
+                        let c = calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let raw_ref = if c == 0 { r1_srv } else { r2_srv };
+                        serde_json::json!({
+                            "result": {
+                                "version": 1,
+                                "context": {
+                                    "tenant_id": "personal",
+                                    "device_id": "writer",
+                                    "key_epoch": 1,
+                                    "raw_ref": raw_ref,
+                                    "session_id": "session",
+                                    "harness": "codex",
+                                    "event": "UserPromptSubmit"
+                                },
+                                "fields": { "gently.prompt": payload_val },
+                                "bindings": { "gently.prompt": ["0123456789abcdef"] }
+                            }
+                        })
+                    };
                     let mut out = serde_json::to_vec(&resp).unwrap();
                     out.push(b'\n');
                     let _ = stream.write_all(&out).await;

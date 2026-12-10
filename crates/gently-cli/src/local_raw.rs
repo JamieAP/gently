@@ -15,7 +15,7 @@ use std::{
     io::Read,
     path::Path,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const RAW_FIELDS: &[&str] = &[
     "gently.prompt",
@@ -297,7 +297,11 @@ pub(crate) fn open_regular_owned_file(path: &Path) -> Result<std::fs::File> {
         let fd = unsafe {
             libc::open(
                 path_cstr.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                libc::O_RDONLY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_NOCTTY
+                    | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -516,6 +520,8 @@ pub(crate) fn zeroize_json_value(v: &mut Value) {
             }
         }
         Value::Number(n) => {
+            // Note: with `serde_json` `arbitrary_precision`, Number stores a heap String
+            // that cannot be overwritten in-place; secrets are stored only in Value::String.
             *n = serde_json::Number::from(0);
         }
         Value::Null | Value::Bool(_) => {}
@@ -610,12 +616,39 @@ pub(crate) fn resolve_payload_for_fields(
             arr.push(addition);
         }
     }
-    let next_attrs = serde_json::to_string(&attrs_guard.0)?;
+    let next_attrs = to_zeroizing_json_string(&attrs_guard.0)?;
     if let Some(prev) = row.attrs_json.as_mut() {
         prev.zeroize();
     }
     row.attrs_json = Some(next_attrs);
     Ok(())
+}
+
+struct ZeroizingJsonWriter(Zeroizing<Vec<u8>>);
+
+impl std::io::Write for ZeroizingJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let new_len = self.0.len().saturating_add(data.len());
+        if new_len > self.0.capacity() {
+            let next_cap = self.0.capacity().saturating_mul(2).max(new_len).max(4096);
+            let mut grown = Zeroizing::new(Vec::with_capacity(next_cap));
+            grown.extend_from_slice(&self.0);
+            self.0 = grown;
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn to_zeroizing_json_string(value: &Value) -> Result<String> {
+    let mut writer = ZeroizingJsonWriter(Zeroizing::new(Vec::with_capacity(4096)));
+    serde_json::to_writer(&mut writer, value)?;
+    let bytes = std::mem::take(&mut *writer.0);
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("serialized JSON was invalid UTF-8"))
 }
 
 #[cfg(test)]

@@ -88,6 +88,10 @@ def parse_attrs(text):
     return found
 
 
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+
+
 def day_start_nanos(day):
     moment = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
     return int(moment.timestamp()) * 1_000_000_000
@@ -97,6 +101,9 @@ def window_bounds(since, until):
     """Return the [low, high) nanosecond bounds; either may be None."""
     low = day_start_nanos(since) if since else None
     high = day_start_nanos(until) + NANOS_PER_DAY if until else None
+    for bound in (low, high):
+        if bound is not None and not (INT64_MIN <= bound <= INT64_MAX):
+            raise ReadFailure("date range is outside supported SQLite nanosecond bounds (1677..2262)")
     return low, high
 
 
@@ -127,8 +134,9 @@ class Span:
         self.attrs = parse_attrs(attrs_json)
         self.resource = parse_attrs(resource_json)
         self.start_nanos = as_int(self.start)
+        end_nanos = as_int(self.end)
         # A span with no end yet is as unfinished as one that ends at its start.
-        self.zero_width = self.end is None or as_int(self.end) == self.start_nanos
+        self.zero_width = end_nanos is None or end_nanos == self.start_nanos
 
     def attr(self, key):
         return self.attrs.get(key, "")
