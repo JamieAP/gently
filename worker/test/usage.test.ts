@@ -442,7 +442,7 @@ describe("usage query cost", () => {
         expect(details.some(d => d.includes(index)), `${JSON.stringify(params)}: ${details}`).toBe(true);
         expect(details.join("\n")).not.toMatch(/\bspans\b/);
         // The once-per-response check is an index seek per call, not a scan.
-        expect(details.some(d => d.includes("idx_usage_calls_call_key (tenant_id=? AND call_key=? AND span_id<?)")), `${details}`).toBe(true);
+        expect(details.some(d => d.includes("idx_usage_calls_call_key (tenant_id=? AND call_key=?)")), `${details}`).toBe(true);
       }
     }
   });
@@ -479,5 +479,27 @@ describe("usage query cost", () => {
     const projected = await env.DB.prepare("SELECT span_id, input_tokens, output_tokens FROM usage_calls WHERE span_id = 'ee00000000000001'")
       .first<{ span_id: string; input_tokens: number; output_tokens: number }>();
     expect(projected).toEqual({ span_id: "ee00000000000001", input_tokens: 0, output_tokens: 0 });
+  });
+
+  it("prefers turn/agent-attributed duplicate spans over a lexicographically smaller unattributed span_id", async () => {
+    const sharedResponse = "resp-shared-1";
+    await ingest({
+      trace: "f1000000000000000000000000000001",
+      session: "dedup-backfill",
+      harness: "claude-code",
+      cwd: "/work/gamma",
+      calls: [
+        // Lexicographically smallest span_id, but unattributed (no turn_id, no agent_id).
+        { span: "0000000000000001", start: at(2, 1), attrs: claude("model-a", 10, 0, 0, 0, 50, { "gently.response_id": sharedResponse }) },
+        // Larger span_id, carries both turn_id and agent_id.
+        { span: "ffffffffffffffff", start: at(2, 1), turn: "turn-1", attrs: claude("model-a", 10, 0, 0, 0, 50, { "gently.response_id": sharedResponse, "gently.agent_id": "ag-1", "gently.agent_type": "Explore" }) },
+      ],
+    });
+    const rows = await env.DB.prepare(
+      "SELECT span_id, turn_id, agent_id, output_tokens FROM usage_counted WHERE call_key = ?",
+    ).bind(`response:${sharedResponse}`).all<{ span_id: string; turn_id: string | null; agent_id: string | null; output_tokens: number }>();
+    expect(rows.results).toEqual([
+      { span_id: "ffffffffffffffff", turn_id: "turn-1", agent_id: "ag-1", output_tokens: 50 },
+    ]);
   });
 });

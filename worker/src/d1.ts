@@ -106,11 +106,16 @@ function escapeLikePattern(term: string): string {
   return term.replace(/[\\%_]/g, "\\$&").replace(/\*/g, "%");
 }
 
-function buildPatternFilter(column: "tool_name" | "name", raw: string, bindings: (string | number)[]): string {
+function buildPatternFilter(
+  column: "tool_name" | "name",
+  raw: string,
+  bindings: (string | number)[],
+  suppressIndex = false,
+): string {
   if (raw.length > MAX_FILTER_LEN) throw new ClientError(400, `Invalid ${column}`);
   if (!raw.includes(",") && !raw.includes("*")) {
     bindings.push(raw);
-    return `${column} = ?`;
+    return `${suppressIndex ? "+" : ""}${column} = ?`;
   }
   const terms = raw.split(",").map(t => t.trim()).filter(Boolean);
   if (terms.length === 0 || terms.length > MAX_FILTER_TERMS) {
@@ -449,10 +454,13 @@ export interface TraceSummary {
 
 // Older producers lifted tool_name onto permission markers. Keep those rows
 // visible in traces/searches, but do not treat observations as tool executions.
-const TOOL_EXECUTION = `tool_name IS NOT NULL AND NOT EXISTS (
-  SELECT 1 FROM json_each(attrs_json) a
-  WHERE json_extract(a.value, '$.key') = 'gently.event'
-    AND json_extract(a.value, '$.value.stringValue') IN ('PermissionRequest', 'PermissionDenied')
+// Pre-filter with LIKE before invoking json_each so 99%+ of tool spans skip JSON parsing.
+const TOOL_EXECUTION = `tool_name IS NOT NULL AND NOT (
+  attrs_json LIKE '%Permission%' AND EXISTS (
+    SELECT 1 FROM json_each(attrs_json) a
+    WHERE json_extract(a.value, '$.key') = 'gently.event'
+      AND json_extract(a.value, '$.value.stringValue') IN ('PermissionRequest', 'PermissionDenied')
+  )
 )`;
 
 const TRACE_CWD = (tenantBinding: string, traceCol: string) => `COALESCE(
@@ -523,7 +531,8 @@ export async function traces(
     candidateBindings.push(nanoKeyLiteral(since));
   }
   if (params.harness) {
-    candidateConditions.push("harness = ?");
+    // When session_id is also set, keep SQLite on idx_spans_session_start_key.
+    candidateConditions.push(`${params.session_id ? "+" : ""}harness = ?`);
     candidateBindings.push(params.harness);
   }
   if (params.session_id) {
@@ -531,12 +540,17 @@ export async function traces(
     candidateBindings.push(params.session_id);
   }
   if (params.device_id) {
-    candidateConditions.push("source_device_id = ?");
+    candidateConditions.push(`${params.session_id ? "+" : ""}source_device_id = ?`);
     candidateBindings.push(params.device_id);
   }
   if (until) {
     candidateConditions.push(`${nanoKey("start_unix_nano")} <= ?`);
     candidateBindings.push(nanoKeyLiteral(until));
+  }
+  if (hasErrors === true && !params.session_id) {
+    // Narrow candidate traces to traces with at least one status=2 tool span
+    // via idx_spans_status_start_key instead of scanning all tenant spans.
+    candidateConditions.push(`${params.harness ? "+" : ""}status = 2 AND +tool_name IS NOT NULL`);
   }
 
   // Evaluate candidate trace membership, cwd and model predicates on the
@@ -547,8 +561,11 @@ export async function traces(
   const traceBindings: (string | number)[] = [];
   const hasCandidateFilter = candidateConditions.length > 0;
   if (hasCandidateFilter) {
+    // Unary `+trace_id` preserves TEXT value/type verbatim while preventing
+    // SQLite from scanning all rows of `spans` in `idx_spans_trace_end` order
+    // just to avoid a temp B-tree for DISTINCT instead of seeking session/harness/start.
     ctes.push(`candidate_traces AS MATERIALIZED (
-      SELECT DISTINCT trace_id
+      SELECT DISTINCT +trace_id AS trace_id
       FROM spans
       WHERE ${["tenant_id = ?", ...candidateConditions].join(" AND ")}
     )`);
@@ -639,12 +656,15 @@ export async function traces(
   const having = havingParts.length > 0 ? `HAVING ${havingParts.join(" AND ")}` : "";
   const traceWhere = traceConditions.length > 0 ? `WHERE ${traceConditions.join(" AND ")}` : "";
   const order = traceOrder(params.order);
+  // CROSS JOIN forces the small `candidate_traces` CTE to drive the outer loop
+  // so `s` seeks `(tenant_id, trace_id)` instead of scanning all tenant spans
+  // in `idx_spans_trace_end` order to avoid a temp B-tree for GROUP BY.
   const groupedSource = hasCandidateFilter
-    ? "FROM spans s JOIN candidate_traces ct ON ct.trace_id = s.trace_id WHERE s.tenant_id = ? GROUP BY s.trace_id"
+    ? "FROM candidate_traces ct CROSS JOIN spans s ON s.trace_id = ct.trace_id WHERE s.tenant_id = ? GROUP BY ct.trace_id"
     : "FROM spans WHERE tenant_id = ? GROUP BY trace_id";
 
   ctes.push(`grouped AS MATERIALIZED (
-     SELECT ${hasCandidateFilter ? "s.trace_id" : "trace_id"} AS trace_id, MAX(session_id) AS session_id, MAX(harness) AS harness,
+     SELECT ${hasCandidateFilter ? "ct.trace_id" : "trace_id"} AS trace_id, MAX(session_id) AS session_id, MAX(harness) AS harness,
             MIN(source_device_id) AS device_id,
             ${unwrapNanoKey(`MIN(${nanoKey("start_unix_nano")})`)} AS start,
             ${unwrapNanoKey(`MAX(${nanoKey("COALESCE(NULLIF(end_unix_nano, ''), start_unix_nano)")})`)} AS last_activity,
@@ -1028,39 +1048,47 @@ export async function spans(
   const conditions: string[] = ["tenant_id = ?"];
   const bindings: (string | number)[] = [tenantId];
 
+  // Enforce index selectivity: a trace_id or session_id filter narrows to a
+  // single trace/session, whereas status/tool_name/turn_id/harness/kind/name
+  // match across the entire tenant. Prefixing lower-selectivity columns with
+  // SQLite's unary `+` no-op keeps the planner on idx_spans_trace_start_key or
+  // idx_spans_session_start_key.
+  const hasTrace = Boolean(params.trace_id);
+  const hasScope = hasTrace || Boolean(params.session_id);
+
   if (params.trace_id) {
     conditions.push("trace_id = ?");
     bindings.push(params.trace_id);
   }
   if (params.session_id) {
-    conditions.push("session_id = ?");
+    conditions.push(`${hasTrace ? "+" : ""}session_id = ?`);
     bindings.push(params.session_id);
   }
   if (params.harness) {
-    conditions.push("harness = ?");
+    conditions.push(`${hasScope ? "+" : ""}harness = ?`);
     bindings.push(params.harness);
   }
   if (params.tool_name) {
-    conditions.push(buildPatternFilter("tool_name", params.tool_name, bindings));
+    conditions.push(buildPatternFilter("tool_name", params.tool_name, bindings, hasScope));
   }
   if (params.tool_category) {
     conditions.push(buildToolCategoryFilter(params.tool_category));
   }
   if (params.turn_id) {
-    conditions.push("turn_id = ?");
+    conditions.push(`${hasScope ? "+" : ""}turn_id = ?`);
     bindings.push(params.turn_id);
   }
   if (params.name) {
-    conditions.push(buildPatternFilter("name", params.name, bindings));
+    conditions.push(buildPatternFilter("name", params.name, bindings, hasScope));
   }
   const status = statusFilter(params.status);
   if (status !== null) {
-    conditions.push("status = ?");
+    conditions.push(`${hasScope ? "+" : ""}status = ?`);
     bindings.push(status);
   }
   const kind = intFilter(params.kind);
   if (kind !== null) {
-    conditions.push("kind = ?");
+    conditions.push(`${hasScope ? "+" : ""}kind = ?`);
     bindings.push(kind);
   }
   const since = validateNanos("since", params.since);
@@ -1269,21 +1297,23 @@ export async function searchMetadata(
     const plumbing = TELEMETRY_PLUMBING_NAMES.map(n => `'${n}'`).join(", ");
     conditions.push(`spans.name NOT LIKE 'hook:%' AND spans.name NOT IN (${plumbing})`);
   }
+  const hasTrace = Boolean(params.trace_id);
+  const hasScope = hasTrace || Boolean(params.session_id);
   if (params.trace_id) {
     conditions.push(`spans.trace_id = ${bind(params.trace_id)}`);
   }
   if (params.turn_id) {
-    conditions.push(`spans.turn_id = ${bind(params.turn_id)}`);
+    conditions.push(`${hasScope ? "+" : ""}spans.turn_id = ${bind(params.turn_id)}`);
   }
   if (params.session_id) {
-    conditions.push(`spans.session_id = ${bind(params.session_id)}`);
+    conditions.push(`${hasTrace ? "+" : ""}spans.session_id = ${bind(params.session_id)}`);
   }
   if (params.harness) {
-    conditions.push(`spans.harness = ${bind(params.harness)}`);
+    conditions.push(`${hasScope ? "+" : ""}spans.harness = ${bind(params.harness)}`);
   }
   if (params.tool_name) {
     const sub: (string | number)[] = [];
-    const expr = buildPatternFilter("tool_name", params.tool_name, sub).replace(/\btool_name\b/g, "spans.tool_name");
+    const expr = buildPatternFilter("tool_name", params.tool_name, sub, hasScope).replace(/\btool_name\b/g, "spans.tool_name");
     conditions.push(renumber(expr, sub));
   }
   if (params.tool_category) {
@@ -1291,16 +1321,16 @@ export async function searchMetadata(
   }
   if (params.name) {
     const sub: (string | number)[] = [];
-    const expr = buildPatternFilter("name", params.name, sub).replace(/\bname\b/g, "spans.name");
+    const expr = buildPatternFilter("name", params.name, sub, hasScope).replace(/\bname\b/g, "spans.name");
     conditions.push(renumber(expr, sub));
   }
   const normalizedStatus = statusFilter(params.status);
   if (normalizedStatus !== null) {
-    conditions.push(`spans.status = ${bind(normalizedStatus)}`);
+    conditions.push(`${hasScope ? "+" : ""}spans.status = ${bind(normalizedStatus)}`);
   }
   const kind = intFilter(params.kind);
   if (kind !== null) {
-    conditions.push(`spans.kind = ${bind(kind)}`);
+    conditions.push(`${hasScope ? "+" : ""}spans.kind = ${bind(kind)}`);
   }
   const since = validateNanos("since", params.since);
   const until = validateNanos("until", params.until);
@@ -1462,7 +1492,9 @@ export async function stats(
   tenantId: string,
   params: { trace_id?: string | null; turn_id?: string | null } = {},
 ): Promise<ToolStat[]> {
-  const conditions: string[] = ["tenant_id = ?", `(${TOOL_EXECUTION})`];
+  const scoped = Boolean(params.trace_id || params.turn_id);
+  const toolFilter = scoped ? TOOL_EXECUTION.replace("tool_name IS NOT NULL", "+tool_name IS NOT NULL") : TOOL_EXECUTION;
+  const conditions: string[] = ["tenant_id = ?", `(${toolFilter})`];
   const bindings: string[] = [tenantId];
   if (params.trace_id) {
     requireTraceId(params.trace_id);
@@ -1480,24 +1512,26 @@ export async function stats(
        SUM(status = 2) AS error_count,
        AVG(
          CASE
-           WHEN end_unix_nano IS NOT NULL AND NOT (EXISTS (
-             SELECT 1 FROM json_each(attrs_json) a
-             WHERE json_extract(a.value, '$.key') = 'gently.tool_state'
-               AND json_extract(a.value, '$.value.stringValue') = 'open'
-           ) AND NOT EXISTS (
-             SELECT 1 FROM json_each(attrs_json) a
-             WHERE (json_extract(a.value, '$.key') = 'gently.tool_state'
-               AND json_extract(a.value, '$.value.stringValue') = 'closed')
-               OR (json_extract(a.value, '$.key') = 'gently.event'
-                 AND json_extract(a.value, '$.value.stringValue') IN ('PostToolUse', 'PostToolUseFailure'))
-           ))
+           WHEN end_unix_nano IS NOT NULL AND NOT (
+             attrs_json LIKE '%gently.tool_state%' AND attrs_json LIKE '%open%' AND EXISTS (
+               SELECT 1 FROM json_each(attrs_json) a
+               WHERE json_extract(a.value, '$.key') = 'gently.tool_state'
+                 AND json_extract(a.value, '$.value.stringValue') = 'open'
+             ) AND NOT EXISTS (
+               SELECT 1 FROM json_each(attrs_json) a
+               WHERE (json_extract(a.value, '$.key') = 'gently.tool_state'
+                 AND json_extract(a.value, '$.value.stringValue') = 'closed')
+                 OR (json_extract(a.value, '$.key') = 'gently.event'
+                   AND json_extract(a.value, '$.value.stringValue') IN ('PostToolUse', 'PostToolUseFailure'))
+             )
+           )
            THEN (CAST(end_unix_nano AS REAL) - CAST(start_unix_nano AS REAL)) / 1e6
            ELSE NULL
          END
        ) AS avg_duration_ms
      FROM spans
      WHERE ${conditions.join(" AND ")}
-     GROUP BY tool_name
+     GROUP BY ${scoped ? "+tool_name" : "tool_name"}
      ORDER BY span_count DESC`,
   ).bind(...bindings).all<ToolStat>();
   return result.results;
