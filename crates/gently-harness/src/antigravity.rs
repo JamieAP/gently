@@ -268,9 +268,9 @@ fn antigravity_attrs(
             attrs.push(("gently.agent_type".into(), kind));
         }
         let root_id = str_field(raw, "rootConversationId");
-        if let Some(parent_id) = str_field(raw, "parentConversationId").filter(|p| {
-            !p.is_empty() && p != id && root_id.as_deref() != Some(p.as_str())
-        }) {
+        if let Some(parent_id) = str_field(raw, "parentConversationId")
+            .filter(|p| !p.is_empty() && p != id && root_id.as_deref() != Some(p.as_str()))
+        {
             attrs.push(("gently.parent_agent_id".into(), parent_id));
         }
     }

@@ -77,18 +77,15 @@ pub fn responses_from_lines(
     let mut consumed = 0;
     while let Some(end) = bytes[consumed..].iter().position(|b| *b == b'\n') {
         let line = &bytes[consumed..consumed + end];
-        if let Some((step, response)) = serde_json::from_slice::<Value>(line)
-            .ok()
-            .and_then(|val| {
-                usage_op(
-                    &val,
-                    conversation_id,
-                    parent,
-                    &mut last_model,
-                    fallback_model,
-                )
-            })
-        {
+        if let Some((step, response)) = serde_json::from_slice::<Value>(line).ok().and_then(|val| {
+            usage_op(
+                &val,
+                conversation_id,
+                parent,
+                &mut last_model,
+                fallback_model,
+            )
+        }) {
             match found.iter().position(|(seen, _)| *seen == step) {
                 Some(at) => found[at].1 = response,
                 None if found.len() == limits.responses => break,
@@ -295,7 +292,10 @@ mod tests {
             ("gently.usage.cache_read_input_tokens", "0"),
             ("gently.usage.output_tokens", "250"),
         ] {
-            assert!(attrs(&responses[0].op).contains(&(k.into(), v.into())), "{k}");
+            assert!(
+                attrs(&responses[0].op).contains(&(k.into(), v.into())),
+                "{k}"
+            );
         }
 
         // Second step is ERROR status.
@@ -306,8 +306,10 @@ mod tests {
                 ..
             }
         ));
-        assert!(attrs(&responses[1].op)
-            .contains(&("gently.usage.cache_read_input_tokens".into(), "12500".into())));
+        assert!(attrs(&responses[1].op).contains(&(
+            "gently.usage.cache_read_input_tokens".into(),
+            "12500".into()
+        )));
 
         // Third step is CHECKPOINT inheriting the last seen model.
         let cp_attrs = attrs(&responses[2].op);
@@ -338,8 +340,7 @@ mod tests {
             Some("model-ag-main"),
         )
         .unwrap();
-        assert!(attrs(&with_concrete.op)
-            .contains(&("gently.model".into(), "model-ag-main".into())));
+        assert!(attrs(&with_concrete.op).contains(&("gently.model".into(), "model-ag-main".into())));
 
         let (_, with_auto) = usage_op(
             &line,
@@ -349,7 +350,9 @@ mod tests {
             Some("auto"),
         )
         .unwrap();
-        assert!(!attrs(&with_auto.op).iter().any(|(k, _)| k == "gently.model"));
+        assert!(!attrs(&with_auto.op)
+            .iter()
+            .any(|(k, _)| k == "gently.model"));
     }
 
     #[test]
@@ -374,7 +377,8 @@ mod tests {
 
         // CANCELED maps to Status::Unset.
         let canceled = planner(4, 100, 50, 20, "CANCELED");
-        let (_, resp) = usage_op(&canceled, "c1", &RequestParent::Context, &mut last, None).unwrap();
+        let (_, resp) =
+            usage_op(&canceled, "c1", &RequestParent::Context, &mut last, None).unwrap();
         assert!(matches!(
             resp.op,
             SpanOp::ModelRequest {

@@ -389,7 +389,9 @@ fn large_raw_payload_is_chunked_encrypted_and_reassembled() {
     assert_eq!(store.capture_snapshot().unwrap().counts["encrypted"], 1);
     let pending = store.open_span_attributes().unwrap();
     assert_eq!(pending.len(), 2);
-    assert!(pending.iter().any(|(_, a)| a.contains("gently.prompt.raw_ref")));
+    assert!(pending
+        .iter()
+        .any(|(_, a)| a.contains("gently.prompt.raw_ref")));
 
     let database = rusqlite::Connection::open(runtime(dir.path()).join("state.db")).unwrap();
     let mut statement = database
@@ -2358,7 +2360,10 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
             .env("GENTLY_STATE_DIR", state)
             .env("GENTLY_TENANT_ID", "personal")
             .env("GENTLY_DEVICE_ID", "capture-host")
-            .env("GENTLY_CAPTURE_USAGE", if capture_usage { "1" } else { "0" })
+            .env(
+                "GENTLY_CAPTURE_USAGE",
+                if capture_usage { "1" } else { "0" },
+            )
             .env_remove("GENTLY_TOKEN")
             .env_remove("GENTLY_COLLECTOR_URL")
             .write_stdin(payload.to_string())
@@ -2541,21 +2546,33 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
     let s1 = by_id("ag:ag-root:1");
     assert_eq!(attr(s1, "gently.model").as_deref(), Some("model-ag-main"));
     assert_eq!(attr(s1, "gently.turn_id").as_deref(), Some("turn:1"));
-    assert_eq!(attr(s1, "gently.usage.input_tokens").as_deref(), Some("12000"));
+    assert_eq!(
+        attr(s1, "gently.usage.input_tokens").as_deref(),
+        Some("12000")
+    );
     assert_eq!(
         attr(s1, "gently.usage.cache_read_input_tokens").as_deref(),
         Some("0")
     );
-    assert_eq!(attr(s1, "gently.usage.output_tokens").as_deref(), Some("250"));
+    assert_eq!(
+        attr(s1, "gently.usage.output_tokens").as_deref(),
+        Some("250")
+    );
 
     let s_cp = by_id("ag:ag-root:4");
-    assert_eq!(attr(s_cp, "gently.request_kind").as_deref(), Some("compaction"));
+    assert_eq!(
+        attr(s_cp, "gently.request_kind").as_deref(),
+        Some("compaction")
+    );
     assert_eq!(attr(s_cp, "gently.model").as_deref(), Some("model-ag-main"));
     assert_eq!(attr(s_cp, "gently.turn_id").as_deref(), Some("turn:1"));
 
     let c1 = by_id("ag:ag-child:1");
     assert_eq!(attr(c1, "gently.agent_id").as_deref(), Some("ag-child"));
-    assert_eq!(attr(c1, "gently.turn_id").as_deref(), Some("agent:ag-child:turn:1"));
+    assert_eq!(
+        attr(c1, "gently.turn_id").as_deref(),
+        Some("agent:ag-child:turn:1")
+    );
 
     let c_cp = by_id("ag:ag-child:2");
     assert_eq!(attr(c_cp, "gently.agent_id").as_deref(), Some("ag-child"));
@@ -2828,14 +2845,23 @@ fn antigravity_live_subagent_enriches_agent_type_and_nested_parent_from_summarie
         Some(expected_parent.as_str()),
         "nested subagent should parent under agent:mid-conv"
     );
-    assert_eq!(attr(agent_span, "gently.agent_type").as_deref(), Some("research"));
+    assert_eq!(
+        attr(agent_span, "gently.agent_type").as_deref(),
+        Some("research")
+    );
 
     let usage_span = all_spans
         .iter()
         .find(|s| s["name"] == "model_request")
         .expect("model_request usage span");
-    assert_eq!(attr(usage_span, "gently.agent_id").as_deref(), Some("leaf-conv"));
-    assert_eq!(attr(usage_span, "gently.agent_type").as_deref(), Some("research"));
+    assert_eq!(
+        attr(usage_span, "gently.agent_id").as_deref(),
+        Some("leaf-conv")
+    );
+    assert_eq!(
+        attr(usage_span, "gently.agent_type").as_deref(),
+        Some("research")
+    );
 }
 
 #[test]
@@ -2885,7 +2911,10 @@ fn claude_subagent_stop_catches_up_trailing_main_transcript_response() {
         "transcript_path": main_tr.display().to_string()
     }));
     // Append a trailing main response AFTER Stop, before SubagentStop fires.
-    let mut f = std::fs::OpenOptions::new().append(true).open(&main_tr).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&main_tr)
+        .unwrap();
     use std::io::Write;
     writeln!(
         f,
@@ -3006,7 +3035,10 @@ fn codex_stop_catches_up_compaction_usage_from_rollout_incrementally() {
                 .flatten()
         })
     };
-    assert_eq!(attr("gently.response_id").as_deref(), Some("resp_compact_1"));
+    assert_eq!(
+        attr("gently.response_id").as_deref(),
+        Some("resp_compact_1")
+    );
     assert_eq!(attr("gently.request_kind").as_deref(), Some("compaction"));
     assert_eq!(attr("gently.model").as_deref(), Some("model-codex-1"));
     assert_eq!(attr("gently.usage.copied").as_deref(), Some("true"));

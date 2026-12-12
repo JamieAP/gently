@@ -39,14 +39,10 @@ pub fn apply(
     let needs_session = parsed.ops.iter().any(|op| {
         !matches!(op, SpanOp::ModelRequest { .. })
             && !(parsed.agent_id.is_none()
-                && matches!(
-                    op,
-                    SpanOp::OpenSession { .. } | SpanOp::CloseSession { .. }
-                ))
+                && matches!(op, SpanOp::OpenSession { .. } | SpanOp::CloseSession { .. }))
     });
-    let infer_session = needs_session
-        && store.peek_open(root, "session")?.is_none()
-        && !store.scope_seen(root)?;
+    let infer_session =
+        needs_session && store.peek_open(root, "session")?.is_none() && !store.scope_seen(root)?;
 
     for op in &parsed.ops {
         let before = emitted.len();
@@ -395,10 +391,8 @@ pub fn apply(
                         None,
                     );
                     if !closed.attributes.iter().any(|(k, _)| k == "gently.turn_id") {
-                        closed.attributes = merge_attrs(
-                            closed.attributes,
-                            &turn_attrs(Some(&child_turn_id), None),
-                        );
+                        closed.attributes =
+                            merge_attrs(closed.attributes, &turn_attrs(Some(&child_turn_id), None));
                     }
                     deferred.push(closed);
                 }
@@ -430,7 +424,8 @@ pub fn apply(
                             attrs,
                             None,
                         );
-                        span.parent_span_id = span.parent_span_id.or_else(|| Some(fallback_parent()));
+                        span.parent_span_id =
+                            span.parent_span_id.or_else(|| Some(fallback_parent()));
                         span
                     }
                     None => {
@@ -1262,7 +1257,11 @@ mod tests {
                 // A child without a caller ID also needs an observed turn parent
                 // (plus one-time inferred session root when SessionStart was missed).
                 let first = apply(&s, &event(first_event), 100).unwrap();
-                assert_eq!(first.len(), 3, "{first_event} must emit its missing parents");
+                assert_eq!(
+                    first.len(),
+                    3,
+                    "{first_event} must emit its missing parents"
+                );
                 assert_eq!(first[0].name, "turn:0");
                 assert!(first[0]
                     .attributes

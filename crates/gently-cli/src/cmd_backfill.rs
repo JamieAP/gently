@@ -829,9 +829,8 @@ struct AntigravitySummary {
 /// Accepts either `~/.gemini` (containing `antigravity-cli`, `antigravity`,
 /// `antigravity-ide`) or a single surface directory directly containing `brain/`.
 fn antigravity_surfaces(gemini_dir: &Path) -> Vec<PathBuf> {
-    let is_real_dir = |p: &Path| {
-        std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_dir())
-    };
+    let is_real_dir =
+        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_dir());
     if !is_real_dir(gemini_dir) {
         return Vec::new();
     }
@@ -924,53 +923,54 @@ fn load_antigravity_summaries(surface: &Path) -> HashMap<String, AntigravitySumm
     }
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let query_summaries = |conn: &rusqlite::Connection| -> Option<HashMap<String, AntigravitySummary>> {
-        let _ = conn.busy_timeout(Duration::from_millis(250));
-        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
-        let mut stmt = conn
-            .prepare(
-                "SELECT conversation_id, parent_conversation_id, agent_name, workspace_uris
+    let query_summaries =
+        |conn: &rusqlite::Connection| -> Option<HashMap<String, AntigravitySummary>> {
+            let _ = conn.busy_timeout(Duration::from_millis(250));
+            let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT conversation_id, parent_conversation_id, agent_name, workspace_uris
                  FROM conversation_summaries",
-            )
-            .ok()?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .ok()?;
-        let mut out = HashMap::new();
-        for row in rows.flatten() {
-            let (conv_id, parent_id, agent_name, workspace_uris) = row;
-            if !is_id(&conv_id) {
-                continue;
+                )
+                .ok()?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .ok()?;
+            let mut out = HashMap::new();
+            for row in rows.flatten() {
+                let (conv_id, parent_id, agent_name, workspace_uris) = row;
+                if !is_id(&conv_id) {
+                    continue;
+                }
+                let parent_id = parent_id.filter(|id| !id.is_empty() && is_id(id));
+                let agent_name = agent_name.filter(|kind| {
+                    (1..=64).contains(&kind.len())
+                        && kind
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+                });
+                let cwds = workspace_uris
+                    .as_deref()
+                    .map(parse_workspace_uris)
+                    .unwrap_or_default();
+                out.insert(
+                    conv_id,
+                    AntigravitySummary {
+                        parent_id,
+                        agent_name,
+                        cwds,
+                    },
+                );
             }
-            let parent_id = parent_id.filter(|id| !id.is_empty() && is_id(id));
-            let agent_name = agent_name.filter(|kind| {
-                (1..=64).contains(&kind.len())
-                    && kind
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-            });
-            let cwds = workspace_uris
-                .as_deref()
-                .map(parse_workspace_uris)
-                .unwrap_or_default();
-            out.insert(
-                conv_id,
-                AntigravitySummary {
-                    parent_id,
-                    agent_name,
-                    cwds,
-                },
-            );
-        }
-        Some(out)
-    };
+            Some(out)
+        };
     if let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) {
         if let Some(out) = query_summaries(&conn) {
             return out;
@@ -1164,9 +1164,8 @@ fn read_antigravity(
         }
     }
     // Root conversations before child subagents, then by path.
-    discovered.sort_by(|a, b| {
-        (a.conv_id != a.root_id, &a.path).cmp(&(b.conv_id != b.root_id, &b.path))
-    });
+    discovered
+        .sort_by(|a, b| (a.conv_id != a.root_id, &a.path).cmp(&(b.conv_id != b.root_id, &b.path)));
     let total = discovered.len();
     let mut found = Vec::new();
     for (index, item) in discovered.into_iter().enumerate() {
@@ -1978,7 +1977,11 @@ mod tests {
             "conv-1/transcript.jsonl",
             "bad id/.system_generated/logs/transcript.jsonl",
         ] {
-            assert_eq!(classify_antigravity(brain, &brain.join(other)), None, "{other}");
+            assert_eq!(
+                classify_antigravity(brain, &brain.join(other)),
+                None,
+                "{other}"
+            );
         }
         assert_eq!(
             parse_workspace_uris(r#"["file:///Users/u/dev/my%20repo"]"#),

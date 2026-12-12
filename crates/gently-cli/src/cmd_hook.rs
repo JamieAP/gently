@@ -452,10 +452,12 @@ fn usage_sources(
                         {
                             known.agent_type = Some(kind.to_owned());
                         } else if known.agent_type.is_none() {
-                            if let Some((_, Some(kind))) = crate::cmd_backfill::lookup_antigravity_summary(
-                                std::path::Path::new(&known.path),
-                                agent_id,
-                            ) {
+                            if let Some((_, Some(kind))) =
+                                crate::cmd_backfill::lookup_antigravity_summary(
+                                    std::path::Path::new(&known.path),
+                                    agent_id,
+                                )
+                            {
                                 known.agent_type = Some(kind);
                             }
                         }
@@ -752,14 +754,13 @@ pub(crate) fn credit_with_precision(
                     let scope = format!("{}:{reader}:agent:{}:{id}", reader.len(), id.len());
                     store.turn_at(&scope, lookup_at).ok().flatten()
                 })
-                .map_or_else(
-                    || store.turn_at(reader, lookup_at),
-                    |turn| Ok(Some(turn)),
-                );
+                .map_or_else(|| store.turn_at(reader, lookup_at), |turn| Ok(Some(turn)));
             match turn {
                 Ok(Some(turn)) => crate::transcript_usage::stamp_turn(&mut response, &turn),
                 Ok(None) => {}
-                Err(_err) => tracing::warn!("turn boundaries unavailable; usage left without a turn"),
+                Err(_err) => {
+                    tracing::warn!("turn boundaries unavailable; usage left without a turn")
+                }
             }
         }
         (false, None) => {}
@@ -1083,9 +1084,10 @@ fn enrich_antigravity_agent_metadata(raw: &serde_json::Value, parsed: &mut Parse
     else {
         return;
     };
-    let Some((parent_id, agent_name)) =
-        crate::cmd_backfill::lookup_antigravity_summary(std::path::Path::new(transcript_path_str), agent_id)
-    else {
+    let Some((parent_id, agent_name)) = crate::cmd_backfill::lookup_antigravity_summary(
+        std::path::Path::new(transcript_path_str),
+        agent_id,
+    ) else {
         return;
     };
     let parent_agent = parent_id.filter(|pid| pid != &parsed.session_id && pid != agent_id);
