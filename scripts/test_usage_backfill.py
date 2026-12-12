@@ -730,19 +730,19 @@ class UsageBackfillEndToEnd(unittest.TestCase):
         root_path = self.write_ag_transcript(root_id, [
             {"step_index": 0, "type": "USER_INPUT", "created_at": iso(at), "content": CONTENT},
             {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(at + timedelta(seconds=1)),
-             "model": "gemini-4-neon-high", "input_tokens": 12_000, "cache_read_tokens": 0, "output_tokens": 250,
+             "model": "model-ag-main", "input_tokens": 12_000, "cache_read_tokens": 0, "output_tokens": 250,
              "content": CONTENT, "thinking": CONTENT},
             {"step_index": 4, "type": "CHECKPOINT", "status": "DONE", "created_at": iso(at + timedelta(seconds=2)),
              "input_tokens": 3_000, "cache_read_tokens": 12_250, "output_tokens": 600, "content": CONTENT},
         ])
         self.write_ag_transcript(child_id, [
             {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(at + timedelta(seconds=3)),
-             "model": "gemini-flash-worker-agy", "input_tokens": 400, "cache_read_tokens": 1_000, "output_tokens": 80,
+             "model": "model-ag-worker", "input_tokens": 400, "cache_read_tokens": 1_000, "output_tokens": 80,
              "content": CONTENT},
         ])
         self.write_ag_transcript(excl_id, [
             {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(at + timedelta(seconds=4)),
-             "model": "gemini-4-neon-high", "input_tokens": 99, "cache_read_tokens": 0, "output_tokens": 11,
+             "model": "model-ag-main", "input_tokens": 99, "cache_read_tokens": 0, "output_tokens": 11,
              "content": CONTENT},
         ])
         self.write_ag_summaries([
@@ -773,10 +773,10 @@ class UsageBackfillEndToEnd(unittest.TestCase):
         child_call = by_key[f"response:ag:{child_id}:1"]
         self.assertEqual((root_call["harness"], root_call["model"], root_call["input_tokens"],
                           root_call["cache_read_tokens"], root_call["output_tokens"], root_call["prompt_tokens"]),
-                         ("antigravity", "gemini-4-neon-high", 12_000, 0, 250, 12_000))
+                         ("antigravity", "model-ag-main", 12_000, 0, 250, 12_000))
         self.assertEqual((cp_call["model"], cp_call["input_tokens"], cp_call["cache_read_tokens"],
                           cp_call["output_tokens"], cp_call["prompt_tokens"]),
-                         ("gemini-4-neon-high", 3_000, 12_250, 600, 15_250))
+                         ("model-ag-main", 3_000, 12_250, 600, 15_250))
         self.assertEqual((child_call["agent_id"], child_call["agent_type"], child_call["cwd"],
                           child_call["input_tokens"], child_call["cache_read_tokens"], child_call["prompt_tokens"]),
                          (child_id, "research", "/invented/ag-alpha", 400, 1_000, 1_400))
@@ -792,7 +792,7 @@ class UsageBackfillEndToEnd(unittest.TestCase):
         live_root = "bf-ag-live"
         live_path = self.write_ag_transcript(live_root, [
             {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(live_at),
-             "model": "gemini-4-neon-high", "input_tokens": 500, "cache_read_tokens": 200, "output_tokens": 40,
+             "model": "model-ag-main", "input_tokens": 500, "cache_read_tokens": 200, "output_tokens": 40,
              "content": CONTENT},
         ])
         self.write_ag_summaries([(live_root, "", "", json.dumps(["file:///invented/ag-live"]))])
@@ -808,11 +808,11 @@ class UsageBackfillEndToEnd(unittest.TestCase):
         self.hook(live2, "antigravity", {"hookEventName": "PreInvocation", "conversationId": live_root,
                                          "rootConversationId": live_root, "invocationNum": 0,
                                          "cwd": "/invented/ag-live", "transcriptPath": str(live_path),
-                                         "modelName": "gemini-4-neon-high"})
+                                         "modelName": "model-ag-main"})
         self.hook(live2, "antigravity", {"hookEventName": "Stop", "conversationId": live_root,
                                          "rootConversationId": live_root, "cwd": "/invented/ag-live",
                                          "transcriptPath": str(live_path), "terminationReason": "NO_TOOL_CALL",
-                                         "modelName": "gemini-4-neon-high"})
+                                         "modelName": "model-ag-main"})
         self.export(live2)
         after_rows = self.counted(live_root)
         self.assertEqual(len(after_rows), 1, "live + backfill must converge to one counted response")

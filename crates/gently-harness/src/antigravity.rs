@@ -384,7 +384,7 @@ mod tests {
                 "rootConversationId": "conv-1",
                 "workspacePaths": ["/workspace/demo"],
                 "transcriptPath": "/tmp/transcript.jsonl",
-                "modelName": "gemini-4-carbon-low",
+                "modelName": "model-ag-main",
                 "lastUserInput": "private prompt must not leak"
             }))
             .unwrap();
@@ -399,7 +399,7 @@ mod tests {
         match &parsed.ops[..] {
             [SpanOp::OpenSession { attrs }] => {
                 assert!(attrs.contains(&("gently.event".into(), "SessionStart".into())));
-                assert!(attrs.contains(&("gently.model".into(), "gemini-4-carbon-low".into())));
+                assert!(attrs.contains(&("gently.model".into(), "model-ag-main".into())));
                 let rendered = format!("{attrs:?}");
                 assert!(!rendered.contains("private prompt"));
                 assert!(!rendered.contains("gently.prompt.bytes"));

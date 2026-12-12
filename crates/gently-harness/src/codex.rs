@@ -529,11 +529,11 @@ mod tests {
         // SessionStart carries both `model` and `source`.
         let parsed = Codex
             .parse(&json!({"hook_event_name":"SessionStart","session_id":"s",
-                "model":"gpt-5.5","source":"resume"}))
+                "model":"gpt-test","source":"resume"}))
             .unwrap();
         let attrs = format!("{:?}", parsed.ops);
         assert!(attrs.contains("gently.model"));
-        assert!(attrs.contains("gpt-5.5"));
+        assert!(attrs.contains("gpt-test"));
         assert!(attrs.contains("gently.source"));
         assert!(attrs.contains("resume"));
 
@@ -541,12 +541,12 @@ mod tests {
         let parsed = Codex
             .parse(
                 &json!({"hook_event_name":"UserPromptSubmit","session_id":"s",
-                "turn_id":"t1","model":"gpt-5.5-codex"}),
+                "turn_id":"t1","model":"gpt-test-codex"}),
             )
             .unwrap();
         let attrs = format!("{:?}", parsed.ops);
         assert!(attrs.contains("gently.model"));
-        assert!(attrs.contains("gpt-5.5-codex"));
+        assert!(attrs.contains("gpt-test-codex"));
         assert!(!attrs.contains("gently.source"));
     }
 
@@ -783,7 +783,7 @@ mod tests {
             "agent_id": "019e0000-0000-7000-8000-0000000child", "agent_type": "worker",
         });
         if with_model {
-            v["model"] = json!("gpt-5.5");
+            v["model"] = json!("gpt-test");
         }
         if event == "PostToolUse" {
             v["tool_response"] = json!("ok");

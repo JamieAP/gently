@@ -2027,21 +2027,21 @@ mod tests {
     #[test]
     fn antigravity_tokens_keep_uncached_input_and_cache_read() {
         let attrs: Attrs = [
-            ("gently.usage.input_tokens", "2727"),
-            ("gently.usage.cache_read_input_tokens", "12619"),
-            ("gently.usage.output_tokens", "374"),
+            ("gently.usage.input_tokens", "2500"),
+            ("gently.usage.cache_read_input_tokens", "12500"),
+            ("gently.usage.output_tokens", "400"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .to_vec();
         assert_eq!(
             Tokens::of(ANTIGRAVITY, &attrs),
             Tokens {
-                input: 2727,
-                cache_read: 12619,
+                input: 2500,
+                cache_read: 12500,
                 cache_write: 0,
                 cache_write_5m: 0,
                 cache_write_1h: 0,
-                output: 374,
+                output: 400,
                 reasoning: 0,
             }
         );

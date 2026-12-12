@@ -963,7 +963,7 @@ fn antigravity_hooks_capture_lifecycle_receipts_and_encrypted_raw_with_empty_std
     let dir = tempfile::tempdir().unwrap();
     enrollment(dir.path());
     let payloads = [
-        r#"{"hookEventName":"SessionStart","conversationId":"ag-1","rootConversationId":"ag-1","cwd":"/workspace/demo","modelName":"gemini-4-carbon-low","transcriptPath":"/tmp/t.jsonl"}"#,
+        r#"{"hookEventName":"SessionStart","conversationId":"ag-1","rootConversationId":"ag-1","cwd":"/workspace/demo","modelName":"model-ag-main","transcriptPath":"/tmp/t.jsonl"}"#,
         r#"{"hookEventName":"PreInvocation","conversationId":"ag-1","rootConversationId":"ag-1","invocationNum":0,"initialNumSteps":1,"lastUserInput":"private antigravity prompt"}"#,
         r#"{"hookEventName":"PreToolUse","conversationId":"ag-1","rootConversationId":"ag-1","stepIdx":2,"toolCall":{"id":"call_ag_1","name":"run_command","args":{"CommandLine":"private_cmd"}}}"#,
         r#"{"hookEventName":"PostToolUse","conversationId":"ag-1","rootConversationId":"ag-1","stepIdx":2,"error":"","result":"private tool output","toolCall":{"id":"call_ag_1","name":"run_command","args":{"CommandLine":"private_cmd"}}}"#,
@@ -2313,12 +2313,10 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    // Format current UTC second so PreInvocation (at `now_nanos`) and the
-    // second-precision `created_at` fall in the same wall-clock second.
+    // Place synthetic transcript timestamps safely after the upcoming
+    // `PreInvocation` subprocesses so parallel test load never crosses a
+    // second boundary into a pre-turn timestamp.
     let utc_iso = |secs: u64| {
-        // Use chrono-free civil conversion via python/rust? Simple known epoch:
-        // Or record turn start via PreInvocation and place created_at at `now_secs + 1`?
-        // Using `now_secs` directly tests same-second tolerance too!
         let days = (secs / 86_400) as i64;
         let rem = secs % 86_400;
         let hour = rem / 3_600;
@@ -2343,11 +2341,11 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
         "source": "MODEL",
         "type": "PLANNER_RESPONSE",
         "status": "DONE",
-        "created_at": utc_iso(now_secs),
-        "model": "gemini-4-neon-high",
-        "input_tokens": 12_618,
+        "created_at": utc_iso(now_secs + 5),
+        "model": "model-ag-main",
+        "input_tokens": 12_000,
         "cache_read_tokens": 0,
-        "output_tokens": 229,
+        "output_tokens": 250,
         "content": "synthetic private reply",
         "thinking": "synthetic private thinking"
     });
@@ -2395,7 +2393,7 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
             "invocationNum": 0,
             "cwd": "/workspace/demo",
             "transcriptPath": root_tr.display().to_string(),
-            "modelName": "gemini-4-neon-high"
+            "modelName": "model-ag-main"
         }),
         true,
     );
@@ -2408,7 +2406,7 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
             "invocationNum": 0,
             "cwd": "/workspace/demo",
             "transcriptPath": root_tr.display().to_string(),
-            "modelName": "gemini-4-neon-high"
+            "modelName": "model-ag-main"
         }),
         true,
     );
@@ -2420,8 +2418,8 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
         "source": "MODEL",
         "type": "PLANNER_RESPONSE",
         "status": "DONE",
-        "created_at": utc_iso(now_secs + 1),
-        "model": "gemini-flash-worker-agy",
+        "created_at": utc_iso(now_secs + 6),
+        "model": "model-ag-worker",
         "input_tokens": 400,
         "cache_read_tokens": 1_000,
         "output_tokens": 60,
@@ -2437,7 +2435,7 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
             "invocationNum": 0,
             "cwd": "/workspace/demo",
             "transcriptPath": child_tr.display().to_string(),
-            "modelName": "gemini-flash-worker-agy"
+            "modelName": "model-ag-worker"
         }),
         true,
     );
@@ -2449,7 +2447,7 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
             "rootConversationId": "ag-root",
             "cwd": "/workspace/demo",
             "transcriptPath": child_tr.display().to_string(),
-            "modelName": "gemini-flash-worker-agy",
+            "modelName": "model-ag-worker",
             "terminationReason": "NO_TOOL_CALL"
         }),
         true,
@@ -2461,9 +2459,9 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
         "source": "SYSTEM",
         "type": "CHECKPOINT",
         "status": "DONE",
-        "created_at": utc_iso(now_secs + 2),
+        "created_at": utc_iso(now_secs + 7),
         "input_tokens": 3_000,
-        "cache_read_tokens": 12_847,
+        "cache_read_tokens": 12_500,
         "output_tokens": 500,
         "content": "synthetic checkpoint summary"
     });
@@ -2472,8 +2470,8 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
         "source": "MODEL",
         "type": "PLANNER_RESPONSE",
         "status": "ERROR",
-        "created_at": utc_iso(now_secs + 2),
-        "model": "gemini-flash-worker-agy",
+        "created_at": utc_iso(now_secs + 7),
+        "model": "model-ag-worker",
         "input_tokens": 100,
         "cache_read_tokens": 1_400,
         "output_tokens": 15,
@@ -2487,7 +2485,7 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
         "source": "SYSTEM",
         "type": "CHECKPOINT",
         "status": "DONE",
-        "created_at": utc_iso(now_secs + 2),
+        "created_at": utc_iso(now_secs + 7),
         "input_tokens": 200,
         "cache_read_tokens": 1_000,
         "output_tokens": 40,
@@ -2514,7 +2512,7 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
             "rootConversationId": "ag-root",
             "cwd": "/workspace/demo",
             "transcriptPath": root_tr.display().to_string(),
-            "modelName": "gemini-4-neon-high",
+            "modelName": "model-ag-main",
             "terminationReason": "NO_TOOL_CALL"
         }),
         true,
@@ -2541,18 +2539,18 @@ fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementall
     };
 
     let s1 = by_id("ag:ag-root:1");
-    assert_eq!(attr(s1, "gently.model").as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(attr(s1, "gently.model").as_deref(), Some("model-ag-main"));
     assert_eq!(attr(s1, "gently.turn_id").as_deref(), Some("turn:1"));
-    assert_eq!(attr(s1, "gently.usage.input_tokens").as_deref(), Some("12618"));
+    assert_eq!(attr(s1, "gently.usage.input_tokens").as_deref(), Some("12000"));
     assert_eq!(
         attr(s1, "gently.usage.cache_read_input_tokens").as_deref(),
         Some("0")
     );
-    assert_eq!(attr(s1, "gently.usage.output_tokens").as_deref(), Some("229"));
+    assert_eq!(attr(s1, "gently.usage.output_tokens").as_deref(), Some("250"));
 
     let s_cp = by_id("ag:ag-root:4");
     assert_eq!(attr(s_cp, "gently.request_kind").as_deref(), Some("compaction"));
-    assert_eq!(attr(s_cp, "gently.model").as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(attr(s_cp, "gently.model").as_deref(), Some("model-ag-main"));
     assert_eq!(attr(s_cp, "gently.turn_id").as_deref(), Some("turn:1"));
 
     let c1 = by_id("ag:ag-child:1");
@@ -2735,7 +2733,7 @@ fn antigravity_live_subagent_enriches_agent_type_and_nested_parent_from_summarie
             agent_name TEXT
         );
         INSERT INTO conversation_summaries VALUES ('root-conv', NULL, '');
-        INSERT INTO conversation_summaries VALUES ('mid-conv', 'root-conv', 'teamwork_orchestrator');
+        INSERT INTO conversation_summaries VALUES ('mid-conv', 'root-conv', 'orchestrator');
         INSERT INTO conversation_summaries VALUES ('leaf-conv', 'mid-conv', 'research');",
     )
     .unwrap();
@@ -2752,7 +2750,7 @@ fn antigravity_live_subagent_enriches_agent_type_and_nested_parent_from_summarie
                 "type": "PLANNER_RESPONSE",
                 "status": "DONE",
                 "created_at": "2026-04-01T12:00:05Z",
-                "model": "gemini-4-neon-high",
+                "model": "model-ag-main",
                 "input_tokens": 500,
                 "cache_read_tokens": 1000,
                 "output_tokens": 75
@@ -2949,7 +2947,7 @@ fn codex_stop_catches_up_compaction_usage_from_rollout_incrementally() {
             serde_json::json!({
                 "timestamp": "2026-04-01T12:00:01Z",
                 "type": "turn_context",
-                "payload": {"turn_id": "t1", "model": "gpt-6.3-astra", "cwd": "/w"}
+                "payload": {"turn_id": "t1", "model": "model-codex-1", "cwd": "/w"}
             }),
             serde_json::json!({
                 "timestamp": "2026-04-01T12:00:02Z",
@@ -3010,7 +3008,7 @@ fn codex_stop_catches_up_compaction_usage_from_rollout_incrementally() {
     };
     assert_eq!(attr("gently.response_id").as_deref(), Some("resp_compact_1"));
     assert_eq!(attr("gently.request_kind").as_deref(), Some("compaction"));
-    assert_eq!(attr("gently.model").as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(attr("gently.model").as_deref(), Some("model-codex-1"));
     assert_eq!(attr("gently.usage.copied").as_deref(), Some("true"));
     assert_eq!(attr("gently.usage.backfill").as_deref(), Some("original"));
 }

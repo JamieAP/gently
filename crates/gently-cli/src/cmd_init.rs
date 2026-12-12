@@ -1557,7 +1557,7 @@ mod codex_tests {
     use super::*;
 
     const EXISTING: &str = r#"# my codex config
-model = "gpt-5.5"
+model = "gpt-test"
 
 [features]
 multi_agent = true
@@ -1576,7 +1576,7 @@ trust_level = "trusted"
         let out = doc.to_string();
 
         assert!(out.contains("# my codex config"), "comment preserved");
-        assert!(out.contains("model = \"gpt-5.5\""));
+        assert!(out.contains("model = \"gpt-test\""));
         assert!(out.contains("multi_agent = true"));
         assert!(out.contains("[projects.\"/workspace/demo\"]"));
         assert!(out.contains("hooks = true"));

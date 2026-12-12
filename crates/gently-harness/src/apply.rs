@@ -2136,7 +2136,7 @@ mod tests {
                 "conversationId": "ag-root",
                 "rootConversationId": "ag-root",
                 "cwd": "/workspace/demo",
-                "modelName": "gemini-4-carbon-low"
+                "modelName": "model-ag-main"
             }))
             .unwrap(),
             100,
@@ -3133,7 +3133,7 @@ mod tests {
                 "conversationId": "mid",
                 "rootConversationId": "root",
                 "parentConversationId": "root",
-                "agentName": "teamwork_orchestrator"
+                "agentName": "orchestrator"
             }))
             .unwrap(),
             20,
@@ -3145,7 +3145,7 @@ mod tests {
         );
         assert!(mid_spans[0]
             .attributes
-            .contains(&("gently.agent_type".into(), "teamwork_orchestrator".into())));
+            .contains(&("gently.agent_type".into(), "orchestrator".into())));
 
         let leaf_spans = apply(
             &s,

@@ -92,7 +92,7 @@ def ag_stamp(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def ag_planner(step, at, input_tokens, cache_read, output_tokens, model="gemini-4-neon-high", status="DONE"):
+def ag_planner(step, at, input_tokens, cache_read, output_tokens, model="model-ag-main", status="DONE"):
     return json.dumps({
         "step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": status,
         "created_at": ag_stamp(at), "model": model, "input_tokens": input_tokens,
@@ -274,17 +274,17 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
         ])
         cls.hook("antigravity", {"hookEventName": "PreInvocation", "conversationId": "inv-ag-1",
                                  "rootConversationId": "inv-ag-1", "invocationNum": 0,
-                                 "cwd": ALPHA, "transcriptPath": str(ag_root), "modelName": "gemini-4-neon-high"})
+                                 "cwd": ALPHA, "transcriptPath": str(ag_root), "modelName": "model-ag-main"})
         cls.hook("antigravity", {"hookEventName": "PreInvocation", "conversationId": "inv-ag-child",
                                  "rootConversationId": "inv-ag-1", "invocationNum": 0,
-                                 "cwd": ALPHA, "transcriptPath": str(ag_child), "modelName": "gemini-flash-worker-agy"})
+                                 "cwd": ALPHA, "transcriptPath": str(ag_child), "modelName": "model-ag-worker"})
         ag_at = datetime.now(timezone.utc) + timedelta(seconds=1)
         ag_root.write_text("\n".join([
             ag_planner(1, ag_at, 1_000, 0, 200),
             ag_checkpoint(2, ag_at + timedelta(seconds=1), 500, 1_200, 100),
         ]) + "\n")
         ag_child.write_text(ag_planner(1, ag_at + timedelta(seconds=2), 300, 100, 50,
-                                       model="gemini-flash-worker-agy") + "\n")
+                                       model="model-ag-worker") + "\n")
         cls.hook("antigravity", {"hookEventName": "Stop", "conversationId": "inv-ag-child",
                                  "rootConversationId": "inv-ag-1", "cwd": ALPHA,
                                  "transcriptPath": str(ag_child), "terminationReason": "NO_TOOL_CALL"})
@@ -293,7 +293,7 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
                                  "transcriptPath": str(ag_root), "terminationReason": "NO_TOOL_CALL"})
         cls.hook("antigravity", {"hookEventName": "PreInvocation", "conversationId": "inv-ag-9",
                                  "rootConversationId": "inv-ag-9", "invocationNum": 0,
-                                 "cwd": EXCLUDED, "transcriptPath": str(ag_excl), "modelName": "gemini-4-neon-high"})
+                                 "cwd": EXCLUDED, "transcriptPath": str(ag_excl), "modelName": "model-ag-main"})
         ag_excl.write_text(ag_planner(1, ag_at + timedelta(seconds=3), 10, 0, 5) + "\n")
         cls.hook("antigravity", {"hookEventName": "Stop", "conversationId": "inv-ag-9",
                                  "rootConversationId": "inv-ag-9", "cwd": EXCLUDED,

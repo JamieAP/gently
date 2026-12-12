@@ -224,8 +224,8 @@ mod tests {
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
             "status": status,
-            "created_at": "2026-12-12T01:24:28Z",
-            "model": "gemini-4-neon-high",
+            "created_at": "2026-04-01T12:00:01Z",
+            "model": "model-ag-main",
             "input_tokens": input,
             "cache_read_tokens": cache_read,
             "output_tokens": output,
@@ -241,7 +241,7 @@ mod tests {
             "source": "SYSTEM",
             "type": "CHECKPOINT",
             "status": "DONE",
-            "created_at": "2026-12-12T01:25:00Z",
+            "created_at": "2026-04-01T12:00:30Z",
             "input_tokens": input,
             "cache_read_tokens": cache_read,
             "output_tokens": output,
@@ -257,11 +257,11 @@ mod tests {
     fn planner_and_checkpoint_emit_exclusive_usage_without_content() {
         let mut bytes = Vec::new();
         for value in [
-            json!({"step_index": 0, "type": "USER_INPUT", "content": "private prompt", "created_at": "2026-12-12T01:24:27Z"}),
-            planner(1, 12_618, 0, 229, "DONE"),
+            json!({"step_index": 0, "type": "USER_INPUT", "content": "private prompt", "created_at": "2026-04-01T12:00:00Z"}),
+            planner(1, 12_000, 0, 250, "DONE"),
             json!({"step_index": 2, "type": "GENERIC", "content": "private tool result"}),
-            planner(4, 2_727, 12_619, 374, "ERROR"),
-            checkpoint(9, 11_037, 507_601, 4_498),
+            planner(4, 2_500, 12_500, 400, "ERROR"),
+            checkpoint(9, 10_000, 500_000, 4_000),
         ] {
             bytes.extend(serde_json::to_vec(&value).unwrap());
             bytes.push(b'\n');
@@ -283,17 +283,17 @@ mod tests {
         };
         assert_eq!(key, "ag:conv-1:1");
         assert_eq!(*identity, RequestIdentity::Response);
-        assert_eq!(*at_unix_nano, Some(1_797_038_668_000_000_000));
+        assert_eq!(*at_unix_nano, Some(1_775_044_801_000_000_000));
         assert_eq!(*status, Status::Ok);
         for (k, v) in [
             ("gently.event", "TranscriptUsage"),
             ("gently.response_id", "ag:conv-1:1"),
             ("gently.step_index", "1"),
-            ("gently.model", "gemini-4-neon-high"),
+            ("gently.model", "model-ag-main"),
             ("gently.usage.source", "transcript"),
-            ("gently.usage.input_tokens", "12618"),
+            ("gently.usage.input_tokens", "12000"),
             ("gently.usage.cache_read_input_tokens", "0"),
-            ("gently.usage.output_tokens", "229"),
+            ("gently.usage.output_tokens", "250"),
         ] {
             assert!(attrs(&responses[0].op).contains(&(k.into(), v.into())), "{k}");
         }
@@ -307,19 +307,19 @@ mod tests {
             }
         ));
         assert!(attrs(&responses[1].op)
-            .contains(&("gently.usage.cache_read_input_tokens".into(), "12619".into())));
+            .contains(&("gently.usage.cache_read_input_tokens".into(), "12500".into())));
 
         // Third step is CHECKPOINT inheriting the last seen model.
         let cp_attrs = attrs(&responses[2].op);
         assert!(cp_attrs.contains(&("gently.response_id".into(), "ag:conv-1:9".into())));
         assert!(cp_attrs.contains(&("gently.request_kind".into(), "compaction".into())));
-        assert!(cp_attrs.contains(&("gently.model".into(), "gemini-4-neon-high".into())));
-        assert!(cp_attrs.contains(&("gently.usage.input_tokens".into(), "11037".into())));
+        assert!(cp_attrs.contains(&("gently.model".into(), "model-ag-main".into())));
+        assert!(cp_attrs.contains(&("gently.usage.input_tokens".into(), "10000".into())));
         assert!(cp_attrs.contains(&(
             "gently.usage.cache_read_input_tokens".into(),
-            "507601".into()
+            "500000".into()
         )));
-        assert!(cp_attrs.contains(&("gently.usage.output_tokens".into(), "4498".into())));
+        assert!(cp_attrs.contains(&("gently.usage.output_tokens".into(), "4000".into())));
 
         let debug = format!("{responses:?}");
         assert!(!debug.contains("synthetic private"));
@@ -335,11 +335,11 @@ mod tests {
             "conv-1",
             &RequestParent::Context,
             &mut last,
-            Some("gemini-4-neon-high"),
+            Some("model-ag-main"),
         )
         .unwrap();
         assert!(attrs(&with_concrete.op)
-            .contains(&("gently.model".into(), "gemini-4-neon-high".into())));
+            .contains(&("gently.model".into(), "model-ag-main".into())));
 
         let (_, with_auto) = usage_op(
             &line,
@@ -367,7 +367,7 @@ mod tests {
         let no_usage = json!({
             "step_index": 3,
             "type": "PLANNER_RESPONSE",
-            "model": "gemini-4-neon-high",
+            "model": "model-ag-main",
             "status": "DONE"
         });
         assert!(usage_op(&no_usage, "c1", &RequestParent::Context, &mut last, None).is_none());
