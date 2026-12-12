@@ -24,6 +24,7 @@ impl Http2Transport {
         tenant_id: &str,
         timeout_secs: u64,
     ) -> Result<Self, ExportError> {
+        crate::ensure_tls_provider();
         let endpoint = tenant_endpoint(collector_url, tenant_id)?;
         let client = client_builder(collector_url, timeout_secs)
             .build()

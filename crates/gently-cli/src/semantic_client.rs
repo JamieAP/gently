@@ -203,6 +203,7 @@ impl SemanticClient {
             });
         }
         if let Some(raw_url) = cfg.semantic_url.as_deref() {
+            gently_export::ensure_tls_provider();
             let parsed = validate_semantic_url(raw_url)?;
             let client = reqwest::Client::builder()
                 .no_proxy()

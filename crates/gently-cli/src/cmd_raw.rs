@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-const MAX_ENROLLMENT_BYTES: usize = 64 * 1024;
+const MAX_ENROLLMENT_BYTES: usize = 256 * 1024;
 
 #[derive(Subcommand)]
 pub enum RawCommand {
@@ -200,7 +200,7 @@ fn read_bounded(path: &Path) -> anyhow::Result<Vec<u8>> {
         .take(MAX_ENROLLMENT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_ENROLLMENT_BYTES {
-        anyhow::bail!("enrollment input exceeds 64 KiB");
+        anyhow::bail!("enrollment input exceeds 256 KiB");
     }
     Ok(bytes)
 }
@@ -215,7 +215,7 @@ fn encode_json(value: &impl serde::Serialize) -> anyhow::Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("cannot encode public enrollment data"))?;
     bytes.push(b'\n');
     if bytes.len() > MAX_ENROLLMENT_BYTES {
-        anyhow::bail!("enrollment output exceeds 64 KiB");
+        anyhow::bail!("enrollment output exceeds 256 KiB");
     }
     Ok(bytes)
 }

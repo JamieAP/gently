@@ -1,6 +1,7 @@
 //! Device-only age encryption and locally pinned recipient policy.
 //!
-//! Captures use public X25519 and native tag recipients only. They never invoke
+//! Captures use native public post-quantum (`age1pq1...`, `age1tagpq1...`) or
+//! legacy classic (`age1...`, `age1tag1...`) recipients only. They never invoke
 //! plugins or access reader identities. Identity access is restricted to the
 //! explicit reader/owner commands. Cloud storage is not a trust root: manifests
 //! must verify against a locally enrolled owner key and remembered epoch.
@@ -117,12 +118,109 @@ fn kill_reader(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
-pub use age::x25519::Identity as DeviceIdentity;
+/// A native software age recipient: post-quantum hybrid (`age1pq1...`,
+/// ML-KEM-768 + X25519) for new enrollments, or classic X25519 (`age1...`)
+/// for existing compatibility manifests.
+#[derive(Clone)]
+pub enum DeviceRecipient {
+    Pq(age::pq::Recipient),
+    #[allow(deprecated)]
+    Classic(age::x25519::Recipient),
+}
 
-/// Generate a classic X25519 age device identity for enrolled software readers
-/// and test fixtures. Classic `age1...` recipients remain required for
-/// compatibility with existing manifests and hardware-backed reader tooling.
-#[allow(deprecated)]
+impl std::fmt::Display for DeviceRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pq(recipient) => recipient.fmt(f),
+            Self::Classic(recipient) => recipient.fmt(f),
+        }
+    }
+}
+
+impl std::fmt::Debug for DeviceRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// A native software age identity: post-quantum hybrid (`AGE-SECRET-KEY-PQ-...`,
+/// ML-KEM-768 + X25519) for new enrollments, or classic X25519
+/// (`AGE-SECRET-KEY-1...`) for decrypting existing epochs.
+#[derive(Clone)]
+pub enum DeviceIdentity {
+    Pq(age::pq::Identity),
+    #[allow(deprecated)]
+    Classic(age::x25519::Identity),
+}
+
+impl DeviceIdentity {
+    /// Generate a new post-quantum hybrid (`ML-KEM-768 + X25519`) software identity.
+    pub fn generate() -> Self {
+        Self::Pq(age::pq::Identity::generate())
+    }
+
+    /// Generate a legacy classic X25519 identity (compatibility tests only).
+    #[allow(deprecated)]
+    pub fn generate_classic() -> Self {
+        Self::Classic(age::x25519::Identity::generate())
+    }
+
+    /// Return the corresponding public recipient.
+    pub fn to_public(&self) -> DeviceRecipient {
+        match self {
+            Self::Pq(identity) => DeviceRecipient::Pq(identity.to_public()),
+            Self::Classic(identity) => DeviceRecipient::Classic(identity.to_public()),
+        }
+    }
+
+    /// Serialize this secret identity as a Bech32 age secret key line.
+    pub fn to_string(&self) -> SecretString {
+        match self {
+            Self::Pq(identity) => identity.to_string(),
+            Self::Classic(identity) => identity.to_string(),
+        }
+    }
+}
+
+impl std::str::FromStr for DeviceIdentity {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        if let Ok(identity) = s.parse::<age::pq::Identity>() {
+            return Ok(Self::Pq(identity));
+        }
+        #[allow(deprecated)]
+        if let Ok(identity) = s.parse::<age::x25519::Identity>() {
+            return Ok(Self::Classic(identity));
+        }
+        Err("invalid age software identity")
+    }
+}
+
+impl age::Identity for DeviceIdentity {
+    fn unwrap_stanza(
+        &self,
+        stanza: &age_core::format::Stanza,
+    ) -> Option<std::result::Result<age_core::format::FileKey, age::DecryptError>> {
+        match self {
+            Self::Pq(identity) => identity.unwrap_stanza(stanza),
+            Self::Classic(identity) => identity.unwrap_stanza(stanza),
+        }
+    }
+
+    fn unwrap_stanzas(
+        &self,
+        stanzas: &[age_core::format::Stanza],
+    ) -> Option<std::result::Result<age_core::format::FileKey, age::DecryptError>> {
+        match self {
+            Self::Pq(identity) => identity.unwrap_stanzas(stanzas),
+            Self::Classic(identity) => identity.unwrap_stanzas(stanzas),
+        }
+    }
+}
+
+/// Generate a post-quantum hybrid (`ML-KEM-768 + X25519`) age device identity
+/// for enrolled software readers and workspaces.
 pub fn generate_device_identity() -> DeviceIdentity {
     DeviceIdentity::generate()
 }
@@ -1494,27 +1592,46 @@ fn native_recipients(values: &[String]) -> Result<Vec<Box<dyn age::Recipient>>> 
         return Err(Error::Invalid("recipient count must be between 1 and 64"));
     }
     let mut seen = HashSet::new();
-    values
+    let mut has_pq = false;
+    let mut has_classic = false;
+    let parsed: Vec<Box<dyn age::Recipient>> = values
         .iter()
         .map(|value| {
             if !seen.insert(value) {
                 return Err(Error::Invalid("duplicate recipient"));
             }
-            // Classic X25519 and tagged recipients stay supported for existing
-            // enrolled readers and Secure Enclave hardware plugins.
+            if let Ok(recipient) = value.parse::<age::pq::Recipient>() {
+                has_pq = true;
+                return Ok(Box::new(recipient) as Box<dyn age::Recipient>);
+            }
+            if let Ok(recipient) = value.parse::<age::tagpq::Recipient>() {
+                has_pq = true;
+                return Ok(Box::new(recipient) as Box<dyn age::Recipient>);
+            }
+            // Classic X25519 and tagged recipients remain supported for
+            // existing enrolled manifests; age forbids mixing them with PQ
+            // recipients in the same encryption header.
             #[allow(deprecated)]
             if let Ok(recipient) = value.parse::<age::x25519::Recipient>() {
+                has_classic = true;
                 return Ok(Box::new(recipient) as Box<dyn age::Recipient>);
             }
             #[allow(deprecated)]
             if let Ok(recipient) = value.parse::<age::tag::Recipient>() {
+                has_classic = true;
                 return Ok(Box::new(recipient) as Box<dyn age::Recipient>);
             }
             Err(Error::Invalid(
-                "reader recipient must be native age X25519 or tag",
+                "reader recipient must be native age PQ (age1pq/age1tagpq) or classic (X25519/tag)",
             ))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if has_pq && has_classic {
+        return Err(Error::Invalid(
+            "manifest cannot mix post-quantum and classic age recipients",
+        ));
+    }
+    Ok(parsed)
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<()> {

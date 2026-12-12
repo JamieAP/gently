@@ -50,6 +50,24 @@ opt-level = 2
 [profile.dev.package.p256]
 opt-level = 2
 
+[profile.dev.package.ml-kem]
+opt-level = 2
+
+[profile.dev.package.scrypt]
+opt-level = 2
+
+[profile.dev.package.salsa20]
+opt-level = 2
+
+[profile.dev.package.hmac]
+opt-level = 2
+
+[profile.dev.package.x25519-dalek]
+opt-level = 2
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 2
+
 [profile.dev.package.serde_json]
 opt-level = 2
 

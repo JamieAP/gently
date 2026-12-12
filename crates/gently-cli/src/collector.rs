@@ -40,6 +40,7 @@ pub struct CollectorClient {
 }
 impl CollectorClient {
     pub fn new(base: &str, token: &str, tenant: &str, timeout: u64) -> Result<Self> {
+        gently_export::ensure_tls_provider();
         let mut base_url = crate::config::validate_and_parse_collector_url(base)?;
         anyhow::ensure!(crate::config::valid_id(tenant), "invalid tenant id");
         if base_url.path().ends_with('/') {

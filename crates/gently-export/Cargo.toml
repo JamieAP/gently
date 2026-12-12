@@ -10,9 +10,9 @@ gently-store = { path = "../gently-store" }
 # http3 enables reqwest's in-process QUIC client (quinn/h3 under the hood).
 # Requires --cfg reqwest_unstable (see .cargo/config.toml).
 reqwest = { workspace = true, features = ["http3"] }
-# The http3 path uses rustls' "no-provider" variant, so a process-default crypto
-# provider must be installed explicitly before building the QUIC client.
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# Install aws-lc-rs with prefer-post-quantum as the process-default rustls
+# CryptoProvider so both HTTP/2 and HTTP/3 negotiate X25519MLKEM768 by default.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -237,12 +237,12 @@ def main():
                 if options.hardware and label == "reader":
                     plugin = shutil.which("age-plugin-se")
                     require(plugin is not None, "install the Mac reader plugin before hardware acceptance")
-                    command([plugin, "keygen", "--access-control", "any-biometry-or-passcode",
-                             "--recipient-type", "tag", "--output", identity], device_env)
+                    command([plugin, "keygen", "--pq", "--access-control", "any-biometry-or-passcode",
+                             "--output", identity], device_env)
                     identity.chmod(0o600)
-                    recipient = command([plugin, "recipients", "--input", identity,
-                                         "--recipient-type", "tag"], device_env).stdout.decode().strip()
-                    require(recipient.startswith("age1tag1"), "hardware reader did not produce a native tag recipient")
+                    recipient = command([plugin, "recipients", "--pq", "--input", identity],
+                                        device_env).stdout.decode().strip()
+                    require(recipient.startswith("age1tagpq1"), "hardware reader did not produce a native PQ tag recipient")
                     recipients.append(recipient)
                 else:
                     output = private_terminal([binary, "raw", "identity", "--out", identity], device_env,

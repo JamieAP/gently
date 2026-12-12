@@ -21,9 +21,16 @@ gently raw identity --out ~/.gently/keys/reader.age
 ```
 
 Choose a passphrase in the private interactive terminal prompt. The command
-writes an encrypted identity and prints only its public age recipient. Keep
-that public recipient for the manifest. No passphrase or private key belongs
-in a command argument, environment file or conversation.
+writes an encrypted post-quantum hybrid identity (`ML-KEM-768 + X25519`) and
+prints only its public `age1pq1...` recipient. Keep that public recipient for
+the manifest. No passphrase or private key belongs in a command argument,
+environment file or conversation.
+
+Existing classic `age1...` / `age1tag1...` manifests and identities remain
+supported for compatibility, but age does not allow mixing post-quantum
+(`age1pq1...` / `age1tagpq1...`) and classic recipients in the same manifest
+epoch. When migrating, enroll fresh post-quantum recipients together in a new
+epoch.
 
 Repeat on an independently enrolled recovery device. Software keys are
 passphrase protected, not hardware bound. A capture-only host needs neither
@@ -62,17 +69,20 @@ decryption through the broker without prompting.
 
 ### Optional Mac Secure Enclave reader
 
-With a separately installed, trusted `age-plugin-se`, create a new identity
-for raw data, distinct from any credential-vault identity:
+With a separately installed, trusted `age-plugin-se` (v0.3.0+ for post-quantum
+keys), create a new hybrid identity (`ML-KEM-768 + P-256`) for raw data,
+distinct from any credential-vault identity:
 
 ```sh
-age-plugin-se keygen --access-control any-biometry-or-passcode --recipient-type tag -o ~/.gently/keys/reader-se.txt
-age-plugin-se recipients -i ~/.gently/keys/reader-se.txt --recipient-type tag
+age-plugin-se keygen --pq --access-control any-biometry-or-passcode -o ~/.gently/keys/reader-se.txt
+age-plugin-se recipients --pq -i ~/.gently/keys/reader-se.txt
 ```
 
-Use the public `age1tag1...` recipient in enrollment and `reader-se.txt` as the
-reader identity. Native tag encryption avoids a capture-side plugin. Decryption
-requires the plugin and its normal foreground hardware authorization. The
+Use the public `age1tagpq1...` recipient in enrollment and `reader-se.txt` as
+the reader identity. Native PQ tag encryption avoids a capture-side plugin and
+can be combined with software `age1pq1...` recovery recipients in the same
+manifest. Decryption requires the plugin and its normal foreground hardware
+authorization. The
 [plugin's documentation](https://github.com/remko/age-plugin-se) describes the
 recipient formats and non-transferable keys. Gently runs the trusted
 `age-plugin-se` executable directly and unwraps every file key a request needs
