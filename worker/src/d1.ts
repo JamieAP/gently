@@ -106,11 +106,16 @@ function escapeLikePattern(term: string): string {
   return term.replace(/[\\%_]/g, "\\$&").replace(/\*/g, "%");
 }
 
-function buildPatternFilter(column: "tool_name" | "name", raw: string, bindings: (string | number)[]): string {
+function buildPatternFilter(
+  column: "tool_name" | "name",
+  raw: string,
+  bindings: (string | number)[],
+  suppressIndex = false,
+): string {
   if (raw.length > MAX_FILTER_LEN) throw new ClientError(400, `Invalid ${column}`);
   if (!raw.includes(",") && !raw.includes("*")) {
     bindings.push(raw);
-    return `${column} = ?`;
+    return `${suppressIndex ? "+" : ""}${column} = ?`;
   }
   const terms = raw.split(",").map(t => t.trim()).filter(Boolean);
   if (terms.length === 0 || terms.length > MAX_FILTER_TERMS) {
@@ -449,29 +454,13 @@ export interface TraceSummary {
 
 // Older producers lifted tool_name onto permission markers. Keep those rows
 // visible in traces/searches, but do not treat observations as tool executions.
-const TOOL_EXECUTION = `tool_name IS NOT NULL AND NOT EXISTS (
-  SELECT 1 FROM json_each(attrs_json) a
-  WHERE json_extract(a.value, '$.key') = 'gently.event'
-    AND json_extract(a.value, '$.value.stringValue') IN ('PermissionRequest', 'PermissionDenied')
-)`;
-
-const TRACE_CWD = (tenantBinding: string, traceCol: string) => `COALESCE(
-  (SELECT json_extract(a.value, '$.value.stringValue')
-   FROM (
-     SELECT DISTINCT cs.resource_id, cs.source_device_id, cs.resource_json
-     FROM spans cs
-     WHERE cs.tenant_id = ${tenantBinding} AND cs.trace_id = ${traceCol}
-   ) d
-   LEFT JOIN span_resources cr
-     ON cr.id = d.resource_id AND cr.tenant_id = ${tenantBinding} AND cr.device_id = d.source_device_id
-   JOIN json_each(COALESCE(d.resource_json, cr.resource_json)) a
-   WHERE COALESCE(d.resource_json, cr.resource_json) LIKE '%gently.cwd%'
-     AND json_extract(a.value, '$.key') = 'gently.cwd'
-     AND NULLIF(json_extract(a.value, '$.value.stringValue'), '') IS NOT NULL
-   LIMIT 1),
-  (SELECT u.cwd FROM usage_counted u
-   WHERE u.tenant_id = ${tenantBinding} AND u.trace_id = ${traceCol} AND NULLIF(u.cwd, '') IS NOT NULL
-   LIMIT 1)
+// Pre-filter with LIKE before invoking json_each so 99%+ of tool spans skip JSON parsing.
+const TOOL_EXECUTION = `tool_name IS NOT NULL AND NOT (
+  attrs_json LIKE '%Permission%' AND EXISTS (
+    SELECT 1 FROM json_each(attrs_json) a
+    WHERE json_extract(a.value, '$.key') = 'gently.event'
+      AND json_extract(a.value, '$.value.stringValue') IN ('PermissionRequest', 'PermissionDenied')
+  )
 )`;
 
 const TRACE_MODELS = (tenantBinding: string, traceCol: string) => `(
@@ -480,12 +469,8 @@ const TRACE_MODELS = (tenantBinding: string, traceCol: string) => `(
       SELECT u.model AS model FROM usage_counted u
       WHERE u.tenant_id = ${tenantBinding} AND u.trace_id = ${traceCol} AND NULLIF(u.model, '') IS NOT NULL
       UNION
-      SELECT json_extract(a.value, '$.value.stringValue') AS model
-      FROM spans ms, json_each(ms.attrs_json) a
-      WHERE ms.tenant_id = ${tenantBinding} AND ms.trace_id = ${traceCol}
-        AND ms.attrs_json LIKE '%gently.model%'
-        AND json_extract(a.value, '$.key') = 'gently.model'
-        AND NULLIF(json_extract(a.value, '$.value.stringValue'), '') IS NOT NULL
+      SELECT m.model AS model FROM trace_models m
+      WHERE m.tenant_id = ${tenantBinding} AND m.trace_id = ${traceCol}
     )
     ORDER BY model
   )
@@ -515,179 +500,121 @@ export async function traces(
   const minTurns = nonNegativeIntFilter("min_turns", params.min_turns);
   const since = validateNanos("since", params.since);
   const until = validateNanos("until", params.until);
-  const candidateConditions: string[] = [];
-  const candidateBindings: (string | number)[] = [];
+  const conditions: string[] = ["t.tenant_id = ?"];
+  const bindings: (string | number)[] = [tenantId];
 
-  if (since) {
-    candidateConditions.push(`${nanoKey("start_unix_nano")} >= ?`);
-    candidateBindings.push(nanoKeyLiteral(since));
+  if (params.session_id) {
+    conditions.push("t.session_id = ?");
+    bindings.push(params.session_id);
   }
   if (params.harness) {
-    candidateConditions.push("harness = ?");
-    candidateBindings.push(params.harness);
-  }
-  if (params.session_id) {
-    candidateConditions.push("session_id = ?");
-    candidateBindings.push(params.session_id);
+    conditions.push(`${params.session_id ? "+" : ""}t.harness = ?`);
+    bindings.push(params.harness);
   }
   if (params.device_id) {
-    candidateConditions.push("source_device_id = ?");
-    candidateBindings.push(params.device_id);
+    conditions.push("t.device_id = ?");
+    bindings.push(params.device_id);
   }
-  if (until) {
-    candidateConditions.push(`${nanoKey("start_unix_nano")} <= ?`);
-    candidateBindings.push(nanoKeyLiteral(until));
-  }
-
-  // Evaluate candidate trace membership, cwd and model predicates on the
-  // full trace so partial-span filters do not truncate trace-wide aggregates.
-  const ctes: string[] = [];
-  const cteBindings: (string | number)[] = [];
-  const traceConditions: string[] = [];
-  const traceBindings: (string | number)[] = [];
-  const hasCandidateFilter = candidateConditions.length > 0;
-  if (hasCandidateFilter) {
-    ctes.push(`candidate_traces AS MATERIALIZED (
-      SELECT DISTINCT trace_id
-      FROM spans
-      WHERE ${["tenant_id = ?", ...candidateConditions].join(" AND ")}
+  if (since && until) {
+    const sinceKey = nanoKeyLiteral(since);
+    const untilKey = nanoKeyLiteral(until);
+    conditions.push("t.max_start_key >= ?");
+    bindings.push(sinceKey);
+    conditions.push("t.min_start_key <= ?");
+    bindings.push(untilKey);
+    conditions.push(`EXISTS (
+      SELECT 1 FROM spans s
+      WHERE s.tenant_id = t.tenant_id AND s.trace_id = t.trace_id
+        AND ${nanoKey("s.start_unix_nano")} >= ?
+        AND ${nanoKey("s.start_unix_nano")} <= ?
     )`);
-    cteBindings.push(tenantId, ...candidateBindings);
+    bindings.push(sinceKey, untilKey);
+  } else if (since) {
+    conditions.push(`${params.session_id ? "+" : ""}t.max_start_key >= ?`);
+    bindings.push(nanoKeyLiteral(since));
+  } else if (until) {
+    conditions.push(`${params.session_id ? "+" : ""}t.min_start_key <= ?`);
+    bindings.push(nanoKeyLiteral(until));
+  }
+  if (hasErrors === true) {
+    conditions.push("t.error_count > 0");
+  } else if (hasErrors === false) {
+    conditions.push("t.error_count = 0");
+  }
+  if (minTurns !== null) {
+    conditions.push("t.turn_count >= ?");
+    bindings.push(minTurns);
   }
   if (params.cwd) {
     if (params.cwd.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid cwd");
     const cwdLower = asciiLower(params.cwd);
-    const cwdPreFilter = needsRawJsonEscape(cwdLower) ? "" : "AND INSTR(LOWER(resource_json), ?) > 0";
-    const csPreFilter = needsRawJsonEscape(cwdLower) ? "" : "AND INSTR(LOWER(cs.resource_json), ?) > 0";
-    ctes.push(`matched_resources AS MATERIALIZED (
-      SELECT id, device_id
-      FROM span_resources
-      WHERE tenant_id = ?
-        ${cwdPreFilter}
-        AND EXISTS (
-          SELECT 1 FROM json_each(resource_json) a
-          WHERE json_extract(a.value, '$.key') = 'gently.cwd'
-            AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ?) > 0
-        )
-    )`);
-    cteBindings.push(tenantId);
-    if (!needsRawJsonEscape(cwdLower)) cteBindings.push(cwdLower);
-    cteBindings.push(cwdLower);
-    traceConditions.push(`(
-      EXISTS (
-        SELECT 1 FROM spans cs
-        WHERE cs.tenant_id = ? AND cs.trace_id = grouped.trace_id
-          AND (
-            (cs.resource_id IS NOT NULL AND EXISTS (
-              SELECT 1 FROM matched_resources mr
-              WHERE mr.id = cs.resource_id AND mr.device_id = cs.source_device_id
-            ))
-            OR (cs.resource_json IS NOT NULL
-                ${csPreFilter}
-                AND EXISTS (
-                  SELECT 1 FROM json_each(cs.resource_json) a
-                  WHERE json_extract(a.value, '$.key') = 'gently.cwd'
-                    AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ?) > 0
-                ))
-          )
-      )
+    conditions.push(`(
+      INSTR(LOWER(COALESCE(t.cwd, '')), ?) > 0
       OR EXISTS (
         SELECT 1 FROM usage_counted u
-        WHERE u.tenant_id = ? AND u.trace_id = grouped.trace_id
+        WHERE u.tenant_id = ? AND u.trace_id = t.trace_id
           AND INSTR(LOWER(COALESCE(u.cwd, '')), ?) > 0
       )
     )`);
-    traceBindings.push(tenantId);
-    if (!needsRawJsonEscape(cwdLower)) traceBindings.push(cwdLower);
-    traceBindings.push(cwdLower, tenantId, cwdLower);
+    bindings.push(cwdLower, tenantId, cwdLower);
   }
   if (params.model) {
     if (params.model.length > MAX_FILTER_LEN) throw new ClientError(400, "Invalid model");
     const modelLower = asciiLower(params.model);
-    traceConditions.push(`(
+    conditions.push(`(
       EXISTS (
         SELECT 1 FROM usage_counted u
-        WHERE u.tenant_id = ? AND u.trace_id = grouped.trace_id
+        WHERE u.tenant_id = ? AND u.trace_id = t.trace_id
           AND INSTR(LOWER(COALESCE(u.model, '')), ?) > 0
       )
       OR EXISTS (
-        SELECT 1 FROM spans ms
-        WHERE ms.tenant_id = ? AND ms.trace_id = grouped.trace_id
-          AND ms.attrs_json LIKE '%gently.model%'
-          AND EXISTS (
-            SELECT 1 FROM json_each(ms.attrs_json) a
-            WHERE json_extract(a.value, '$.key') = 'gently.model'
-              AND INSTR(LOWER(COALESCE(json_extract(a.value, '$.value.stringValue'), '')), ?) > 0
-          )
+        SELECT 1 FROM trace_models m
+        WHERE m.tenant_id = ? AND m.trace_id = t.trace_id
+          AND INSTR(LOWER(m.model), ?) > 0
       )
     )`);
-    traceBindings.push(tenantId, modelLower, tenantId, modelLower);
+    bindings.push(tenantId, modelLower, tenantId, modelLower);
   }
 
-  const havingParts: string[] = [];
-  const havingBindings: (string | number)[] = [];
-  if (hasErrors === true) {
-    havingParts.push(`SUM(status = 2 AND (${TOOL_EXECUTION})) > 0`);
-  } else if (hasErrors === false) {
-    havingParts.push(`SUM(status = 2 AND (${TOOL_EXECUTION})) = 0`);
-  }
-  if (minTurns !== null) {
-    havingParts.push("COUNT(DISTINCT turn_id) >= ?");
-    havingBindings.push(minTurns);
-  }
-
-  const having = havingParts.length > 0 ? `HAVING ${havingParts.join(" AND ")}` : "";
-  const traceWhere = traceConditions.length > 0 ? `WHERE ${traceConditions.join(" AND ")}` : "";
   const order = traceOrder(params.order);
-  const groupedSource = hasCandidateFilter
-    ? "FROM spans s JOIN candidate_traces ct ON ct.trace_id = s.trace_id WHERE s.tenant_id = ? GROUP BY s.trace_id"
-    : "FROM spans WHERE tenant_id = ? GROUP BY trace_id";
+  const orderKeyCol = order.column === "last_activity" ? "last_activity_key" : "min_start_key";
+  const pageOrderExpr = params.session_id ? `+t.${orderKeyCol}` : `t.${orderKeyCol}`;
 
-  ctes.push(`grouped AS MATERIALIZED (
-     SELECT ${hasCandidateFilter ? "s.trace_id" : "trace_id"} AS trace_id, MAX(session_id) AS session_id, MAX(harness) AS harness,
-            MIN(source_device_id) AS device_id,
-            ${unwrapNanoKey(`MIN(${nanoKey("start_unix_nano")})`)} AS start,
-            ${unwrapNanoKey(`MAX(${nanoKey("COALESCE(NULLIF(end_unix_nano, ''), start_unix_nano)")})`)} AS last_activity,
-            COUNT(*) AS span_count,
-            SUM(${TOOL_EXECUTION}) AS tool_count,
-            -- error_count is failed TOOL calls only. Turn spans carry status=2 on
-            -- StopFailure (an aborted/interrupted turn - common in long autonomous
-            -- loops) and the session root can too; counting those would drown the
-            -- tool-failure signal. The status stays on those spans for rendering;
-            -- it just doesn't count here. tool_name IS NOT NULL ⇒ it's a tool span.
-            SUM(status = 2 AND (${TOOL_EXECUTION})) AS error_count,
-            COUNT(DISTINCT turn_id) AS turn_count,
-            SUM(name LIKE 'agent:%') AS subagent_count
-     ${groupedSource}
-     ${having}
-  )`);
-  ctes.push(`page AS MATERIALIZED (
-     SELECT * FROM grouped
-     ${traceWhere}
-     ORDER BY ${nanoKey(order.column)} ${order.direction}
-     LIMIT ? OFFSET ?
-  )`);
-
-  // Usage, cwd and models are looked up per returned trace only, after the limit.
+  // Read compact trigger-maintained `trace_summaries` (~1 row per trace),
+  // then resolve usage and models only for the returned page.
   const stmt = env.DB.prepare(
-    `WITH ${ctes.join(",\n")}
-     SELECT page.*,
-            ${TRACE_CWD("?", "page.trace_id")} AS cwd,
+    `WITH page AS MATERIALIZED (
+       SELECT t.trace_id, t.session_id, t.harness, t.device_id, t.cwd,
+              t.start_unix_nano AS start,
+              t.last_activity_unix_nano AS last_activity,
+              t.min_start_key, t.last_activity_key,
+              t.span_count, t.tool_count, t.error_count, t.turn_count, t.subagent_count
+       FROM trace_summaries t
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY ${pageOrderExpr} ${order.direction}
+       LIMIT ? OFFSET ?
+     )
+     SELECT page.trace_id, page.session_id, page.harness, page.device_id,
+            page.start, page.last_activity,
+            page.span_count, page.tool_count, page.error_count, page.turn_count, page.subagent_count,
+            COALESCE(
+              page.cwd,
+              (SELECT u.cwd FROM usage_counted u
+               WHERE u.tenant_id = ? AND u.trace_id = page.trace_id AND NULLIF(u.cwd, '') IS NOT NULL
+               LIMIT 1)
+            ) AS cwd,
             ${TRACE_MODELS("?", "page.trace_id")} AS models,
             (CAST(page.last_activity AS REAL) - CAST(page.start AS REAL)) / 1e6 AS duration_ms,
             ${usageSummary("u.tenant_id = ? AND u.trace_id = page.trace_id")} AS usage
      FROM page
-     ORDER BY ${nanoKey(`page.${order.column}`)} ${order.direction}`,
+     ORDER BY page.${orderKeyCol} ${order.direction}`,
   ).bind(
-    ...cteBindings,
-    tenantId,
-    ...havingBindings,
-    ...traceBindings,
+    ...bindings,
     limit,
     offset,
-    tenantId, tenantId, tenantId, // TRACE_CWD (3)
-    tenantId, tenantId,           // TRACE_MODELS (2)
-    tenantId,                     // usageSummary (1)
+    tenantId,           // cwd fallback (1)
+    tenantId, tenantId, // TRACE_MODELS (2)
+    tenantId,           // usageSummary (1)
   );
 
   const result = await stmt.all<TraceSummary & { models?: string | string[] }>();
@@ -1028,39 +955,47 @@ export async function spans(
   const conditions: string[] = ["tenant_id = ?"];
   const bindings: (string | number)[] = [tenantId];
 
+  // Enforce index selectivity: a trace_id or session_id filter narrows to a
+  // single trace/session, whereas status/tool_name/turn_id/harness/kind/name
+  // match across the entire tenant. Prefixing lower-selectivity columns with
+  // SQLite's unary `+` no-op keeps the planner on idx_spans_trace_start_key or
+  // idx_spans_session_start_key.
+  const hasTrace = Boolean(params.trace_id);
+  const hasScope = hasTrace || Boolean(params.session_id);
+
   if (params.trace_id) {
     conditions.push("trace_id = ?");
     bindings.push(params.trace_id);
   }
   if (params.session_id) {
-    conditions.push("session_id = ?");
+    conditions.push(`${hasTrace ? "+" : ""}session_id = ?`);
     bindings.push(params.session_id);
   }
   if (params.harness) {
-    conditions.push("harness = ?");
+    conditions.push(`${hasScope ? "+" : ""}harness = ?`);
     bindings.push(params.harness);
   }
   if (params.tool_name) {
-    conditions.push(buildPatternFilter("tool_name", params.tool_name, bindings));
+    conditions.push(buildPatternFilter("tool_name", params.tool_name, bindings, hasScope));
   }
   if (params.tool_category) {
     conditions.push(buildToolCategoryFilter(params.tool_category));
   }
   if (params.turn_id) {
-    conditions.push("turn_id = ?");
+    conditions.push(`${hasScope ? "+" : ""}turn_id = ?`);
     bindings.push(params.turn_id);
   }
   if (params.name) {
-    conditions.push(buildPatternFilter("name", params.name, bindings));
+    conditions.push(buildPatternFilter("name", params.name, bindings, hasScope));
   }
   const status = statusFilter(params.status);
   if (status !== null) {
-    conditions.push("status = ?");
+    conditions.push(`${hasScope ? "+" : ""}status = ?`);
     bindings.push(status);
   }
   const kind = intFilter(params.kind);
   if (kind !== null) {
-    conditions.push("kind = ?");
+    conditions.push(`${hasScope ? "+" : ""}kind = ?`);
     bindings.push(kind);
   }
   const since = validateNanos("since", params.since);
@@ -1269,21 +1204,23 @@ export async function searchMetadata(
     const plumbing = TELEMETRY_PLUMBING_NAMES.map(n => `'${n}'`).join(", ");
     conditions.push(`spans.name NOT LIKE 'hook:%' AND spans.name NOT IN (${plumbing})`);
   }
+  const hasTrace = Boolean(params.trace_id);
+  const hasScope = hasTrace || Boolean(params.session_id);
   if (params.trace_id) {
     conditions.push(`spans.trace_id = ${bind(params.trace_id)}`);
   }
   if (params.turn_id) {
-    conditions.push(`spans.turn_id = ${bind(params.turn_id)}`);
+    conditions.push(`${hasScope ? "+" : ""}spans.turn_id = ${bind(params.turn_id)}`);
   }
   if (params.session_id) {
-    conditions.push(`spans.session_id = ${bind(params.session_id)}`);
+    conditions.push(`${hasTrace ? "+" : ""}spans.session_id = ${bind(params.session_id)}`);
   }
   if (params.harness) {
-    conditions.push(`spans.harness = ${bind(params.harness)}`);
+    conditions.push(`${hasScope ? "+" : ""}spans.harness = ${bind(params.harness)}`);
   }
   if (params.tool_name) {
     const sub: (string | number)[] = [];
-    const expr = buildPatternFilter("tool_name", params.tool_name, sub).replace(/\btool_name\b/g, "spans.tool_name");
+    const expr = buildPatternFilter("tool_name", params.tool_name, sub, hasScope).replace(/\btool_name\b/g, "spans.tool_name");
     conditions.push(renumber(expr, sub));
   }
   if (params.tool_category) {
@@ -1291,16 +1228,16 @@ export async function searchMetadata(
   }
   if (params.name) {
     const sub: (string | number)[] = [];
-    const expr = buildPatternFilter("name", params.name, sub).replace(/\bname\b/g, "spans.name");
+    const expr = buildPatternFilter("name", params.name, sub, hasScope).replace(/\bname\b/g, "spans.name");
     conditions.push(renumber(expr, sub));
   }
   const normalizedStatus = statusFilter(params.status);
   if (normalizedStatus !== null) {
-    conditions.push(`spans.status = ${bind(normalizedStatus)}`);
+    conditions.push(`${hasScope ? "+" : ""}spans.status = ${bind(normalizedStatus)}`);
   }
   const kind = intFilter(params.kind);
   if (kind !== null) {
-    conditions.push(`spans.kind = ${bind(kind)}`);
+    conditions.push(`${hasScope ? "+" : ""}spans.kind = ${bind(kind)}`);
   }
   const since = validateNanos("since", params.since);
   const until = validateNanos("until", params.until);
@@ -1462,7 +1399,23 @@ export async function stats(
   tenantId: string,
   params: { trace_id?: string | null; turn_id?: string | null } = {},
 ): Promise<ToolStat[]> {
-  const conditions: string[] = ["tenant_id = ?", `(${TOOL_EXECUTION})`];
+  if (!params.trace_id && !params.turn_id) {
+    // Global tool stats served directly from the trigger-maintained summary (~hundreds of rows).
+    const result = await env.DB.prepare(
+      `SELECT
+         tool_name,
+         span_count,
+         error_count,
+         CASE WHEN duration_count > 0 THEN duration_sum_ms / duration_count ELSE NULL END AS avg_duration_ms
+       FROM tool_stats_summary
+       WHERE tenant_id = ? AND span_count > 0
+       ORDER BY span_count DESC`,
+    ).bind(tenantId).all<ToolStat>();
+    return result.results;
+  }
+  const scoped = true;
+  const toolFilter = scoped ? TOOL_EXECUTION.replace("tool_name IS NOT NULL", "+tool_name IS NOT NULL") : TOOL_EXECUTION;
+  const conditions: string[] = ["tenant_id = ?", `(${toolFilter})`];
   const bindings: string[] = [tenantId];
   if (params.trace_id) {
     requireTraceId(params.trace_id);
@@ -1480,24 +1433,26 @@ export async function stats(
        SUM(status = 2) AS error_count,
        AVG(
          CASE
-           WHEN end_unix_nano IS NOT NULL AND NOT (EXISTS (
-             SELECT 1 FROM json_each(attrs_json) a
-             WHERE json_extract(a.value, '$.key') = 'gently.tool_state'
-               AND json_extract(a.value, '$.value.stringValue') = 'open'
-           ) AND NOT EXISTS (
-             SELECT 1 FROM json_each(attrs_json) a
-             WHERE (json_extract(a.value, '$.key') = 'gently.tool_state'
-               AND json_extract(a.value, '$.value.stringValue') = 'closed')
-               OR (json_extract(a.value, '$.key') = 'gently.event'
-                 AND json_extract(a.value, '$.value.stringValue') IN ('PostToolUse', 'PostToolUseFailure'))
-           ))
+           WHEN end_unix_nano IS NOT NULL AND NOT (
+             attrs_json LIKE '%gently.tool_state%' AND attrs_json LIKE '%open%' AND EXISTS (
+               SELECT 1 FROM json_each(attrs_json) a
+               WHERE json_extract(a.value, '$.key') = 'gently.tool_state'
+                 AND json_extract(a.value, '$.value.stringValue') = 'open'
+             ) AND NOT EXISTS (
+               SELECT 1 FROM json_each(attrs_json) a
+               WHERE (json_extract(a.value, '$.key') = 'gently.tool_state'
+                 AND json_extract(a.value, '$.value.stringValue') = 'closed')
+                 OR (json_extract(a.value, '$.key') = 'gently.event'
+                   AND json_extract(a.value, '$.value.stringValue') IN ('PostToolUse', 'PostToolUseFailure'))
+             )
+           )
            THEN (CAST(end_unix_nano AS REAL) - CAST(start_unix_nano AS REAL)) / 1e6
            ELSE NULL
          END
        ) AS avg_duration_ms
      FROM spans
      WHERE ${conditions.join(" AND ")}
-     GROUP BY tool_name
+     GROUP BY ${scoped ? "+tool_name" : "tool_name"}
      ORDER BY span_count DESC`,
   ).bind(...bindings).all<ToolStat>();
   return result.results;

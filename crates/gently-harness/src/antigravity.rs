@@ -207,14 +207,25 @@ impl Harness for Antigravity {
                     Some("USER_CANCELED") => Settlement::Interrupted,
                     _ => Settlement::NoResult,
                 };
-                vec![
+                let mut ops = vec![
                     SpanOp::SettleTools {
                         pending: Pending::Turn,
                         outcome,
                         attrs: vec![("gently.settled_by".into(), "Stop".into())],
                     },
-                    SpanOp::CloseTurn { status, attrs },
-                ]
+                    SpanOp::CloseTurn {
+                        status: status.clone(),
+                        attrs: attrs.clone(),
+                    },
+                ];
+                if let Some(child_id) = agent_id.as_ref() {
+                    ops.push(SpanOp::TouchAgent {
+                        agent_id: child_id.clone(),
+                        status,
+                        attrs: antigravity_attrs(raw, event, Some(child_id), agent_tp),
+                    });
+                }
+                ops
             }
             _ => vec![SpanOp::Mark {
                 name: event.into(),
@@ -246,6 +257,22 @@ fn antigravity_attrs(
     }
     if let Some(id) = agent_id {
         attrs.push(("gently.agent_id".into(), id.into()));
+        if let Some(kind) = str_field(raw, "agentType")
+            .or_else(|| str_field(raw, "agentName"))
+            .filter(|k| {
+                (1..=64).contains(&k.len())
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            })
+        {
+            attrs.push(("gently.agent_type".into(), kind));
+        }
+        let root_id = str_field(raw, "rootConversationId");
+        if let Some(parent_id) = str_field(raw, "parentConversationId").filter(|p| {
+            !p.is_empty() && p != id && root_id.as_deref() != Some(p.as_str())
+        }) {
+            attrs.push(("gently.parent_agent_id".into(), parent_id));
+        }
     }
     if let Some(path) = agent_transcript_path {
         attrs.push(("gently.agent_transcript_path".into(), path.into()));
@@ -714,5 +741,29 @@ mod tests {
         assert!(
             matches!(&parsed.ops[..], [SpanOp::OpenTool { tool_name, .. }] if tool_name == "unknown")
         );
+    }
+
+    #[test]
+    fn child_stop_emits_touch_agent_op() {
+        let parsed = Antigravity
+            .parse(&json!({
+                "hookEventName": "Stop",
+                "conversationId": "child-conv",
+                "rootConversationId": "root-conv",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true,
+                "continuationActive": false
+            }))
+            .unwrap();
+        assert_eq!(parsed.session_id, "root-conv");
+        assert_eq!(parsed.agent_id.as_deref(), Some("child-conv"));
+        assert!(matches!(
+            &parsed.ops[..],
+            [
+                SpanOp::SettleTools { .. },
+                SpanOp::CloseTurn { status: Status::Ok, .. },
+                SpanOp::TouchAgent { agent_id, status: Status::Ok, .. }
+            ] if agent_id == "child-conv"
+        ));
     }
 }

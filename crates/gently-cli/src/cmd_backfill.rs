@@ -13,6 +13,10 @@
 //! - Codex rollouts under `<codex>/sessions` and `<codex>/archived_sessions`
 //!   (plain or zstd), one span per `token_usage_record`, keyed by response id
 //!   as the `PostModelRequest` hook now is (`rollout_usage`).
+//! - Antigravity transcripts under `<gemini>/<surface>/brain/<conv>/.system_generated/logs/transcript.jsonl`,
+//!   one span per `PLANNER_RESPONSE` or `CHECKPOINT` step (`antigravity_usage`),
+//!   with parent-conversation links, subagent names, and workspace `cwd` read
+//!   best-effort from `<surface>/conversation_summaries.db`.
 //!
 //! Every report is marked `gently.usage.copied` and `gently.usage.backfill`
 //! (`original` or `copy`): the collector records it only when nothing better
@@ -22,11 +26,12 @@
 //! Rows go through the outbox like a hook's, at most 32 spans and 768 KiB
 //! each, in short transactions with a pause between them so concurrent hooks
 //! are never starved. Each response queued is remembered (`usage_backfill`),
-//! so an interrupted run resumes and a re-run queues nothing. A Claude
-//! transcript read cleanly to its end moves its live cursor forward, so live
-//! capture does not read it again.
+//! so an interrupted run resumes and a re-run queues nothing. A Claude or
+//! Antigravity transcript read cleanly to its end moves its live cursor
+//! forward, so live capture does not read it again.
 
-use crate::cmd_hook::{credit, envelope, rows, Credited};
+use crate::antigravity_usage;
+use crate::cmd_hook::{credit, credit_with_precision, envelope, rows, Credited};
 use crate::config::Config;
 use crate::rollout_usage;
 use crate::transcript_usage;
@@ -42,14 +47,16 @@ use std::time::{Duration, Instant};
 
 pub const CLAUDE: &str = "claude-code";
 pub const CODEX: &str = "codex";
+pub const ANTIGRAVITY: &str = "antigravity";
 
 /// What the owner asked for.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Only this harness; both when absent.
+    /// Only this harness; all when absent.
     pub harness: Option<crate::HarnessKind>,
     pub claude_dir: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
+    pub gemini_dir: Option<PathBuf>,
     /// Lower-cased; a path or cwd containing any of them is excluded.
     pub exclude: Vec<String>,
     pub since: Option<u64>,
@@ -86,11 +93,6 @@ const TRANSACTION_SPANS: usize = 256;
 const TRANSACTION_PAUSE: Duration = Duration::from_millis(20);
 
 pub fn run(options: Options) -> anyhow::Result<Outcome> {
-    if matches!(options.harness, Some(crate::HarnessKind::Antigravity)) {
-        anyhow::bail!(
-            "Antigravity does not store local token-usage transcripts to backfill; use --harness claude or --harness codex"
-        );
-    }
     let cfg = Config::load()?;
     cfg.ensure_state_dir()?;
     let store = Store::open(&cfg.state_db())?;
@@ -101,6 +103,10 @@ pub fn run(options: Options) -> anyhow::Result<Outcome> {
     let codex_home = options.codex_home.clone().unwrap_or_else(|| {
         std::env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from)
     });
+    let gemini_dir = options
+        .gemini_dir
+        .clone()
+        .unwrap_or_else(|| home.join(".gemini"));
     let backfilled = store.backfilled_spans()?;
     let window = Window {
         since: options.since,
@@ -108,11 +114,16 @@ pub fn run(options: Options) -> anyhow::Result<Outcome> {
     };
     let mut progress = Progress::new();
     let mut reports = Vec::new();
-    for (harness, root) in [(CLAUDE, &claude_dir), (CODEX, &codex_home)] {
+    for (harness, root) in [
+        (CLAUDE, &claude_dir),
+        (CODEX, &codex_home),
+        (ANTIGRAVITY, &gemini_dir),
+    ] {
         let wanted = match (options.harness, harness) {
             (None, _) => true,
             (Some(crate::HarnessKind::Claude), CLAUDE)
-            | (Some(crate::HarnessKind::Codex), CODEX) => true,
+            | (Some(crate::HarnessKind::Codex), CODEX)
+            | (Some(crate::HarnessKind::Antigravity), ANTIGRAVITY) => true,
             (Some(_), _) => false,
         };
         if !wanted {
@@ -128,12 +139,20 @@ pub fn run(options: Options) -> anyhow::Result<Outcome> {
                 &mut stats,
                 &mut progress,
             ),
-            _ => read_codex(root, &options.exclude, window, &mut stats, &mut progress),
+            CODEX => read_codex(root, &options.exclude, window, &mut stats, &mut progress),
+            _ => read_antigravity(
+                &store,
+                root,
+                &options.exclude,
+                window,
+                &mut stats,
+                &mut progress,
+            ),
         };
         let plan = plan(&store, harness, candidates, &backfilled, &mut stats)?;
         if !options.dry_run {
             queue(&store, &cfg, &plan, &mut stats, &mut progress)?;
-            if harness == CLAUDE {
+            if matches!(harness, CLAUDE | ANTIGRAVITY) {
                 advance_cursors(&store, &stats.cursors)?;
             }
         }
@@ -283,7 +302,7 @@ fn classify_claude(projects: &Path, path: &Path) -> Option<ClaudeFile> {
     }
 }
 
-fn is_id(text: &str) -> bool {
+pub(crate) fn is_id(text: &str) -> bool {
     (1..=128).contains(&text.len())
         && text
             .bytes()
@@ -291,7 +310,7 @@ fn is_id(text: &str) -> bool {
 }
 
 /// A subagent's type from the `.meta.json` beside its transcript.
-fn agent_type(transcript: &Path) -> Option<String> {
+pub(crate) fn agent_type(transcript: &Path) -> Option<String> {
     let meta = transcript.with_extension("meta.json");
     let file = crate::local_raw::open_regular_owned_file(&meta).ok()?;
     let mut text = Vec::new();
@@ -797,6 +816,509 @@ fn read_rollout(
     Ok(Some(candidates))
 }
 
+// --- Antigravity transcripts -------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct AntigravitySummary {
+    parent_id: Option<String>,
+    agent_name: Option<String>,
+    cwds: Vec<String>,
+}
+
+/// Surface directories holding `brain/<conv>/.system_generated/logs/transcript.jsonl`.
+/// Accepts either `~/.gemini` (containing `antigravity-cli`, `antigravity`,
+/// `antigravity-ide`) or a single surface directory directly containing `brain/`.
+fn antigravity_surfaces(gemini_dir: &Path) -> Vec<PathBuf> {
+    let is_real_dir = |p: &Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_dir())
+    };
+    if !is_real_dir(gemini_dir) {
+        return Vec::new();
+    }
+    if is_real_dir(&gemini_dir.join("brain")) {
+        return vec![gemini_dir.to_path_buf()];
+    }
+    ["antigravity-cli", "antigravity", "antigravity-ide"]
+        .into_iter()
+        .map(|name| gemini_dir.join(name))
+        .filter(|surface| is_real_dir(surface) && is_real_dir(&surface.join("brain")))
+        .collect()
+}
+
+/// `<brain>/<conv_id>/.system_generated/logs/transcript.jsonl`.
+fn classify_antigravity(brain: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(brain).ok()?;
+    let parts: Vec<&str> = relative.iter().map(|p| p.to_str()).collect::<Option<_>>()?;
+    match parts[..] {
+        [conv, ".system_generated", "logs", "transcript.jsonl"] if is_id(conv) => {
+            Some(conv.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Best-effort single-row PK lookup of `(parent_conversation_id, agent_name)`
+/// for a live Antigravity subagent from `<surface>/conversation_summaries.db`.
+/// Derives `<surface>` by walking up from `<surface>/brain/<conv>/.system_generated/logs/transcript.jsonl`.
+pub(crate) fn lookup_antigravity_summary(
+    transcript_path: &Path,
+    conv_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    if !is_id(conv_id) {
+        return None;
+    }
+    // `<surface>/brain/<conv>/.system_generated/logs/transcript.jsonl` -> 5 parents up = `<surface>`
+    let surface = transcript_path
+        .ancestors()
+        .find(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("brain"))
+        .and_then(Path::parent)?;
+    let db_path = surface.join("conversation_summaries.db");
+    if crate::local_raw::open_regular_owned_file(&db_path).is_err() {
+        return None;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let query_one = |conn: &rusqlite::Connection| -> Option<(Option<String>, Option<String>)> {
+        let _ = conn.busy_timeout(Duration::from_millis(200));
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
+        let (parent_id, agent_name): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT parent_conversation_id, agent_name
+                 FROM conversation_summaries WHERE conversation_id = ?1",
+                [conv_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok()?;
+        let parent_id = parent_id.filter(|id| !id.is_empty() && id != conv_id && is_id(id));
+        let agent_name = agent_name.filter(|kind| {
+            (1..=64).contains(&kind.len())
+                && kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        });
+        Some((parent_id, agent_name))
+    };
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) {
+        if let Some(found) = query_one(&conn) {
+            return Some(found);
+        }
+    }
+    let uri = format!("file:{}?immutable=1", encode_sqlite_uri_path(&db_path));
+    let uri_flags = flags | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(&uri, uri_flags) {
+        if let Some(found) = query_one(&conn) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Best-effort read-only load of parent links, subagent names, and workspace
+/// cwds from `<surface>/conversation_summaries.db`. Missing or unreadable DBs
+/// fall back to standalone conversations with empty `cwd`.
+fn load_antigravity_summaries(surface: &Path) -> HashMap<String, AntigravitySummary> {
+    let db_path = surface.join("conversation_summaries.db");
+    // Validate ownership and reject symlinks before SQLite touches the path.
+    if crate::local_raw::open_regular_owned_file(&db_path).is_err() {
+        return HashMap::new();
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let query_summaries = |conn: &rusqlite::Connection| -> Option<HashMap<String, AntigravitySummary>> {
+        let _ = conn.busy_timeout(Duration::from_millis(250));
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
+        let mut stmt = conn
+            .prepare(
+                "SELECT conversation_id, parent_conversation_id, agent_name, workspace_uris
+                 FROM conversation_summaries",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .ok()?;
+        let mut out = HashMap::new();
+        for row in rows.flatten() {
+            let (conv_id, parent_id, agent_name, workspace_uris) = row;
+            if !is_id(&conv_id) {
+                continue;
+            }
+            let parent_id = parent_id.filter(|id| !id.is_empty() && is_id(id));
+            let agent_name = agent_name.filter(|kind| {
+                (1..=64).contains(&kind.len())
+                    && kind
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            });
+            let cwds = workspace_uris
+                .as_deref()
+                .map(parse_workspace_uris)
+                .unwrap_or_default();
+            out.insert(
+                conv_id,
+                AntigravitySummary {
+                    parent_id,
+                    agent_name,
+                    cwds,
+                },
+            );
+        }
+        Some(out)
+    };
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) {
+        if let Some(out) = query_summaries(&conn) {
+            return out;
+        }
+    }
+    // Fall back to immutable read-only URI when the directory is read-only and
+    // SQLite cannot create a WAL `-shm` sidecar.
+    let uri = format!("file:{}?immutable=1", encode_sqlite_uri_path(&db_path));
+    let uri_flags = flags | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(&uri, uri_flags) {
+        if let Some(out) = query_summaries(&conn) {
+            return out;
+        }
+    }
+    HashMap::new()
+}
+
+fn encode_sqlite_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'?' => out.push_str("%3f"),
+            b'#' => out.push_str("%23"),
+            b'%' => out.push_str("%25"),
+            _ => out.push(byte as char),
+        }
+    }
+    out
+}
+
+fn parse_workspace_uris(raw: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| item.as_str().and_then(decode_file_uri))
+        .collect()
+}
+
+fn decode_file_uri(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+    if path_part.is_empty() {
+        return None;
+    }
+    let bytes = path_part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).ok().filter(|s| !s.is_empty())
+}
+
+/// Walk `parent_conversation_id` links up to the root session (guarded against
+/// cycles), collecting workspace cwds from every node along the chain so
+/// `--exclude-cwd` matches an excluded workspace at any hop.
+fn resolve_antigravity_lineage(
+    conv_id: &str,
+    summaries: &HashMap<String, AntigravitySummary>,
+) -> (String, Option<String>, Vec<String>) {
+    let mut current = conv_id;
+    let mut visited = HashSet::new();
+    let mut cwds = Vec::new();
+    visited.insert(conv_id);
+    if let Some(meta) = summaries.get(current) {
+        cwds.extend(meta.cwds.iter().cloned());
+    }
+    for _ in 0..32 {
+        match summaries
+            .get(current)
+            .and_then(|meta| meta.parent_id.as_deref())
+        {
+            Some(parent) if visited.insert(parent) => {
+                current = parent;
+                if let Some(meta) = summaries.get(current) {
+                    for cwd in &meta.cwds {
+                        if !cwds.contains(cwd) {
+                            cwds.push(cwd.clone());
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    let root = current.to_owned();
+    let own_agent = summaries
+        .get(conv_id)
+        .and_then(|meta| meta.agent_name.clone());
+    (root, own_agent, cwds)
+}
+
+struct DiscoveredAntigravity {
+    brain: PathBuf,
+    path: PathBuf,
+    conv_id: String,
+    root_id: String,
+    agent_type: Option<String>,
+    cwds: Vec<String>,
+}
+
+fn read_antigravity(
+    store: &Store,
+    gemini_dir: &Path,
+    needles: &[String],
+    window: Window,
+    stats: &mut Stats,
+    progress: &mut Progress,
+) -> Vec<Candidate> {
+    let surfaces = antigravity_surfaces(gemini_dir);
+    let mut discovered: Vec<DiscoveredAntigravity> = Vec::new();
+    for surface in surfaces {
+        if excluded_path(&surface, needles) {
+            stats.files.pruned += 1;
+            continue;
+        }
+        let brain = surface.join("brain");
+        if excluded_path(&brain, needles) {
+            stats.files.pruned += 1;
+            continue;
+        }
+        let summaries = load_antigravity_summaries(&surface);
+        let files = walk(
+            &brain,
+            needles,
+            &|path| classify_antigravity(&brain, path).is_some(),
+            stats,
+        );
+        for path in files {
+            let Some(conv_id) = classify_antigravity(&brain, &path) else {
+                continue;
+            };
+            let (mut root_id, own_agent, mut cwds) =
+                resolve_antigravity_lineage(&conv_id, &summaries);
+            // Some Antigravity subagents leave `parent_conversation_id` blank
+            // in `conversation_summaries.db` even though live hooks received
+            // their `rootConversationId`. When a live cursor already recorded
+            // that root session for this child transcript, reuse it so backfill
+            // derives the exact same span id.
+            if root_id == conv_id {
+                let path_text = path.to_string_lossy();
+                let live_child = store
+                    .transcript_cursor(&path_text)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.agent_id.as_deref() == Some(conv_id.as_str()));
+                if live_child {
+                    if let Some(live_root) = store
+                        .transcript_session(&path_text)
+                        .ok()
+                        .flatten()
+                        .filter(|root| root != &conv_id)
+                    {
+                        root_id = live_root;
+                        if let Some(meta) = summaries.get(&root_id) {
+                            for cwd in &meta.cwds {
+                                if !cwds.contains(cwd) {
+                                    cwds.push(cwd.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if cwds.iter().any(|cwd| excluded(cwd, needles)) {
+                stats.files.pruned += 1;
+                continue;
+            }
+            let agent_type = (root_id != conv_id).then_some(own_agent).flatten();
+            discovered.push(DiscoveredAntigravity {
+                brain: brain.clone(),
+                path,
+                conv_id,
+                root_id,
+                agent_type,
+                cwds,
+            });
+        }
+    }
+    // Root conversations before child subagents, then by path.
+    discovered.sort_by(|a, b| {
+        (a.conv_id != a.root_id, &a.path).cmp(&(b.conv_id != b.root_id, &b.path))
+    });
+    let total = discovered.len();
+    let mut found = Vec::new();
+    for (index, item) in discovered.into_iter().enumerate() {
+        progress.tick(ANTIGRAVITY, index + 1, total);
+        if !window.may_hold(&item.path) {
+            stats.files.unchanged += 1;
+            continue;
+        }
+        let cwd = item.cwds.into_iter().next().unwrap_or_default();
+        match read_antigravity_transcript(
+            store,
+            &item.brain,
+            &item.path,
+            &item.conv_id,
+            &item.root_id,
+            item.agent_type,
+            &cwd,
+            window,
+            stats,
+        ) {
+            Ok(candidates) => {
+                stats.files.read += 1;
+                found.extend(candidates);
+            }
+            Err(_err) => stats.files.unreadable += 1,
+        }
+    }
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_antigravity_transcript(
+    store: &Store,
+    brain: &Path,
+    path: &Path,
+    conv_id: &str,
+    root_id: &str,
+    agent_type: Option<String>,
+    cwd: &str,
+    window: Window,
+    stats: &mut Stats,
+) -> std::io::Result<Vec<Candidate>> {
+    let path_text = path.to_string_lossy().into_owned();
+    let live = store.transcript_cursor(&path_text).ok().flatten();
+    let mut file = crate::local_raw::open_regular_owned_file(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let file_id = transcript_usage::file_id(&mut file)?;
+    let live_offset = match &live {
+        Some(c) if c.file_id.as_deref() == Some(file_id.as_str()) => c.offset,
+        _ => 0,
+    };
+    let is_child = conv_id != root_id;
+    let parent = if is_child {
+        RequestParent::Agent(conv_id.to_owned())
+    } else {
+        RequestParent::Context
+    };
+    // step_index -> (response, first line start, last line end)
+    let mut steps: Vec<(u64, transcript_usage::Response, u64, u64)> = Vec::new();
+    let mut index: HashMap<u64, usize> = HashMap::new();
+    let mut last_model: Option<String> = None;
+    let mut end = 0u64;
+    stats.oversized_lines += for_each_line_file_bounded(
+        file,
+        false,
+        MAX_LINE,
+        MAX_DECOMPRESSED_BYTES_PER_FILE,
+        MAX_ZSTD_FRAMES_PER_FILE,
+        MAX_RECORDS_PER_FILE,
+        |line, after| {
+            let start = end;
+            end = after;
+            if !contains(line, b"\"PLANNER_RESPONSE\"") && !contains(line, b"\"CHECKPOINT\"") {
+                return ControlFlow::Continue(());
+            }
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+                return ControlFlow::Continue(());
+            };
+            let Some((step_idx, response)) =
+                antigravity_usage::usage_op(&value, conv_id, &parent, &mut last_model, None)
+            else {
+                return ControlFlow::Continue(());
+            };
+            match index.get(&step_idx) {
+                Some(&at) => {
+                    let entry = &mut steps[at];
+                    (entry.1, entry.3) = (response, after);
+                }
+                None => {
+                    index.insert(step_idx, steps.len());
+                    steps.push((step_idx, response, start, after));
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )?;
+
+    let mut clean = end;
+    let root_transcript = brain
+        .join(root_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let file_start = steps
+        .iter()
+        .filter_map(|(_, response, ..)| match &response.op {
+            SpanOp::ModelRequest { at_unix_nano, .. } => *at_unix_nano,
+            _ => None,
+        })
+        .min()
+        .unwrap_or(u64::MAX);
+
+    let mut candidates = Vec::new();
+    for (step_idx, response, first, last) in steps {
+        let at = match &response.op {
+            SpanOp::ModelRequest { at_unix_nano, .. } => *at_unix_nano,
+            _ => None,
+        };
+        if !window.contains(at) {
+            stats.dropped_window += 1;
+            clean = clean.min(first);
+            continue;
+        }
+        let Credited { owner, op, copied } =
+            credit_with_precision(store, root_id, agent_type.as_deref(), response, true);
+        candidates.push(Candidate {
+            key: format!("ag:{conv_id}:{step_idx}"),
+            transcript: root_transcript.to_string_lossy().into_owned(),
+            session: owner,
+            cwd: cwd.to_owned(),
+            original: !copied,
+            recorded_live: last <= live_offset,
+            preference: (!copied, !is_child, std::cmp::Reverse(file_start)),
+            op,
+        });
+    }
+    let agent = is_child.then(|| conv_id.to_owned());
+    if clean > live_offset && (agent.is_none() || live.is_some()) {
+        stats.cursors.push((
+            root_id.to_owned(),
+            TranscriptCursor {
+                path: path_text,
+                agent_id: agent,
+                agent_type,
+                file_id: Some(file_id),
+                offset: clean,
+            },
+        ));
+    }
+    Ok(candidates)
+}
+
 // --- Planning ----------------------------------------------------------------
 
 /// One resource's spans to queue.
@@ -1031,7 +1553,7 @@ impl Tokens {
                 .unwrap_or(0)
         };
         match harness {
-            CLAUDE => Self {
+            CLAUDE | ANTIGRAVITY => Self {
                 input: n("input_tokens"),
                 cache_read: n("cache_read_input_tokens"),
                 cache_write: n("cache_creation_input_tokens"),
@@ -1442,21 +1964,86 @@ mod tests {
     }
 
     #[test]
-    fn backfill_rejects_antigravity_with_clear_error() {
-        let err = run(Options {
-            harness: Some(crate::HarnessKind::Antigravity),
-            claude_dir: None,
-            codex_home: None,
-            exclude: vec![],
-            since: None,
-            until: None,
-            dry_run: true,
-            json: false,
-        })
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("Antigravity"),
-            "expected clear Antigravity error, got: {err}"
+    fn antigravity_transcripts_and_summaries_classify_and_decode() {
+        let brain = Path::new("/g/antigravity-cli/brain");
+        assert_eq!(
+            classify_antigravity(
+                brain,
+                &brain.join("conv-1/.system_generated/logs/transcript.jsonl")
+            ),
+            Some("conv-1".into())
+        );
+        for other in [
+            "conv-1/.system_generated/logs/transcript_full.jsonl",
+            "conv-1/transcript.jsonl",
+            "bad id/.system_generated/logs/transcript.jsonl",
+        ] {
+            assert_eq!(classify_antigravity(brain, &brain.join(other)), None, "{other}");
+        }
+        assert_eq!(
+            parse_workspace_uris(r#"["file:///Users/u/dev/my%20repo"]"#),
+            vec!["/Users/u/dev/my repo".to_string()]
+        );
+
+        let mut summaries = HashMap::new();
+        summaries.insert(
+            "root".into(),
+            AntigravitySummary {
+                parent_id: None,
+                agent_name: None,
+                cwds: vec!["/w/root".into()],
+            },
+        );
+        summaries.insert(
+            "child".into(),
+            AntigravitySummary {
+                parent_id: Some("root".into()),
+                agent_name: Some("research".into()),
+                cwds: vec!["/w/mid".into()],
+            },
+        );
+        summaries.insert(
+            "grandchild".into(),
+            AntigravitySummary {
+                parent_id: Some("child".into()),
+                agent_name: Some("self".into()),
+                cwds: vec!["/w/grand".into()],
+            },
+        );
+        assert_eq!(
+            resolve_antigravity_lineage("grandchild", &summaries),
+            (
+                "root".into(),
+                Some("self".into()),
+                vec!["/w/grand".into(), "/w/mid".into(), "/w/root".into()]
+            )
+        );
+        assert_eq!(
+            resolve_antigravity_lineage("root", &summaries),
+            ("root".into(), None, vec!["/w/root".into()])
+        );
+    }
+
+    #[test]
+    fn antigravity_tokens_keep_uncached_input_and_cache_read() {
+        let attrs: Attrs = [
+            ("gently.usage.input_tokens", "2727"),
+            ("gently.usage.cache_read_input_tokens", "12619"),
+            ("gently.usage.output_tokens", "374"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec();
+        assert_eq!(
+            Tokens::of(ANTIGRAVITY, &attrs),
+            Tokens {
+                input: 2727,
+                cache_read: 12619,
+                cache_write: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                output: 374,
+                reasoning: 0,
+            }
         );
     }
 

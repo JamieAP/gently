@@ -106,13 +106,14 @@ impl Store {
             |r| r.get(0),
         )?;
         let has_v5_schema: bool = conn.query_row(
-            "SELECT count(*) = 15
+            "SELECT count(*) = 16
                 AND EXISTS(SELECT 1 FROM pragma_table_info('semantic_watermarks') WHERE name = 'scope')
              FROM sqlite_master
              WHERE type = 'table'
                AND name IN (
                  'open_spans', 'outbox', 'counters', 'turn_ordinals', 'quarantine',
-                 'raw_objects', 'raw_object_dependencies', 'capture_health', 'turn_starts',
+                 'raw_objects', 'raw_object_dependencies', 'raw_object_stats',
+                 'capture_health', 'turn_starts',
                  'transcript_cursors', 'usage_backfill', 'health',
                  'semantic_shards', 'semantic_shard_spans', 'semantic_watermarks'
                )",
@@ -348,6 +349,17 @@ CREATE TABLE IF NOT EXISTS raw_object_dependencies (
   chunk_index INTEGER NOT NULL,
   PRIMARY KEY (tenant_id, manifest_ref, chunk_ref),
   UNIQUE (tenant_id, manifest_ref, chunk_index)
+);
+CREATE TABLE IF NOT EXISTS raw_object_stats (
+  tenant_id TEXT PRIMARY KEY,
+  objects INTEGER NOT NULL DEFAULT 0,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  pending_objects INTEGER NOT NULL DEFAULT 0,
+  pending_bytes INTEGER NOT NULL DEFAULT 0,
+  delivered_objects INTEGER NOT NULL DEFAULT 0,
+  delivered_bytes INTEGER NOT NULL DEFAULT 0,
+  quarantined_objects INTEGER NOT NULL DEFAULT 0,
+  quarantined_bytes INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS capture_health (
   outcome TEXT PRIMARY KEY,

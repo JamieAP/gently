@@ -78,18 +78,37 @@ describe("test database reset", () => {
     await resetDatabase(env.DB);
     const { results } = await triggers();
     expect(results.map(row => row.name)).toEqual([
+      // migrations/0009: tool_stats_summary maintenance.
+      "tool_stats_on_delete",
+      "tool_stats_on_insert",
+      "tool_stats_on_update_add",
+      "tool_stats_on_update_sub",
       "trace_generation_on_delete",
       "trace_generation_on_insert",
       "trace_generation_on_start",
       // migrations/0005: turn_id updates invalidate trace_page cursors.
       "trace_generation_on_turn_id",
+      // migrations/0009: trace_models & trace_summaries maintenance.
+      "trace_models_on_delete",
+      "trace_models_on_insert",
+      "trace_models_on_update_add",
+      "trace_models_on_update_sub",
+      "trace_summaries_on_delete",
+      "trace_summaries_on_insert",
+      "trace_summaries_on_update",
       // migrations/0004: usage_calls maintenance.
       "usage_calls_on_delete",
       "usage_calls_on_insert",
       "usage_calls_on_update",
     ]);
     for (const { name, sql } of results) {
-      expect(sql).toMatch(name.startsWith("trace_generation") ? /generation \+ 1;\s*END$/ : /span_id = NEW?\.span_id;\s*END$|span_id = OLD\.span_id;\s*END$/);
+      if (name.startsWith("trace_generation")) {
+        expect(sql).toMatch(/generation \+ 1;\s*END$/);
+      } else if (name.startsWith("usage_calls")) {
+        expect(sql).toMatch(/span_id = NEW?\.span_id;\s*END$|span_id = OLD\.span_id;\s*END$/);
+      } else {
+        expect(sql).toMatch(/;\s*END$/);
+      }
     }
     expect(await generations()).toBe(0);
     expect((await postSpans(otlp())).status).toBe(200);

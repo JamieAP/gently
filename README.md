@@ -201,7 +201,7 @@ Every JSON tool returns compact JSON and accepts a local `jq` filter (evaluated 
 
 - **Metadata-only by default:** Hooks record structure and byte lengths — never prompt text, tool arguments, tool output, or public content hashes.
 - **Opt-in encrypted raw capture:** When explicitly enrolled, raw payloads are encrypted client-side with `age` to an owner-signed, locally pinned recipient manifest before touching SQLite. Capture, cloud ciphertext sync, and reader decryption are independent opt-ins. Cloudflare receives only opaque ciphertext and never holds a decryption key.
-- **Scoped usage capture:** Claude transcript reading requires `capture_usage = true` (set and announced by `gently init --claude`) and extracts only token counts, model names, and message/request IDs — never transcript text. Codex usage arrives directly via `PostModelRequest`.
+- **Scoped usage capture:** Claude Code and Antigravity transcript reading requires `capture_usage = true` (set and announced by `gently init --claude` / `gently init --antigravity`) and extracts only token counts, model names, status, and response/request IDs — never transcript text. Codex usage arrives directly via `PostModelRequest`.
 - **Tenant & device isolation:** Each host credential maps to a single `{tenant_id, device_id}` with explicit `ingest`/`read` capabilities enforced across every Worker endpoint and D1 query.
 
 See [Encrypted raw values](docs/guides/encrypted-raw-values.md) for Mac Secure Enclave and software reader enrollment.

@@ -4,12 +4,12 @@
 
 > **Changed in this release:** Gently adds Google Antigravity support
 > (`gently init --antigravity`), synthesizes scoped `gently.turn_id` values for
-> counter-keyed turns, and can read Claude Code transcripts to record
-> per-response token usage when `capture_usage = true`. The key is absent by
-> default, so an upgrade alone reads nothing; `gently init --claude` writes it
-> and says so. Only counts, the model, the stop reason and message/request ids
-> are kept. Codex usage arrives through its `PostModelRequest` hook and reads no
-> file.
+> counter-keyed turns, and can read Claude Code and Antigravity transcripts to
+> record per-response token usage when `capture_usage = true`. The key is absent
+> by default, so an upgrade alone reads nothing; `gently init --claude` and
+> `gently init --antigravity` write it and say so. Only counts, the model, the
+> stop reason/status and message/response/request ids are kept. Codex usage
+> arrives through its `PostModelRequest` hook and reads no file.
 
 Claude Code 2.1.340, Codex CLI 0.175.0, and Antigravity CLI 1.5.27. Evidence, in
 order: Codex's hook schema and dispatcher (checked at `rust-v0.172.0` and
@@ -55,6 +55,8 @@ observed) cannot be backfilled.
 | Codex `compacted` | `compaction_response_id`, naming the compaction response |
 | Claude main transcript | `projects/<project>/<session>.jsonl`: assistant lines with `sessionId`, `message.id`, `message.usage`, `cwd`, timestamp |
 | Claude subagents | `<session>/subagents/agent-<id>.jsonl` and `<session>/subagents/workflows/<run>/agent-<id>.jsonl`; the filename gives the agent id and `agentType` comes from the `.meta.json` beside it |
+| Antigravity transcripts | `<surface>/brain/<conv>/.system_generated/logs/transcript.jsonl` (`antigravity-cli`, `antigravity`, `antigravity-ide`): `PLANNER_RESPONSE` and `CHECKPOINT` lines with `step_index`, `model`, `created_at`, `status`, `input_tokens` (uncached), `cache_read_tokens`, and `output_tokens` (inclusive of thinking) |
+| Antigravity summaries | `<surface>/conversation_summaries.db` (read-only, best-effort): `parent_conversation_id`, `agent_name`, and `workspace_uris` for root-session lineage, subagent type, and `cwd` |
 
 `event_msg/token_count` is never read: it repeats, and forked or guardian
 threads start at the parent's running total.
@@ -75,8 +77,9 @@ ran `PostModelRequest` asynchronously as registered.
 
 Token usage capture can be re-checked on any machine with
 `scripts/usage-completeness.py`, which compares Gently's `model_request` spans
-with Codex rollouts' `token_usage_record` lines and Claude transcripts'
-per-`message.id` usage; see
+with Codex rollouts' `token_usage_record` lines, Claude transcripts'
+per-`message.id` usage, and Antigravity transcripts' `PLANNER_RESPONSE` and
+`CHECKPOINT` lines; see
 [Verify token usage capture](../guides/troubleshooting.md#verify-token-usage-capture).
 
 Unregistered events are never delivered by either harness. A registered event
@@ -158,9 +161,10 @@ It cannot recover absent events, hidden reasoning, every intermediate assistant
 message, unsupported tools, binary attachments or a complete transcript from
 metadata alone. Gently records supplied transcript paths and, by default,
 does not read transcripts or native authentication stores. With
-`capture_usage = true` (written by `gently init --claude`) it reads only the
-per-response usage records of Claude transcripts, keeping counts, the model
-and message/request ids; it never keeps or seals transcript content. Missing IDs can limit parentage;
+`capture_usage = true` (written by `gently init --claude` and
+`gently init --antigravity`) it reads only the per-response usage records of
+Claude and Antigravity transcripts, keeping counts, the model, status and
+message/response/request ids; it never keeps or seals transcript content. Missing IDs can limit parentage;
 storage failures and absent closing hooks can limit delivery.
 
 Claude's `WorktreeCreate` and `WorktreeRemove` hooks replace worktree operations.

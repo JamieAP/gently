@@ -102,6 +102,15 @@ pub enum SpanOp {
         status: Status,
         attrs: Attrs,
     },
+    /// Update an agent span's end timestamp and status from a child turn stop
+    /// (Antigravity has no separate `SubagentStop` hook). Keeps the open
+    /// record so resumed follow-up turns in the same child conversation
+    /// preserve the original start time.
+    TouchAgent {
+        agent_id: String,
+        status: Status,
+        attrs: Attrs,
+    },
     /// An instant (zero-duration) span for an unmodeled or point-in-time event.
     Mark {
         name: String,
@@ -223,6 +232,7 @@ impl SpanOp {
             | Self::CloseTool { attrs, .. }
             | Self::OpenAgent { attrs, .. }
             | Self::CloseAgent { attrs, .. }
+            | Self::TouchAgent { attrs, .. }
             | Self::Mark { attrs, .. }
             | Self::MarkContext { attrs, .. }
             | Self::ModelRequest { attrs, .. }
@@ -241,6 +251,7 @@ impl SpanOp {
             | Self::CloseTool { attrs, .. }
             | Self::OpenAgent { attrs, .. }
             | Self::CloseAgent { attrs, .. }
+            | Self::TouchAgent { attrs, .. }
             | Self::Mark { attrs, .. }
             | Self::MarkContext { attrs, .. }
             | Self::ModelRequest { attrs, .. }
@@ -256,6 +267,7 @@ impl SpanOp {
             self,
             Self::OpenSession { .. }
                 | Self::CloseSession { .. }
+                | Self::TouchAgent { .. }
                 | Self::MarkContext { .. }
                 | Self::SettleTools { .. }
                 | Self::ModelRequest {

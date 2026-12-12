@@ -3,7 +3,8 @@
 
     python3 scripts/usage-completeness.py (DB | --query) --since WHEN
         [--until WHEN] [--settle-minutes N] [--exclude-cwd SUBSTR ...]
-        [--codex-home DIR] [--claude-dir DIR] [--gently BIN] [--backfill] [--json]
+        [--codex-home DIR] [--claude-dir DIR] [--gemini-dir DIR]
+        [--gently BIN] [--backfill] [--json]
 
 Gently's side is the `model_request` spans of a collector: either DB, a
 collector SQLite file opened with `mode=ro` (as capture-completeness.py does),
@@ -22,6 +23,10 @@ The ground truth is what the harnesses wrote to disk, opened read-only:
     timestamp, as the capture does. `<synthetic>` messages are not responses.
     A project directory whose path matches --exclude-cwd is never opened; a
     line whose cwd matches is dropped with its session.
+  - Antigravity: every `PLANNER_RESPONSE` and `CHECKPOINT` line carrying token
+    counts in `GEMINI_DIR/<surface>/brain/<conv>/.system_generated/logs/transcript.jsonl`,
+    keyed by `ag:<conv>:<step_index>`, with parent/subagent lineage and
+    workspace cwd loaded read-only from `conversation_summaries.db`.
 
 WHEN is YYYY-MM-DD (UTC midnight) or an ISO 8601 time (UTC when no offset is
 given). The window is [--since, --until); --until defaults to now minus
@@ -60,6 +65,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from urllib.parse import quote, unquote
 
 _spec = importlib.util.spec_from_file_location(
     "capture_completeness", Path(__file__).with_name("capture-completeness.py"))
@@ -68,17 +74,17 @@ _spec.loader.exec_module(capture)
 ReadFailure, parse_attrs, open_read_only = capture.ReadFailure, capture.parse_attrs, capture.open_read_only
 
 DEFAULT_EXCLUDE = ()
-CODEX, CLAUDE = "codex", "claude-code"
+CODEX, CLAUDE, ANTIGRAVITY = "codex", "claude-code", "antigravity"
 # Plan S6/S7: spans equal the harness's responses, token for token.
 MAX_MISSING = 0
 MAX_EXTRA = 0
 MAX_TOKEN_MISMATCHES = 0
-# Every Codex PostModelRequest carries turn_id. Claude lines older than every
-# turn Gently saw (a session resumed across the upgrade) carry none.
-MIN_TURN_SHARE = {CODEX: 1.0, CLAUDE: 0.99}
-# Claude subagent responses carry their agent id (plan S8, "Agents"). Codex
+# Every Codex PostModelRequest carries turn_id. Claude/Antigravity lines older
+# than every turn Gently saw (a session resumed across the upgrade) carry none.
+MIN_TURN_SHARE = {CODEX: 1.0, CLAUDE: 0.99, ANTIGRAVITY: 0.99}
+# Claude and Antigravity subagent responses carry their agent id. Codex
 # sends agent_id only for thread-spawned subagents, so it is reported only.
-MIN_SUBAGENT_ATTRIBUTION = {CLAUDE: 1.0}
+MIN_SUBAGENT_ATTRIBUTION = {CLAUDE: 1.0, ANTIGRAVITY: 1.0}
 TOKENS = {
     CODEX: (("input", "input_tokens"), ("cached_input", "cached_input_tokens"),
             ("cache_write_input", "cache_write_input_tokens"), ("output", "output_tokens"),
@@ -87,6 +93,8 @@ TOKENS = {
              ("cache_read", "cache_read_input_tokens"), ("cache_creation", "cache_creation_input_tokens"),
              ("cache_creation_5m", "cache_creation_5m_input_tokens"),
              ("cache_creation_1h", "cache_creation_1h_input_tokens"), ("thinking", "thinking_tokens")),
+    ANTIGRAVITY: (("input", "input_tokens"), ("cache_read", "cache_read_input_tokens"),
+                  ("output", "output_tokens")),
 }
 CLAUDE_USAGE_PATHS = {
     "input": ("input_tokens",), "output": ("output_tokens",), "cache_read": ("cache_read_input_tokens",),
@@ -145,7 +153,7 @@ class Truth:
     """Responses read from disk, first record per key, plus what was excluded."""
 
     def __init__(self):
-        self.responses = {CODEX: {}, CLAUDE: {}}
+        self.responses = {CODEX: {}, CLAUDE: {}, ANTIGRAVITY: {}}
         # Every agent (None: the main thread) whose transcript holds a Claude
         # response: a resumed agent or a fork repeats lines under its own id.
         self.agents = defaultdict(set)
@@ -281,7 +289,145 @@ def read_transcript(path, low, high, needles, truth):
     return "read"
 
 
-def read_truth(codex_home, claude_dir, low, high, needles):
+# --- Antigravity transcripts -----------------------------------------------
+
+def decode_file_uri(uri):
+    if not isinstance(uri, str) or not uri.startswith("file://"):
+        return None
+    rest = uri[len("file://"):]
+    if rest.startswith("localhost"):
+        rest = rest[len("localhost"):]
+    return unquote(rest) if rest else None
+
+
+def antigravity_surfaces(gemini_dir):
+    if not gemini_dir or not gemini_dir.is_dir():
+        return []
+    if (gemini_dir / "brain").is_dir():
+        return [gemini_dir]
+    return [gemini_dir / name for name in ("antigravity-cli", "antigravity", "antigravity-ide")
+            if (gemini_dir / name / "brain").is_dir()]
+
+
+def load_antigravity_summaries(surface):
+    db_path = surface / "conversation_summaries.db"
+    if not db_path.is_file() or db_path.is_symlink():
+        return {}
+    quoted = quote(db_path.resolve().as_posix(), safe="/:")
+    rows = None
+    for mode in ("mode=ro", "immutable=1"):
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{quoted}?{mode}", uri=True)
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA trusted_schema = OFF")
+            rows = list(conn.execute(
+                "SELECT conversation_id, parent_conversation_id, agent_name, workspace_uris FROM conversation_summaries"))
+            break
+        except sqlite3.DatabaseError:
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+    if rows is None:
+        return {}
+    summaries = {}
+    for conv_id, parent_id, agent_name, workspace_uris in rows:
+        cwds = []
+        if isinstance(workspace_uris, str) and workspace_uris:
+            try:
+                parsed = json.loads(workspace_uris)
+            except ValueError:
+                parsed = []
+            if isinstance(parsed, list):
+                cwds = [p for u in parsed if (p := decode_file_uri(u))]
+        summaries[conv_id] = (parent_id or None, agent_name or None, cwds)
+    return summaries
+
+
+def resolve_antigravity_lineage(conv_id, summaries):
+    cur = conv_id
+    seen = {conv_id}
+    cwds = list((summaries.get(cur) or (None, None, []))[2])
+    for _ in range(32):
+        parent = (summaries.get(cur) or (None, None, []))[0]
+        if not parent or parent in seen:
+            break
+        seen.add(parent)
+        cur = parent
+        for cwd in (summaries.get(cur) or (None, None, []))[2]:
+            if cwd not in cwds:
+                cwds.append(cwd)
+    root = cur
+    agent_name = (summaries.get(conv_id) or (None, None, []))[1]
+    return root, agent_name, cwds
+
+
+def read_antigravity_surface(surface, low, high, needles, truth):
+    if matches(str(surface), needles):
+        return
+    brain = surface / "brain"
+    if matches(str(brain), needles) or not brain.is_dir():
+        return
+    summaries = load_antigravity_summaries(surface)
+    for conv_dir in sorted(brain.iterdir()):
+        if not conv_dir.is_dir() or conv_dir.is_symlink():
+            continue
+        conv_id = conv_dir.name
+        path = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+        if matches(str(path), needles) or not path.is_file() or path.is_symlink():
+            continue
+        root_id, agent_name, cwds = resolve_antigravity_lineage(conv_id, summaries)
+        if any(matches(cwd, needles) for cwd in cwds):
+            truth.excluded_sessions.add(root_id)
+            truth.files[(ANTIGRAVITY, "excluded")] += 1
+            continue
+        if not modified_since(path, low):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as stream:
+                for line in json_lines(stream, ('"PLANNER_RESPONSE"', '"CHECKPOINT"')):
+                    kind = line.get("type")
+                    if kind not in ("PLANNER_RESPONSE", "CHECKPOINT"):
+                        continue
+                    step_index = line.get("step_index")
+                    if not isinstance(step_index, int) or isinstance(step_index, bool) or step_index < 0:
+                        continue
+                    if kind == "PLANNER_RESPONSE" and not is_response_model(line.get("model")):
+                        continue
+                    if not any(isinstance(line.get(k), int) and not isinstance(line.get(k), bool)
+                               for k in ("input_tokens", "cache_read_tokens", "output_tokens")):
+                        continue
+                    at = iso_nanos(line.get("created_at"))
+                    if at is None:
+                        continue
+                    key = f"ag:{conv_id}:{step_index}"
+                    tokens = {
+                        "input": count(line.get("input_tokens")),
+                        "cache_read": count(line.get("cache_read_tokens")),
+                        "output": count(line.get("output_tokens")),
+                    }
+                    agent = conv_id if conv_id != root_id else None
+                    # Some Antigravity subagents have `agent_name` set while
+                    # `parent_conversation_id` is empty in summaries.db; live
+                    # hooks still carry their `rootConversationId` and attribute
+                    # them under `agent_id = conv_id`.
+                    if agent:
+                        truth.agents[key].add(agent)
+                    elif agent_name:
+                        truth.agents[key].update((None, conv_id))
+                    response = Response(ANTIGRAVITY, key, root_id, at, tokens, agent=agent,
+                                        cwd=cwds[0] if cwds else "")
+                    if low <= at < high:
+                        truth.add(response, keep_last=True)
+                    else:
+                        truth.responses[ANTIGRAVITY].pop(key, None)
+        except OSError as error:
+            raise ReadFailure(f"cannot read {path}: {error}")
+        truth.files[(ANTIGRAVITY, "read")] += 1
+
+
+def read_truth(codex_home, claude_dir, gemini_dir, low, high, needles):
     truth = Truth()
     for paths, reader, label in ((rollout_paths(codex_home, low), read_rollout, CODEX),
                                  (transcript_paths(claude_dir, low, needles), read_transcript, CLAUDE)):
@@ -291,6 +437,8 @@ def read_truth(codex_home, claude_dir, low, high, needles):
             except (OSError, ReadFailure) as error:
                 raise ReadFailure(f"cannot read {path}: {error}")
             truth.files[(label, outcome)] += 1
+    for surface in antigravity_surfaces(gemini_dir):
+        read_antigravity_surface(surface, low, high, needles, truth)
     return truth
 
 
@@ -371,12 +519,12 @@ def read_gently(rows, truth, needles):
     """Keyed spans per harness (lowest-sorted row first per key, as the collector counts).
     A Claude line is excluded by its own cwd, so only its response is left
     out; a Codex rollout by its thread's, so its whole session is."""
-    spans = {CODEX: {}, CLAUDE: {}}
+    spans = {CODEX: {}, CLAUDE: {}, ANTIGRAVITY: {}}
     for index, row in enumerate(rows):
         response = span_response(row, index)
         if response is None or response.harness not in spans:
             continue
-        session_excluded = response.harness == CODEX and response.session in truth.excluded_sessions
+        session_excluded = response.harness in (CODEX, ANTIGRAVITY) and response.session in truth.excluded_sessions
         # A response with a copy outside the excluded cwd is still compared.
         key_excluded = response.key in truth.excluded_keys and response.key not in truth.responses[response.harness]
         if matches(response.cwd, needles) or session_excluded or key_excluded:
@@ -424,9 +572,9 @@ def compare(harness, truth, spans, low, high, unkeyed, backfill=False, agents=No
         writers = (agents or {}).get(key) or {response.agent}
         if response.agent:
             subagents += 1
-            attributed += span.agent in writers if harness == CLAUDE else bool(span.agent)
+            attributed += span.agent in writers if harness in (CLAUDE, ANTIGRAVITY) else bool(span.agent)
         else:
-            main_with_agent += bool(span.agent) and harness == CLAUDE and span.agent not in writers
+            main_with_agent += bool(span.agent) and harness in (CLAUDE, ANTIGRAVITY) and span.agent not in writers
     extra = Counter()
     for key, span in recorded.items():
         if key not in expected and low <= span.at < high:
@@ -439,8 +587,8 @@ def compare(harness, truth, spans, low, high, unkeyed, backfill=False, agents=No
     # Compaction requests are API calls Codex may not record per response; listed, not failed.
     # The hook names them foreground_ or background_compaction, a backfill compaction.
     failing_extra = sum(n for kind, n in extra.items() if not kind.endswith("compaction"))
-    # A backfilled Claude session Gently never traced has no turns to stamp.
-    turn_threshold = None if backfill and harness == CLAUDE else MIN_TURN_SHARE[harness]
+    # A backfilled Claude or Antigravity session Gently never traced has no turns to stamp.
+    turn_threshold = None if backfill and harness in (CLAUDE, ANTIGRAVITY) else MIN_TURN_SHARE[harness]
     report = {
         "responses": {"truth": len(expected), "matched": matched, "missing": missing,
                       "extra": sum(extra.values()), "extra_by_kind": dict(sorted(extra.items())),
@@ -468,9 +616,10 @@ def verdict(harness, report, failing_extra):
     reasons = []
     if responses["missing"] + responses["truth_without_response_id"] > MAX_MISSING:
         reasons.append(f"{responses['missing'] + responses['truth_without_response_id']} responses missing")
-        if responses["matched"] == 0 and harness == CLAUDE:
-            reasons.append("no Claude usage recorded at all: is capture_usage = true "
-                           "(gently init --claude) and is the exporter running?")
+        if responses["matched"] == 0 and harness in (CLAUDE, ANTIGRAVITY):
+            flag = "--claude" if harness == CLAUDE else "--antigravity"
+            reasons.append(f"no {harness} usage recorded at all: is capture_usage = true "
+                           f"(gently init {flag}) and is the exporter running?")
     if failing_extra > MAX_EXTRA:
         reasons.append(f"{failing_extra} recorded responses the harness never wrote")
     if report["mismatched_responses"] > MAX_TOKEN_MISMATCHES:
@@ -489,13 +638,13 @@ def verdict(harness, report, failing_extra):
 
 
 def collect(args, needles, low, high):
-    truth = read_truth(args.codex_home, args.claude_dir, low, high, needles)
+    truth = read_truth(args.codex_home, args.claude_dir, args.gemini_dir, low, high, needles)
     rows = query_rows(args.gently, low, high) if args.query else db_rows(args.db, low, high)
     spans = read_gently(rows, truth, needles)
     harnesses = {harness: compare(harness, truth.responses[harness], spans[harness], low, high,
                                   truth.unkeyed[harness], backfill=args.backfill,
-                                  agents=truth.agents if harness == CLAUDE else None)
-                 for harness in (CODEX, CLAUDE)}
+                                  agents=truth.agents if harness in (CLAUDE, ANTIGRAVITY) else None)
+                 for harness in (CODEX, CLAUDE, ANTIGRAVITY)}
     verdicts = {report["verdict"] for report in harnesses.values()}
     overall = "FAIL" if "FAIL" in verdicts else "PASS" if "PASS" in verdicts else "NO DATA"
     return {
@@ -597,6 +746,7 @@ def parse_args(argv):
                         default=Path(os.environ.get("CODEX_HOME") or home / ".codex"))
     parser.add_argument("--claude-dir", type=Path,
                         default=Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude"))
+    parser.add_argument("--gemini-dir", type=Path, default=home / ".gemini")
     parser.add_argument("--gently", default="gently", help="gently executable for --query")
     parser.add_argument("--backfill", action="store_true",
                         help="the window includes usage recorded by `gently usage backfill`: "

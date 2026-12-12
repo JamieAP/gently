@@ -272,7 +272,8 @@ fn untrusted_recipient_policy_fails_capture_without_fallback_or_payload_log() {
     let store = Store::open(&runtime(dir.path()).join("state.db")).unwrap();
     assert_eq!(store.raw_objects_len().unwrap(), 0);
     assert_eq!(store.outbox_len().unwrap(), 1);
-    assert_eq!(store.open_span_attributes().unwrap().len(), 1);
+    // Provisional turn:1 + one-time inferred session root.
+    assert_eq!(store.open_span_attributes().unwrap().len(), 2);
     assert!(!store.outbox_take_batch(10).unwrap()[0]
         .1
         .contains(".raw_ref"));
@@ -387,8 +388,8 @@ fn large_raw_payload_is_chunked_encrypted_and_reassembled() {
     assert!(!queued[0].1.contains("large-private-fixture"));
     assert_eq!(store.capture_snapshot().unwrap().counts["encrypted"], 1);
     let pending = store.open_span_attributes().unwrap();
-    assert_eq!(pending.len(), 1);
-    assert!(pending[0].1.contains("gently.prompt.raw_ref"));
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|(_, a)| a.contains("gently.prompt.raw_ref")));
 
     let database = rusqlite::Connection::open(runtime(dir.path()).join("state.db")).unwrap();
     let mut statement = database
@@ -455,7 +456,7 @@ fn multi_span_event_uses_one_envelope() {
             .as_array()
             .unwrap()
             .len(),
-        3
+        4
     );
     assert!(!runtime(dir.path()).join("export.log").exists());
 }
@@ -2049,7 +2050,7 @@ fn status_says_how_to_turn_usage_capture_on() {
         off.contains("usage_capture") && off.contains("capture_usage = true"),
         "{off}"
     );
-    assert!(status(Some("1")).contains("on (Claude transcripts"));
+    assert!(status(Some("1")).contains("on (Claude and Antigravity transcripts"));
 }
 
 #[test]
@@ -2295,4 +2296,721 @@ fn strict_capture_refuses_metadata_fallback_when_sealing_fails() {
     let store = Store::open(&rt.join("state.db")).unwrap();
     assert_eq!(store.outbox_len().unwrap(), 0);
     assert_eq!(store.raw_objects_len().unwrap(), 0);
+}
+
+#[test]
+fn antigravity_usage_capture_reads_planner_checkpoint_and_subagents_incrementally() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let state_off = dir.path().join("state-off");
+    let state_on = dir.path().join("state-on");
+    std::fs::create_dir_all(&state_off).unwrap();
+    std::fs::create_dir_all(&state_on).unwrap();
+
+    let root_tr = dir.path().join("root-transcript.jsonl");
+    let child_tr = dir.path().join("child-transcript.jsonl");
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Format current UTC second so PreInvocation (at `now_nanos`) and the
+    // second-precision `created_at` fall in the same wall-clock second.
+    let utc_iso = |secs: u64| {
+        // Use chrono-free civil conversion via python/rust? Simple known epoch:
+        // Or record turn start via PreInvocation and place created_at at `now_secs + 1`?
+        // Using `now_secs` directly tests same-second tolerance too!
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let hour = rem / 3_600;
+        let min = (rem % 3_600) / 60;
+        let sec = rem % 60;
+        // Civil date from days since 1970-01-01 (Howard Hinnant).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + i64::from(m <= 2);
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    };
+
+    let planner1 = serde_json::json!({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": utc_iso(now_secs),
+        "model": "gemini-4-neon-high",
+        "input_tokens": 12_618,
+        "cache_read_tokens": 0,
+        "output_tokens": 229,
+        "content": "synthetic private reply",
+        "thinking": "synthetic private thinking"
+    });
+    std::fs::write(&root_tr, format!("{planner1}\n")).unwrap();
+
+    let run = |state: &Path, payload: serde_json::Value, capture_usage: bool| {
+        Command::cargo_bin("gently")
+            .unwrap()
+            .args(["hook", "--harness", "antigravity"])
+            .env("GENTLY_STATE_DIR", state)
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env("GENTLY_CAPTURE_USAGE", if capture_usage { "1" } else { "0" })
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .write_stdin(payload.to_string())
+            .assert()
+            .success()
+            .stdout(predicates::str::is_empty());
+    };
+
+    // With capture_usage = false, Stop emits zero model_request spans.
+    run(
+        &state_off,
+        serde_json::json!({
+            "hookEventName": "Stop",
+            "conversationId": "ag-root",
+            "rootConversationId": "ag-root",
+            "cwd": "/workspace/demo",
+            "transcriptPath": root_tr.display().to_string(),
+            "terminationReason": "NO_TOOL_CALL"
+        }),
+        false,
+    );
+    assert!(usage_spans(&state_off).is_empty());
+
+    // With capture_usage = true: open root turn, read on PostInvocation, append
+    // CHECKPOINT + subagent step, verify incremental reads and root Stop catchup.
+    run(
+        &state_on,
+        serde_json::json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "ag-root",
+            "rootConversationId": "ag-root",
+            "invocationNum": 0,
+            "cwd": "/workspace/demo",
+            "transcriptPath": root_tr.display().to_string(),
+            "modelName": "gemini-4-neon-high"
+        }),
+        true,
+    );
+    run(
+        &state_on,
+        serde_json::json!({
+            "hookEventName": "PostInvocation",
+            "conversationId": "ag-root",
+            "rootConversationId": "ag-root",
+            "invocationNum": 0,
+            "cwd": "/workspace/demo",
+            "transcriptPath": root_tr.display().to_string(),
+            "modelName": "gemini-4-neon-high"
+        }),
+        true,
+    );
+    assert_eq!(usage_spans(&state_on).len(), 1);
+
+    // Subagent runs a turn and stops, then writes a late line caught by root Stop.
+    let child_p1 = serde_json::json!({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": utc_iso(now_secs + 1),
+        "model": "gemini-flash-worker-agy",
+        "input_tokens": 400,
+        "cache_read_tokens": 1_000,
+        "output_tokens": 60,
+        "content": "synthetic child reply"
+    });
+    std::fs::write(&child_tr, format!("{child_p1}\n")).unwrap();
+    run(
+        &state_on,
+        serde_json::json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "ag-child",
+            "rootConversationId": "ag-root",
+            "invocationNum": 0,
+            "cwd": "/workspace/demo",
+            "transcriptPath": child_tr.display().to_string(),
+            "modelName": "gemini-flash-worker-agy"
+        }),
+        true,
+    );
+    run(
+        &state_on,
+        serde_json::json!({
+            "hookEventName": "Stop",
+            "conversationId": "ag-child",
+            "rootConversationId": "ag-root",
+            "cwd": "/workspace/demo",
+            "transcriptPath": child_tr.display().to_string(),
+            "modelName": "gemini-flash-worker-agy",
+            "terminationReason": "NO_TOOL_CALL"
+        }),
+        true,
+    );
+
+    // Append CHECKPOINT to root transcript and a late response to child transcript.
+    let cp = serde_json::json!({
+        "step_index": 4,
+        "source": "SYSTEM",
+        "type": "CHECKPOINT",
+        "status": "DONE",
+        "created_at": utc_iso(now_secs + 2),
+        "input_tokens": 3_000,
+        "cache_read_tokens": 12_847,
+        "output_tokens": 500,
+        "content": "synthetic checkpoint summary"
+    });
+    let child_p2 = serde_json::json!({
+        "step_index": 3,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "ERROR",
+        "created_at": utc_iso(now_secs + 2),
+        "model": "gemini-flash-worker-agy",
+        "input_tokens": 100,
+        "cache_read_tokens": 1_400,
+        "output_tokens": 15,
+        "error": "synthetic secret error"
+    });
+    // A child checkpoint caught up by root Stop must NOT inherit root's modelName
+    // when it is the first line after the child cursor (we write it before child_p2
+    // so `last_model` is None in the child batch).
+    let child_cp = serde_json::json!({
+        "step_index": 2,
+        "source": "SYSTEM",
+        "type": "CHECKPOINT",
+        "status": "DONE",
+        "created_at": utc_iso(now_secs + 2),
+        "input_tokens": 200,
+        "cache_read_tokens": 1_000,
+        "output_tokens": 40,
+        "content": "synthetic child checkpoint"
+    });
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&root_tr)
+        .unwrap()
+        .write_all(format!("{cp}\n").as_bytes())
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&child_tr)
+        .unwrap()
+        .write_all(format!("{child_cp}\n{child_p2}\n").as_bytes())
+        .unwrap();
+
+    run(
+        &state_on,
+        serde_json::json!({
+            "hookEventName": "Stop",
+            "conversationId": "ag-root",
+            "rootConversationId": "ag-root",
+            "cwd": "/workspace/demo",
+            "transcriptPath": root_tr.display().to_string(),
+            "modelName": "gemini-4-neon-high",
+            "terminationReason": "NO_TOOL_CALL"
+        }),
+        true,
+    );
+
+    let spans = usage_spans(&state_on);
+    assert_eq!(
+        spans.len(),
+        5,
+        "step 1 + child 1 + checkpoint 4 + late child cp 2 + late child 3"
+    );
+    let attr = |span: &serde_json::Value, key: &str| -> Option<String> {
+        span["attributes"].as_array()?.iter().find_map(|kv| {
+            (kv["key"].as_str() == Some(key))
+                .then(|| kv["value"]["stringValue"].as_str().map(str::to_owned))
+                .flatten()
+        })
+    };
+    let by_id = |id: &str| {
+        spans
+            .iter()
+            .find(|s| attr(s, "gently.response_id").as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing span {id} in {spans:?}"))
+    };
+
+    let s1 = by_id("ag:ag-root:1");
+    assert_eq!(attr(s1, "gently.model").as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(attr(s1, "gently.turn_id").as_deref(), Some("turn:1"));
+    assert_eq!(attr(s1, "gently.usage.input_tokens").as_deref(), Some("12618"));
+    assert_eq!(
+        attr(s1, "gently.usage.cache_read_input_tokens").as_deref(),
+        Some("0")
+    );
+    assert_eq!(attr(s1, "gently.usage.output_tokens").as_deref(), Some("229"));
+
+    let s_cp = by_id("ag:ag-root:4");
+    assert_eq!(attr(s_cp, "gently.request_kind").as_deref(), Some("compaction"));
+    assert_eq!(attr(s_cp, "gently.model").as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(attr(s_cp, "gently.turn_id").as_deref(), Some("turn:1"));
+
+    let c1 = by_id("ag:ag-child:1");
+    assert_eq!(attr(c1, "gently.agent_id").as_deref(), Some("ag-child"));
+    assert_eq!(attr(c1, "gently.turn_id").as_deref(), Some("agent:ag-child:turn:1"));
+
+    let c_cp = by_id("ag:ag-child:2");
+    assert_eq!(attr(c_cp, "gently.agent_id").as_deref(), Some("ag-child"));
+    assert_eq!(
+        attr(c_cp, "gently.request_kind").as_deref(),
+        Some("compaction")
+    );
+    assert_eq!(
+        attr(c_cp, "gently.model"),
+        None,
+        "root Stop catch-up must not stamp root's model onto a child checkpoint"
+    );
+
+    let c2 = by_id("ag:ag-child:3");
+    assert_eq!(attr(c2, "gently.agent_id").as_deref(), Some("ag-child"));
+    assert_eq!(c2["status"]["code"].as_u64(), Some(2));
+
+    let serialized = serde_json::to_string(&spans).unwrap();
+    assert!(!serialized.contains("synthetic"));
+}
+
+#[test]
+fn claude_root_stop_discovers_untracked_subagents_and_prunes_deleted_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let proj = dir.path().join("proj");
+    let subagents = proj.join("sess-disc").join("subagents");
+    let wf_run = subagents.join("workflows").join("run-1");
+    std::fs::create_dir_all(&wf_run).unwrap();
+
+    let main_tr = proj.join("sess-disc.jsonl");
+    let direct_tr = subagents.join("agent-a11111111.jsonl");
+    let direct_meta = subagents.join("agent-a11111111.meta.json");
+    let wf_tr = wf_run.join("agent-a22222222.jsonl");
+
+    std::fs::write(
+        &main_tr,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-disc",
+                "timestamp": "2026-04-01T12:00:01Z",
+                "message": {
+                    "id": "msg_main_1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 100, "output_tokens": 20}
+                }
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &direct_tr,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-disc",
+                "timestamp": "2026-04-01T12:00:02Z",
+                "message": {
+                    "id": "msg_sub_direct",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 200, "output_tokens": 30}
+                }
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(&direct_meta, r#"{"agentType":"Explore"}"#).unwrap();
+    std::fs::write(
+        &wf_tr,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-disc",
+                "timestamp": "2026-04-01T12:00:03Z",
+                "message": {
+                    "id": "msg_sub_wf",
+                    "model": "claude-haiku-4-5",
+                    "usage": {"input_tokens": 50, "output_tokens": 10}
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let run = |payload: serde_json::Value| {
+        Command::cargo_bin("gently")
+            .unwrap()
+            .args(["hook", "--harness", "claude"])
+            .env("GENTLY_STATE_DIR", &state)
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env("GENTLY_CAPTURE_USAGE", "1")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+    };
+
+    // No SubagentStop ever fires; root Stop alone must discover both sibling subagents.
+    run(serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": "sess-disc",
+        "cwd": "/w",
+        "transcript_path": main_tr.display().to_string()
+    }));
+
+    let spans = usage_spans(&state);
+    let attr = |span: &serde_json::Value, key: &str| -> Option<String> {
+        span["attributes"].as_array()?.iter().find_map(|kv| {
+            (kv["key"].as_str() == Some(key))
+                .then(|| kv["value"]["stringValue"].as_str().map(str::to_owned))
+                .flatten()
+        })
+    };
+    let by_id = |id: &str| {
+        spans
+            .iter()
+            .find(|s| attr(s, "gently.message.id").as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing span {id} in {spans:?}"))
+    };
+    let sub1 = by_id("msg_sub_direct");
+    assert_eq!(attr(sub1, "gently.agent_id").as_deref(), Some("a11111111"));
+    assert_eq!(attr(sub1, "gently.agent_type").as_deref(), Some("Explore"));
+    let sub2 = by_id("msg_sub_wf");
+    assert_eq!(attr(sub2, "gently.agent_id").as_deref(), Some("a22222222"));
+
+    // Verify both subagent cursors are stored, then remove direct_tr and trigger another Stop.
+    let db_path = state
+        .join("tenants")
+        .join("personal")
+        .join("devices")
+        .join("capture-host")
+        .join("state.db");
+    let store = gently_store::Store::open(&db_path).unwrap();
+    assert_eq!(store.agent_transcripts("sess-disc").unwrap().len(), 2);
+
+    std::fs::remove_file(&direct_tr).unwrap();
+    run(serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": "sess-disc",
+        "cwd": "/w",
+        "transcript_path": main_tr.display().to_string()
+    }));
+
+    // The deleted subagent's stale cursor must be pruned cleanly.
+    let remaining = store.agent_transcripts("sess-disc").unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].agent_id.as_deref(), Some("a22222222"));
+}
+
+#[test]
+fn antigravity_live_subagent_enriches_agent_type_and_nested_parent_from_summaries_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let surface = dir.path().join("antigravity-cli");
+    let leaf_logs = surface
+        .join("brain")
+        .join("leaf-conv")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&leaf_logs).unwrap();
+
+    // Seed conversation_summaries.db with nested hierarchy: root -> mid -> leaf.
+    let db_path = surface.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            agent_name TEXT
+        );
+        INSERT INTO conversation_summaries VALUES ('root-conv', NULL, '');
+        INSERT INTO conversation_summaries VALUES ('mid-conv', 'root-conv', 'teamwork_orchestrator');
+        INSERT INTO conversation_summaries VALUES ('leaf-conv', 'mid-conv', 'research');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let leaf_tr = leaf_logs.join("transcript.jsonl");
+    std::fs::write(
+        &leaf_tr,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-04-01T12:00:05Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 500,
+                "cache_read_tokens": 1000,
+                "output_tokens": 75
+            })
+        ),
+    )
+    .unwrap();
+
+    let run = |payload: serde_json::Value| {
+        Command::cargo_bin("gently")
+            .unwrap()
+            .args(["hook", "--harness", "antigravity"])
+            .env("GENTLY_STATE_DIR", &state)
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env("GENTLY_CAPTURE_USAGE", "1")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+    };
+
+    // Hook payloads omit agentName and parentConversationId (real Antigravity behavior).
+    run(serde_json::json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "leaf-conv",
+        "rootConversationId": "root-conv",
+        "cwd": "/w",
+        "transcriptPath": leaf_tr.display().to_string()
+    }));
+    run(serde_json::json!({
+        "hookEventName": "Stop",
+        "conversationId": "leaf-conv",
+        "rootConversationId": "root-conv",
+        "cwd": "/w",
+        "transcriptPath": leaf_tr.display().to_string(),
+        "terminationReason": "NO_TOOL_CALL"
+    }));
+
+    let db = state
+        .join("tenants")
+        .join("personal")
+        .join("devices")
+        .join("capture-host")
+        .join("state.db");
+    let store = gently_store::Store::open(&db).unwrap();
+    let all_spans: Vec<serde_json::Value> = store
+        .outbox_take_batch(100)
+        .unwrap()
+        .into_iter()
+        .flat_map(|(_, row)| {
+            let v: serde_json::Value = serde_json::from_str(&row).unwrap();
+            v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let attr = |span: &serde_json::Value, key: &str| -> Option<String> {
+        span["attributes"].as_array()?.iter().find_map(|kv| {
+            (kv["key"].as_str() == Some(key))
+                .then(|| kv["value"]["stringValue"].as_str().map(str::to_owned))
+                .flatten()
+        })
+    };
+
+    let expected_parent = gently_core::SpanId::derive("root-conv", "agent:mid-conv").to_hex();
+    let agent_span = all_spans
+        .iter()
+        .find(|s| s["name"] == "agent:leaf-conv")
+        .expect("agent:leaf-conv span");
+    assert_eq!(
+        agent_span["parentSpanId"].as_str(),
+        Some(expected_parent.as_str()),
+        "nested subagent should parent under agent:mid-conv"
+    );
+    assert_eq!(attr(agent_span, "gently.agent_type").as_deref(), Some("research"));
+
+    let usage_span = all_spans
+        .iter()
+        .find(|s| s["name"] == "model_request")
+        .expect("model_request usage span");
+    assert_eq!(attr(usage_span, "gently.agent_id").as_deref(), Some("leaf-conv"));
+    assert_eq!(attr(usage_span, "gently.agent_type").as_deref(), Some("research"));
+}
+
+#[test]
+fn claude_subagent_stop_catches_up_trailing_main_transcript_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let main_tr = dir.path().join("sess-trail.jsonl");
+    let sub_tr = dir.path().join("agent-sub1.jsonl");
+    std::fs::write(
+        &main_tr,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-trail",
+                "timestamp": "2026-04-01T12:00:01Z",
+                "message": {
+                    "id": "msg_before_stop",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(&sub_tr, "").unwrap();
+
+    let run = |payload: serde_json::Value| {
+        Command::cargo_bin("gently")
+            .unwrap()
+            .args(["hook", "--harness", "claude"])
+            .env("GENTLY_STATE_DIR", &state)
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env("GENTLY_CAPTURE_USAGE", "1")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+    };
+
+    run(serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": "sess-trail",
+        "cwd": "/w",
+        "transcript_path": main_tr.display().to_string()
+    }));
+    // Append a trailing main response AFTER Stop, before SubagentStop fires.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&main_tr).unwrap();
+    use std::io::Write;
+    writeln!(
+        f,
+        "{}",
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-trail",
+            "timestamp": "2026-04-01T12:00:03Z",
+            "message": {
+                "id": "msg_after_stop",
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 20, "output_tokens": 15}
+            }
+        })
+    )
+    .unwrap();
+    run(serde_json::json!({
+        "hook_event_name": "SubagentStop",
+        "session_id": "sess-trail",
+        "cwd": "/w",
+        "agent_id": "sub1",
+        "agent_type": "Explore",
+        "transcript_path": main_tr.display().to_string(),
+        "agent_transcript_path": sub_tr.display().to_string()
+    }));
+
+    let spans = usage_spans(&state);
+    let ids: Vec<String> = spans
+        .iter()
+        .filter_map(|s| {
+            s["attributes"].as_array()?.iter().find_map(|kv| {
+                (kv["key"].as_str() == Some("gently.message.id"))
+                    .then(|| kv["value"]["stringValue"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+        })
+        .collect();
+    assert!(ids.contains(&"msg_before_stop".to_string()));
+    assert!(
+        ids.contains(&"msg_after_stop".to_string()),
+        "SubagentStop must catch up trailing main transcript lines: {ids:?}"
+    );
+}
+
+#[test]
+fn codex_stop_catches_up_compaction_usage_from_rollout_incrementally() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let rollout = dir.path().join("rollout-codex-1.jsonl");
+    std::fs::write(
+        &rollout,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-04-01T12:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": "cx-sess", "session_id": "cx-sess", "cwd": "/w", "source": "cli"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-04-01T12:00:01Z",
+                "type": "turn_context",
+                "payload": {"turn_id": "t1", "model": "gpt-6.3-astra", "cwd": "/w"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-04-01T12:00:02Z",
+                "type": "token_usage_record",
+                "payload": {
+                    "response_id": "resp_compact_1",
+                    "session_id": "cx-sess",
+                    "thread_id": "cx-sess",
+                    "turn_id": "t1",
+                    "usage": {
+                        "input_tokens": 5000,
+                        "cached_input_tokens": 4000,
+                        "output_tokens": 200,
+                        "reasoning_output_tokens": 50,
+                        "total_tokens": 5200
+                    }
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-04-01T12:00:03Z",
+                "type": "compacted",
+                "payload": {"compaction_response_id": "resp_compact_1"}
+            }),
+        ),
+    )
+    .unwrap();
+
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["hook", "--harness", "codex"])
+        .env("GENTLY_STATE_DIR", &state)
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env("GENTLY_CAPTURE_USAGE", "1")
+        .env_remove("GENTLY_TOKEN")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .write_stdin(
+            serde_json::json!({
+                "hook_event_name": "Stop",
+                "session_id": "cx-sess",
+                "turn_id": "t1",
+                "cwd": "/w",
+                "transcript_path": rollout.display().to_string()
+            })
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    let spans = usage_spans(&state);
+    assert_eq!(spans.len(), 1);
+    let attr = |key: &str| -> Option<String> {
+        spans[0]["attributes"].as_array()?.iter().find_map(|kv| {
+            (kv["key"].as_str() == Some(key))
+                .then(|| kv["value"]["stringValue"].as_str().map(str::to_owned))
+                .flatten()
+        })
+    };
+    assert_eq!(attr("gently.response_id").as_deref(), Some("resp_compact_1"));
+    assert_eq!(attr("gently.request_kind").as_deref(), Some("compaction"));
+    assert_eq!(attr("gently.model").as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(attr("gently.usage.copied").as_deref(), Some("true"));
+    assert_eq!(attr("gently.usage.backfill").as_deref(), Some("original"));
 }

@@ -33,6 +33,18 @@ impl Store {
             .optional()?)
     }
 
+    /// The root session id recorded for `path`, if live capture has already tracked it.
+    pub fn transcript_session(&self, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_id FROM transcript_cursors WHERE path = ?1 AND session_id != ''",
+                rusqlite::params![path],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Every subagent transcript a session has started reading.
     pub fn agent_transcripts(&self, session_id: &str) -> Result<Vec<TranscriptCursor>> {
         let mut statement = self.conn.prepare(
@@ -99,6 +111,14 @@ impl Store {
         for span_id in span_ids {
             statement.execute(rusqlite::params![span_id, now as i64])?;
         }
+        Ok(())
+    }
+
+    /// Remove a cursor for a deleted/gone subagent transcript so future turn
+    /// ends do not retry it forever.
+    pub fn delete_transcript_cursor(&self, path: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM transcript_cursors WHERE path = ?1", [path])?;
         Ok(())
     }
 

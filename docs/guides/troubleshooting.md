@@ -169,8 +169,9 @@ the file is unreadable or has no `spans` table.
 
 ## Verify token usage capture
 
-After installing (and, for Claude, turning on `capture_usage`), check that every
-API response the harnesses wrote to disk reached the collector, token for token:
+After installing (and, for Claude and Antigravity, turning on `capture_usage`),
+check that every API response the harnesses wrote to disk reached the
+collector, token for token:
 
 ```sh
 python3 scripts/usage-completeness.py --query --since 2026-12-01T09:00:00Z --exclude-cwd client-project
@@ -180,9 +181,12 @@ python3 scripts/usage-completeness.py DB --since 2026-12-01T09:00:00Z
 
 Use the time you reran `gently init` (and restarted the clients) as `--since`.
 The ground truth is each Codex rollout's `token_usage_record` lines (one per
-API response, keyed by `response_id`; plain or zstd `.jsonl.zst`) and each
-Claude Code transcript's assistant lines, deduplicated by `message.id` with the
-last line's usage, credited to the `sessionId` on that line. Gently's side is
+API response, keyed by `response_id`; plain or zstd `.jsonl.zst`), each Claude
+Code transcript's assistant lines (deduplicated by `message.id` with the last
+line's usage, credited to the `sessionId` on that line), and each Antigravity
+transcript's `PLANNER_RESPONSE` and `CHECKPOINT` lines (keyed by
+`ag:<conv>:<step_index>`, with parent/subagent lineage and workspace cwd read
+from `conversation_summaries.db`). Gently's side is
 its `model_request` spans, read with `gently spans` (`--query`, using the same
 token or local query watcher as the CLI) or from the collector SQLite file
 opened read-only. Everything is opened read-only; only ids and counts are
@@ -194,8 +198,8 @@ export. Only files modified since `--since` are opened. `--exclude-cwd`
 (repeatable, case-insensitive) drops sessions whose working directory or
 transcript path contains the substring on both sides, and a matching Claude
 project directory is never opened. Nothing is excluded unless you pass a
-value. `--codex-home` and `--claude-dir` default to `CODEX_HOME` /
-`CLAUDE_CONFIG_DIR` or `~/.codex` / `~/.claude`.
+value. `--codex-home`, `--claude-dir`, and `--gemini-dir` default to
+`CODEX_HOME` / `CLAUDE_CONFIG_DIR` or `~/.codex` / `~/.claude` / `~/.gemini`.
 
 Per harness it prints responses matched, missing (on disk, not recorded) and
 extra (recorded, never on disk), token totals and deltas by type, responses
@@ -204,9 +208,9 @@ many subagent responses carry their agent ID, with the sessions that differ.
 
 | Verdict | Threshold (capture-completeness plan, S6 and S7) |
 | --- | --- |
-| Missing, extra, differing counts | 0 for both harnesses. Codex compaction requests are listed as extra but do not fail. |
-| Turn ID on matched responses | Codex 100%; Claude ≥ 99% (a session resumed across the upgrade has responses older than any turn Gently saw). |
-| Subagent attribution | Claude 100%, and no main-thread response with an agent ID; Codex reported only (it sends `agent_id` for thread-spawned subagents only). |
+| Missing, extra, differing counts | 0 for all harnesses. Codex compaction requests are listed as extra but do not fail. |
+| Turn ID on matched responses | Codex 100%; Claude and Antigravity ≥ 99% (a session resumed across the upgrade has responses older than any turn Gently saw). |
+| Subagent attribution | Claude and Antigravity 100%, and no main-thread response with an agent ID; Codex reported only (it sends `agent_id` for thread-spawned subagents only). |
 
 Exit status is 0 for PASS, 1 for FAIL, 2 when an input cannot be read and 3
 when there is no usage to compare in the window. A FAIL with no Claude usage
