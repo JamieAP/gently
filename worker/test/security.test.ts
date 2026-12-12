@@ -280,6 +280,39 @@ describe("opaque encrypted raw objects", () => {
       expect((await postRaw(rawObject({ ciphertext_b64: btoa(bytes) }))).status).toBe(400);
     }
   });
+  it("validates canonical PQ hybrid and tagv2 age stanza lengths", async () => {
+    const valid = atob(CIPHERTEXT);
+    const bodyStart = valid.indexOf("\n", "age-encryption.org/v1\n".length) + 1;
+    const rest = valid.slice(bodyStart);
+    const b64NoPad = (len: number) => btoa("A".repeat(len)).replace(/=+$/, "");
+    const tag4 = b64NoPad(4);
+    const p256Share = b64NoPad(65);
+    const xwingEnc = b64NoPad(1120);
+    const mlkemP256Enc = b64NoPad(1153);
+
+    for (const [idx, headerLine] of [
+      `-> mlkem768x25519 ${xwingEnc}`,
+      `-> mlkem768p256tagv2 ${tag4} ${mlkemP256Enc}`,
+      `-> p256tagv2 ${tag4} ${p256Share}`,
+    ].entries()) {
+      const bytes = `age-encryption.org/v1\n${headerLine}\n${rest}`;
+      const raw_ref = `b${idx}`.padEnd(32, "0");
+      expect(
+        (await postRaw(rawObject({ context: { ...rawObject().context, raw_ref }, ciphertext_b64: btoa(bytes) }))).status,
+      ).toBe(200);
+    }
+
+    for (const badHeader of [
+      `-> mlkem768x25519 ${b64NoPad(32)}`,
+      `-> mlkem768x25519 ${xwingEnc} extra`,
+      `-> mlkem768p256tagv2 ${tag4} ${p256Share}`,
+      `-> mlkem768p256tagv2 ${b64NoPad(3)} ${mlkemP256Enc}`,
+      `-> p256tagv2 ${tag4} ${b64NoPad(33)}`,
+    ]) {
+      const bytes = `age-encryption.org/v1\n${badHeader}\n${rest}`;
+      expect((await postRaw(rawObject({ ciphertext_b64: btoa(bytes) }))).status).toBe(400);
+    }
+  });
   it("bounds UTF-8 context bytes and rejects control characters", async () => {
     const original = rawObject();
     for (const session_id of ["é".repeat(129), "session\nprivate", "session\u0085private"]) {

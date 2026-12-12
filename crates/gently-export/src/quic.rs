@@ -15,16 +15,15 @@ use crate::{ExportError, Transport};
 use std::sync::Once;
 use zeroize::Zeroizing;
 
-/// reqwest's HTTP/3 path uses rustls' no-bundled-provider variant, so a
-/// process-default [`CryptoProvider`](rustls::crypto::CryptoProvider) must exist
-/// before the QUIC client is built. Install ring once; an `Err` means another
-/// provider is already installed, which is equally fine.
+/// Install the post-quantum-capable `aws-lc-rs` rustls [`CryptoProvider`](rustls::crypto::CryptoProvider)
+/// (with `X25519MLKEM768` preferred by default) once per process before any
+/// HTTP/2 or HTTP/3 client is built. An `Err` means a provider is already
+/// installed, which is equally fine.
 static INSTALL_PROVIDER: Once = Once::new();
 
-#[allow(deprecated)] // ring is the configured minimal-toolchain rustls provider for HTTP/3.
-fn ensure_crypto_provider() {
+pub fn ensure_tls_provider() {
     INSTALL_PROVIDER.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -44,7 +43,7 @@ impl QuicTransport {
         tenant_id: &str,
         timeout_secs: u64,
     ) -> Result<Self, ExportError> {
-        ensure_crypto_provider();
+        ensure_tls_provider();
         let endpoint = crate::http2::tenant_endpoint(collector_url, tenant_id)?;
         if !endpoint.starts_with("https://") {
             return Err(ExportError::Unavailable(
@@ -91,5 +90,22 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(err, ExportError::Unavailable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn tls_provider_installs_aws_lc_rs_with_post_quantum_x25519_mlkem768() {
+        ensure_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("process-default rustls CryptoProvider must be installed");
+        let groups: Vec<rustls::NamedGroup> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "X25519MLKEM768 must be the top-preferred TLS key exchange group, got {groups:?}"
+        );
     }
 }

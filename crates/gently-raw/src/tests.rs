@@ -117,8 +117,8 @@ fn manifest_expiry_requires_recent_local_policy_refresh() {
 fn plain_reader_identity_for_a_vault_loads_natively_and_matches_its_recipient() {
     use age::secrecy::ExposeSecret;
     let (recipient, secret) = generate_identity();
-    assert!(recipient.starts_with("age1"));
-    assert!(secret.expose_secret().starts_with("AGE-SECRET-KEY-1"));
+    assert!(recipient.starts_with("age1pq1"));
+    assert!(secret.expose_secret().starts_with("AGE-SECRET-KEY-PQ-"));
     // Exactly what a provider injects and the launcher pipes to the exporter.
     let identities =
         load_identities_from_reader(format!("{}\n", secret.expose_secret()).as_bytes()).unwrap();
@@ -347,17 +347,23 @@ fn trusted_executable_selection_rejects_repository_and_relative_paths() {
 
 /// Sealed fixtures plus each file key, recovered with the native reader so a
 /// synthetic plugin can hand them back over the identity-v1 protocol.
+/// Public `age1tagpq1...` test vector from the `age` crate (ML-KEM-768 + P-256).
+const TEST_TAGPQ_RECIPIENT: &str = "age1tagpq1m3e4wvp6hzcrn9exhy0ae3xfx2sjymp594k3tg7j4dpmj922we65vtnmrt2pyallax8669zqkr2pmfchptr4n38kug2xmcmp3adk2lnjqu00x5kxz5pvhmrltvfh9wuq973pcx35cnq8syn9qd3tzpehgztl4xpzr3tpd67g8af9trnjpc05gh7wu536aq4qt2y8zhsm4tvrfpsfl36qs5fpzysnk3sp9w77qzeg49357xex40v4s2lvt620swyys7u8yxdcnu4rkkwxdmt55gsuc3h5c5swahnegjgqwc60hn085ec3sjztwm45l44y3j2at9t6v9zra4ek3kek6waecqm98yaxl37w0d2zra626nz63jdm5sg59w7lyptw83zm6fntd8d0x03a9z6h9prfgpygzar6zrxjcrt4cdctk2mhf95s4a6v4zklfd49xhpsaeujm57thx2x3e3hwzc86ftfhmq5mkxxz3d6r8ws24xj4qfn73eyezg2wy094e3why592pghz27ruq3vkyegrv80eftnw9wqzwgvnwyseaus0yt84fylzrpzp6x2fguxuqjmgudr8xd33qm30evdpxd3jvjg8qh4q60kyq80jgff369k7nrepdc38grd2dava520excqp0ey0x39khx8ry03yffcatgv84fsx5j49djpapedsy693zute5xv5g2ewzrlj5se7akvkc4g4vmzhputpq8eyj9wz5dz6qtn7g3cfpd95nahw4ytspan0feyye04dcylv24ege7zkaj004gjwcxqxfqu2quawa83sx452jqjn8t48czp0xspwgnmvjyhttzzy6nhq8xzkdwnvsfefkwva6asrqc93zjn4rly5gnlv93xy3uzmr39szvjnf63426qzyeyvguc4vdcquwgsxgq236afcpqz866ny4tn7ckc0umefj242rt5vtvwqzzrvfev2mpvqcufp9pqvefyv4ftyuhgausfzuaadsczeykmft5wv3frzgrcp9ztr93h478ke4t86spp2uhyjkj73mp9g92ddk2fpv7v3njzsqgwhq3789sqrgkskehn0zjscckhwftyq4vet7vrlx2hs5kd9cwnq6t0djffhh3zquh4j3p0yaj9z2rc9wykg0usqw7983rrgur9jg8rnnqypwcz2lyclnnc705fc5g3an93ps60q6mxqp85u0ewtxdjlqcks84yduft0a0g6e7naew3v9u2d08knarvajn8q3gq9pgxde3s7nx94lus48wwvw2xjm7k82tvylec2393jdsuvch2xpe77w8hpv9nvsxfsrs270njpmfvpmgyk2cffl9tjp3qqcc4dfkf5rme2dg0x7ew8g39www5smm705q5da4eqvnqwrkavtq6xje9ss38hnkglz4eddz8f5qruvqmq2ff9l22gwkv8h432rdkysy0grkul8e2fedvkyyapfxt760udcgu92m54wl9yavmj4ga3ph9r5n99cjrq6wj5v33x33fe5vkjvfwnnt40wuv2hyexc9f4ylyqv9ldqq9epd4yuv8vrsfx2qy2kqz08kqhnzspy6s0x8fa5c2xkg5y2q0rvz4vnk7rp0acg6eksc3t7cxnn8y7glkjsqja3p56uz6vvhcw55d3ysad0hvsqxpjnc7svenf2gc5xn5kyr0et2vvyruxlnpqcdpqh9pzplumy5yzjxftyzh9ujfw0jq7ee60zx2x23p0jzyh9dvmly8p9h9ysptlqu7kwnejd65dnr75a0np2fvke8xen38r57w6z3wz3mycjmmn267wwxndfh9jdps7uxtct2wwfgamkpa5ap8s96lhfjztpwcm6fguhphu38yunu2v4vz3syzrvgwtqpemkewzp766nyu6texxvjlaemnhyyqutkcy6a42vqfsz49rw5wr4gt70r4vdaasehqjg46fnyts4sthrxadfllha3avu49wsj2c4jx";
+/// Classic `age1tag1...` test vector (P-256 only, legacy compatibility).
+const TEST_CLASSIC_TAG_RECIPIENT: &str =
+    "age1tag1qt8lw0ual6avlwmwatk888yqnmdamm7xfd0wak53ut6elz5c4swx2yqdj4e";
+
 #[cfg(unix)]
 fn sealed_with_file_keys(count: usize) -> (Vec<RawObject>, Vec<String>) {
     use age::secrecy::ExposeSecret;
     let (ids, mut manifest, _, owner) = readers();
-    // Include a public tag recipient so every sealed object contains both an
-    // X25519 stanza and a real p256tagv2 SE stanza while `ids[0]` still unwraps
-    // the file key cleanly in tests.
+    // Include a public PQ tag recipient so every sealed object contains both a
+    // `mlkem768x25519` stanza and a real `mlkem768p256tagv2` SE stanza while
+    // `ids[0]` still unwraps the file key cleanly in tests.
     manifest.readers.push(Recipient {
         device_id: "se-fixture".into(),
         key_id: "se-key".into(),
-        recipient: "age1tag1qt8lw0ual6avlwmwatk888yqnmdamm7xfd0wak53ut6elz5c4swx2yqdj4e".into(),
+        recipient: TEST_TAGPQ_RECIPIENT.into(),
     });
     let pin = TrustPin {
         tenant_id: manifest.tenant_id.clone(),
@@ -779,7 +785,8 @@ fn mixed_x25519_and_tag_ciphertext_forwards_only_se_stanzas_to_plugin() {
     assert_eq!(payloads.len(), 1);
     let seen = std::fs::read_to_string(&captured_stdin).unwrap();
     assert!(!seen.contains("X25519"));
-    assert!(seen.contains("p256tag"));
+    assert!(!seen.contains("mlkem768x25519"));
+    assert!(seen.contains("mlkem768p256tagv2"));
 }
 
 #[cfg(unix)]
@@ -842,7 +849,11 @@ fn oversized_phase_one_with_early_plugin_error_exits_fast_without_pipe_deadlock(
     // (> 64 KiB macOS pipe buffer) and make the plugin emit `-> error` before reading stdin.
     let single_headers =
         header_stanzas(&decode_ciphertext(&objects[0].ciphertext_b64).unwrap()).unwrap();
-    let repeat_count = 1500usize;
+    let repeat_count = 200usize;
+    assert!(
+        se_plugin::estimated_se_stanzas_request_bytes(&single_headers) * repeat_count > 256 * 1024,
+        "phase-1 request must exceed the 64 KiB OS pipe buffer"
+    );
     let files: Vec<Vec<age_core::format::Stanza>> = (0..repeat_count)
         .map(|_| {
             single_headers
@@ -1125,4 +1136,153 @@ fn load_identities_rejects_permissive_mode_and_symlinks() {
     let link_path = dir.path().join("link.agekey");
     std::os::unix::fs::symlink(&strict_path, &link_path).unwrap();
     assert!(load_identities(&link_path).is_err());
+}
+
+#[test]
+fn pq_identities_are_default_and_roundtrip_through_passphrase_protection() {
+    use age::secrecy::ExposeSecret;
+    let (recipient, secret) = generate_identity();
+    assert!(
+        recipient.starts_with("age1pq1"),
+        "new software recipients must default to PQ hybrid: {recipient}"
+    );
+    assert!(secret.expose_secret().starts_with("AGE-SECRET-KEY-PQ-"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pq-reader.age");
+    let (enc_recipient, encrypted) =
+        generate_encrypted_identity("synthetic pq test passphrase").unwrap();
+    assert!(enc_recipient.starts_with("age1pq1"));
+    std::fs::write(&path, encrypted).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let loaded = load_identities_with_passphrase(&path, "synthetic pq test passphrase").unwrap();
+    let owner = OwnerKey::generate();
+    let manifest = Manifest {
+        version: VERSION,
+        tenant_id: "personal".into(),
+        key_epoch: 1,
+        expires_unix_secs: 9_007_199_254_740_991,
+        readers: vec![
+            Recipient {
+                device_id: "pq-sw".into(),
+                key_id: "k1".into(),
+                recipient: enc_recipient,
+            },
+            Recipient {
+                device_id: "pq-se".into(),
+                key_id: "k2".into(),
+                recipient: TEST_TAGPQ_RECIPIENT.into(),
+            },
+        ],
+    };
+    let pin = TrustPin {
+        tenant_id: "personal".into(),
+        owner_verify_key_b64: owner.verification_key_b64(),
+        min_epoch: 1,
+        manifest_digest: manifest_digest(&manifest).unwrap(),
+    };
+    let verified =
+        VerifiedManifest::verify(&sign_manifest(manifest, &owner).unwrap(), &pin).unwrap();
+    let ctx = RawContext {
+        key_epoch: 1,
+        ..context()
+    };
+    let (fields, bindings) = payload_fields();
+    let sealed = seal(&verified, ctx.clone(), fields.clone(), bindings).unwrap();
+    let stanzas = header_stanzas(&decode_ciphertext(&sealed.ciphertext_b64).unwrap()).unwrap();
+    assert!(stanzas.iter().any(|s| s.tag == "mlkem768x25519"));
+    assert!(stanzas.iter().any(|s| s.tag == "mlkem768p256tagv2"));
+    let opened = open(&sealed, &ctx, &loaded).unwrap();
+    assert_eq!(opened.fields, fields);
+}
+
+#[test]
+fn classic_x25519_and_tag_recipients_remain_supported_for_existing_epochs() {
+    use age::secrecy::ExposeSecret;
+    let classic = DeviceIdentity::generate_classic();
+    let classic_recipient = classic.to_public().to_string();
+    assert!(classic_recipient.starts_with("age1"));
+    assert!(!classic_recipient.starts_with("age1pq1"));
+    let parsed: DeviceIdentity = classic.to_string().expose_secret().parse().unwrap();
+    assert_eq!(parsed.to_public().to_string(), classic_recipient);
+
+    let owner = OwnerKey::generate();
+    let manifest = Manifest {
+        version: VERSION,
+        tenant_id: "personal".into(),
+        key_epoch: 1,
+        expires_unix_secs: 9_007_199_254_740_991,
+        readers: vec![
+            Recipient {
+                device_id: "legacy-sw".into(),
+                key_id: "k1".into(),
+                recipient: classic_recipient,
+            },
+            Recipient {
+                device_id: "legacy-se".into(),
+                key_id: "k2".into(),
+                recipient: TEST_CLASSIC_TAG_RECIPIENT.into(),
+            },
+        ],
+    };
+    let pin = TrustPin {
+        tenant_id: "personal".into(),
+        owner_verify_key_b64: owner.verification_key_b64(),
+        min_epoch: 1,
+        manifest_digest: manifest_digest(&manifest).unwrap(),
+    };
+    let verified =
+        VerifiedManifest::verify(&sign_manifest(manifest, &owner).unwrap(), &pin).unwrap();
+    let ctx = RawContext {
+        key_epoch: 1,
+        ..context()
+    };
+    let (fields, bindings) = payload_fields();
+    let sealed = seal(&verified, ctx.clone(), fields.clone(), bindings).unwrap();
+    let stanzas = header_stanzas(&decode_ciphertext(&sealed.ciphertext_b64).unwrap()).unwrap();
+    assert!(stanzas.iter().any(|s| s.tag == "X25519"));
+    assert!(stanzas.iter().any(|s| s.tag == "p256tagv2"));
+    let opened = open(&sealed, &ctx, &ReaderIdentities::from_native(vec![parsed])).unwrap();
+    assert_eq!(opened.fields, fields);
+}
+
+#[test]
+fn mixed_pq_and_classic_recipients_are_rejected_at_manifest_validation() {
+    let pq = generate_device_identity().to_public().to_string();
+    let classic = DeviceIdentity::generate_classic().to_public().to_string();
+    let owner = OwnerKey::generate();
+    for pair in [
+        [pq.clone(), classic.clone()],
+        [pq.clone(), TEST_CLASSIC_TAG_RECIPIENT.to_string()],
+        [TEST_TAGPQ_RECIPIENT.to_string(), classic],
+    ] {
+        let manifest = Manifest {
+            version: VERSION,
+            tenant_id: "personal".into(),
+            key_epoch: 1,
+            expires_unix_secs: 9_007_199_254_740_991,
+            readers: vec![
+                Recipient {
+                    device_id: "r1".into(),
+                    key_id: "k1".into(),
+                    recipient: pair[0].clone(),
+                },
+                Recipient {
+                    device_id: "r2".into(),
+                    key_id: "k2".into(),
+                    recipient: pair[1].clone(),
+                },
+            ],
+        };
+        let err = sign_manifest(manifest, &owner).unwrap_err();
+        assert!(
+            err.to_string().contains("mix post-quantum and classic"),
+            "unexpected error for mixed pair: {err}"
+        );
+        assert!(encrypt_bytes(&pair, b"synthetic").is_err());
+    }
 }

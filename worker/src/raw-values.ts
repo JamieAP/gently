@@ -125,10 +125,17 @@ function validateAgeStructure(ciphertext: string): void {
     if (args[0] === "X25519") {
       if (args.length !== 2 || body.length !== 32) throw invalid();
       unpadded(args[1], 32);
-    } else if (args[0] === "p256tag") {
+    } else if (args[0] === "p256tag" || args[0] === "p256tagv2") {
       if (args.length !== 3 || body.length !== 32) throw invalid();
       unpadded(args[1], 4);
       unpadded(args[2], 65);
+    } else if (args[0] === "mlkem768x25519") {
+      if (args.length !== 2 || body.length !== 32) throw invalid();
+      unpadded(args[1], 1120);
+    } else if (args[0] === "mlkem768p256tag" || args[0] === "mlkem768p256tagv2") {
+      if (args.length !== 3 || body.length !== 32) throw invalid();
+      unpadded(args[1], 4);
+      unpadded(args[2], 1153);
     }
   }
 }

@@ -301,12 +301,13 @@ def exercise(options, root, cloud, binary, node, report):
         require(plugin is not None, "Install age-plugin-se before Secure Enclave acceptance")
         identity = root / "fresh-secure-enclave.agekey"
         print("ACTION Complete native Touch ID/passcode dialogs for this new disposable identity; cancellation is respected.", flush=True)
-        native_command([plugin, "keygen", "--access-control", "any-biometry-or-passcode",
-                        "--recipient-type", "tag", "-o", identity], env)
+        native_command([plugin, "keygen", "--pq", "--access-control", "any-biometry-or-passcode",
+                        "-o", identity], env)
         identity.chmod(0o600)
-        public = native_command([plugin, "recipients", "--recipient-type", "tag", "-i", identity], env).stdout.decode().strip()
-        require(len(public.splitlines()) == 1 and re.fullmatch(r"age1[a-z0-9]+", public) is not None,
-                "Secure Enclave recipient command did not return one native public recipient")
+        public = native_command([plugin, "recipients", "--pq", "-i", identity], env).stdout.decode().strip()
+        require(len(public.splitlines()) == 1 and public.startswith("age1tagpq1")
+                and re.fullmatch(r"age1[a-z0-9]+", public) is not None,
+                "Secure Enclave recipient command did not return one native PQ public recipient")
         recipients.append(public)
         identities.append(identity)
     owner = root / "owner.age"

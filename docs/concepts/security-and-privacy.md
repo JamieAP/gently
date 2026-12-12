@@ -95,9 +95,13 @@ pin on each capture host, and expired leases stop raw retention.
 
 Authentication credentials and raw-decryption identities are different keys.
 A capture-only Linux host needs public policy and an ingest credential, not a
-reader identity. Software reader identities are passphrase encrypted; they do
+reader identity. Software reader identities are passphrase encrypted
+(`age1pq1...`, hybrid ML-KEM-768 + X25519 for new enrollments); they do
 not provide Secure Enclave hardware protection. Macs may use a dedicated
-Secure Enclave identity and native age tag recipient. Gently does not reuse or
+Secure Enclave identity and native PQ age tag recipient (`age1tagpq1...`,
+hybrid ML-KEM-768 + P-256). Classic `age1...` and `age1tag1...` recipients
+remain supported for existing epochs, though post-quantum and classic
+recipients cannot be mixed in the same manifest. Gently does not reuse or
 modify the credential vault's identity. Software reader queries and signing
 require an attached private terminal for passphrase entry. A GUI MCP process
 without a terminal needs an interactively launched reader process or an enrolled

@@ -33,8 +33,9 @@ const MAX_BULK_SESSION_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_SE_STANZAS_PER_FILE: usize = 64;
 /// Maximum arguments per forwarded SE stanza.
 const MAX_SE_STANZA_ARGS: usize = 8;
-/// Maximum total argument bytes per forwarded SE stanza.
-const MAX_SE_STANZA_ARG_BYTES: usize = 512;
+/// Maximum total argument bytes per forwarded SE stanza (accommodates
+/// `mlkem768p256tagv2` 4-byte tag + 1,153-byte base64 encapped key ~1,544 bytes).
+const MAX_SE_STANZA_ARG_BYTES: usize = 4096;
 /// Maximum raw body bytes per forwarded SE stanza.
 const MAX_SE_STANZA_BODY_BYTES: usize = 4096;
 /// Bounds phase-1 identity+stanza request sent to the plugin.

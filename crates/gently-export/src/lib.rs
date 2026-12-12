@@ -13,7 +13,7 @@ mod quic;
 
 pub use http2::Http2Transport;
 pub use prefer::PreferQuic;
-pub use quic::QuicTransport;
+pub use quic::{ensure_tls_provider, QuicTransport};
 
 /// Truthful application identification shared by export, query and raw-value
 /// HTTP clients, including HTTP/3 through the shared transport builder.
