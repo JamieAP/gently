@@ -36,9 +36,21 @@ pub fn apply(
         .map(|id| format!("agent:{id}"))
         .unwrap_or_else(|| "session".into());
     let mut emitted = Vec::new();
+    let needs_session = parsed.ops.iter().any(|op| {
+        !matches!(op, SpanOp::ModelRequest { .. })
+            && !(parsed.agent_id.is_none()
+                && matches!(
+                    op,
+                    SpanOp::OpenSession { .. } | SpanOp::CloseSession { .. }
+                ))
+    });
+    let infer_session = needs_session
+        && store.peek_open(root, "session")?.is_none()
+        && !store.scope_seen(root)?;
 
     for op in &parsed.ops {
         let before = emitted.len();
+        let mut deferred = Vec::new();
         let mut op_turn_id = parsed.turn_id.clone();
         match op {
             SpanOp::OpenSession { attrs } => {
@@ -296,15 +308,19 @@ pub fn apply(
                 attrs,
             } => {
                 let key = format!("agent:{agent_id}");
+                let child_scope = agent_scope(root, agent_id);
                 // Claude also stops internal loops that never started as
                 // subagents. With no open record and no activity in the
                 // child's scope there is no agent to close; the event's
                 // receipt still records it.
-                if store.peek_open(session, &key)?.is_none()
-                    && !store.scope_seen(&agent_scope(root, agent_id))?
-                {
+                let was_open = store.peek_open(session, &key)?.is_some();
+                if !was_open && !store.scope_seen(&child_scope)? {
                     continue;
                 }
+                // Close any inferred/open turns left in the child's scope so
+                // `open_spans` does not leak one row per subagent forever.
+                let child_turns = store.take_open_turns(&child_scope)?;
+                let earliest_child_start = child_turns.iter().map(|t| t.start_unix_nano).min();
                 let mut span = close(
                     store,
                     session,
@@ -317,6 +333,13 @@ pub fn apply(
                     attrs,
                     None,
                 )?;
+                if !was_open {
+                    if let Some(child_start) = earliest_child_start {
+                        if child_start < span.start_unix_nano {
+                            span.start_unix_nano = child_start;
+                        }
+                    }
+                }
                 if span.parent_span_id.is_none() {
                     let turn = resolve_turn(
                         store,
@@ -349,6 +372,89 @@ pub fn apply(
                         &turn_key(n),
                     ));
                 }
+                emitted.push(span);
+                for open_turn in child_turns {
+                    let turn_key = open_turn.logical_key.clone();
+                    let turn_name = open_turn.name.clone();
+                    let child_turn_id = effective_turn_id(root, Some(agent_id), None, &turn_key);
+                    let mut closed = closed_span(
+                        Some(open_turn),
+                        &child_scope,
+                        trace_id,
+                        &turn_key,
+                        &turn_name,
+                        SpanKind::Internal,
+                        now_nanos,
+                        status,
+                        &Attrs::new(),
+                        None,
+                    );
+                    if !closed.attributes.iter().any(|(k, _)| k == "gently.turn_id") {
+                        closed.attributes = merge_attrs(
+                            closed.attributes,
+                            &turn_attrs(Some(&child_turn_id), None),
+                        );
+                    }
+                    deferred.push(closed);
+                }
+            }
+            SpanOp::TouchAgent {
+                agent_id,
+                status,
+                attrs,
+            } => {
+                let key = format!("agent:{agent_id}");
+                let existing = store.peek_open(root, &key)?;
+                let span = match existing {
+                    Some(existing) => {
+                        let mut span = closed_span(
+                            Some(existing),
+                            root,
+                            trace_id,
+                            &key,
+                            &key,
+                            SpanKind::Internal,
+                            now_nanos,
+                            status,
+                            attrs,
+                            None,
+                        );
+                        span.parent_span_id = span
+                            .parent_span_id
+                            .or_else(|| Some(SpanId::derive(root, "session")));
+                        span
+                    }
+                    None => {
+                        let fallback_start = emitted
+                            .iter()
+                            .filter(|s| s.name.starts_with("turn:"))
+                            .map(|s| s.start_unix_nano)
+                            .min()
+                            .unwrap_or(now_nanos);
+                        let parent = SpanId::derive(root, "session");
+                        let span_id = SpanId::derive(root, &key);
+                        store.open_span(&open(
+                            &key,
+                            Some(parent),
+                            &key,
+                            SpanKind::Internal,
+                            fallback_start,
+                            attrs,
+                            root,
+                        ))?;
+                        Span {
+                            trace_id,
+                            span_id,
+                            parent_span_id: Some(parent),
+                            name: key,
+                            kind: SpanKind::Internal,
+                            start_unix_nano: fallback_start,
+                            end_unix_nano: now_nanos,
+                            status: status.clone(),
+                            attributes: attrs.clone(),
+                        }
+                    }
+                };
                 emitted.push(span);
             }
             SpanOp::MarkContext { name, attrs } => {
@@ -512,6 +618,21 @@ pub fn apply(
                 span.attributes = merge_attrs(std::mem::take(&mut span.attributes), &turn_stamp);
             }
         }
+        emitted.extend(deferred);
+    }
+    if infer_session {
+        let inferred = vec![("gently.event".to_string(), "SessionInferred".to_string())];
+        emitted.push(open_provisional(
+            store,
+            root,
+            trace_id,
+            "session",
+            None,
+            "session",
+            SpanKind::Internal,
+            now_nanos,
+            &inferred,
+        )?);
     }
     for span in &mut emitted {
         truncate_utf8_bytes(&mut span.name, 512);
@@ -955,7 +1076,7 @@ mod tests {
     #[test]
     fn session_observers_do_not_invent_missing_turn_parents() {
         let (_d, s) = store();
-        for event in [
+        for (i, event) in [
             "Setup",
             "Notification",
             "InstructionsLoaded",
@@ -967,17 +1088,24 @@ mod tests {
             "PreModelSwitch",
             "PostModelSwitch",
             "TeammateIdle",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let parsed = ClaudeCode
                 .parse(&json!({"hook_event_name":event,"session_id":"s"}))
                 .unwrap();
             let spans = apply(&s, &parsed, 10).unwrap();
-            assert_eq!(spans.len(), 1);
+            // First event without SessionStart also emits one provisional SessionInferred root.
+            assert_eq!(spans.len(), if i == 0 { 2 } else { 1 }, "{event}");
             assert_eq!(
                 spans[0].parent_span_id,
                 Some(SpanId::derive("s", "session")),
                 "{event}"
             );
+            if i == 0 {
+                assert_eq!(spans[1].span_id, SpanId::derive("s", "session"));
+            }
         }
         let parsed = ClaudeCode
             .parse(&json!({"hook_event_name":"Notification", "session_id":"s", "agent_id":"child"}))
@@ -1035,7 +1163,11 @@ mod tests {
         for adapter in [&ClaudeCode as &dyn Harness, &Codex as &dyn Harness] {
             let (_d, s) = store();
             let prompt = adapter.parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"empty-parent","turn_id":"p","prompt_id":"p"})).unwrap();
-            let turn = apply(&s, &prompt, 100).unwrap().pop().unwrap();
+            let turn = apply(&s, &prompt, 100)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.name.starts_with("turn:"))
+                .unwrap();
             let start = adapter.parse(&json!({"hook_event_name":"SubagentStart","session_id":"empty-parent","turn_id":"p","prompt_id":"p","agent_id":"child","tool_use_id":""})).unwrap();
             let agent = apply(&s, &start, 200).unwrap().pop().unwrap();
             assert_eq!(
@@ -1052,14 +1184,15 @@ mod tests {
         let (_d, s) = store();
         let h = ClaudeCode;
 
-        // open a turn - emits a provisional turn span immediately
+        // open a turn - emits a provisional turn span (plus one-time inferred session root)
         let p = h
             .parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s","prompt":"hi"}))
             .unwrap();
         let prov = apply(&s, &p, 1_000).unwrap();
-        assert_eq!(prov.len(), 1);
+        assert_eq!(prov.len(), 2);
         assert_eq!(prov[0].name, "turn:1");
         assert_eq!(prov[0].end_unix_nano, prov[0].start_unix_nano);
+        assert_eq!(prov[1].name, "session");
 
         // The tool opens provisionally, so an interrupted call stays visible.
         let p = h
@@ -1117,14 +1250,16 @@ mod tests {
                     "agent_id":if name == "SubagentStart" { Some("child") } else { None }
                 })).unwrap()
                     };
-                // A child without a caller ID also needs an observed turn parent.
+                // A child without a caller ID also needs an observed turn parent
+                // (plus one-time inferred session root when SessionStart was missed).
                 let first = apply(&s, &event(first_event), 100).unwrap();
-                assert_eq!(first.len(), 2, "{first_event} must emit its missing parent");
+                assert_eq!(first.len(), 3, "{first_event} must emit its missing parents");
                 assert_eq!(first[0].name, "turn:0");
                 assert!(first[0]
                     .attributes
                     .contains(&("gently.event".into(), "TurnInferred".into())));
                 assert_eq!(first[1].parent_span_id, Some(first[0].span_id));
+                assert_eq!(first[2].name, "session");
                 let repeat = apply(&s, &event(first_event), 200).unwrap();
                 assert_eq!(repeat.len(), 1, "{first_event} must not reopen its parent");
                 assert_eq!(repeat[0].parent_span_id, Some(first[0].span_id));
@@ -1187,9 +1322,11 @@ mod tests {
                     }))
                     .unwrap()
             };
-            // A close as the first observation supplies the parent itself.
+            // A close as the first observation supplies the parent itself
+            // (plus one-time inferred session root).
             let closed = apply(&s, &event("Stop", None), 100).unwrap();
-            assert_eq!(closed.len(), 1);
+            assert_eq!(closed.len(), 2);
+            assert_eq!(closed[1].name, "session");
             let main_tool = apply(&s, &event("PreToolUse", None), 200).unwrap();
             assert_eq!(main_tool.len(), 1);
             assert_eq!(main_tool[0].parent_span_id, Some(closed[0].span_id));
@@ -1220,8 +1357,9 @@ mod tests {
             "tool_name":"Read","tool_use_id":"tu_x","tool_response":{}}))
             .unwrap();
         let spans = apply(&s, &p, 9_000).unwrap();
-        assert_eq!(spans.len(), 2);
+        assert_eq!(spans.len(), 3);
         let tool = &spans[1];
+        assert_eq!(spans[2].name, "session");
         assert_eq!(tool.start_unix_nano, 9_000);
         assert_eq!(tool.end_unix_nano, 9_000);
         assert_eq!(tool.parent_span_id, Some(spans[0].span_id));
@@ -1504,7 +1642,7 @@ mod tests {
         let (_d, s) = store();
         let h = ClaudeCode;
 
-        // UserPromptSubmit -> provisional turn:1 (zero-duration, unset status)
+        // UserPromptSubmit -> provisional turn:1 (plus one-time inferred session root)
         let spans = apply(
             &s,
             &h.parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s"}))
@@ -1512,11 +1650,12 @@ mod tests {
             10,
         )
         .unwrap();
-        assert_eq!(spans.len(), 1);
+        assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].name, "turn:1");
         assert_eq!(spans[0].span_id, SpanId::derive("s", "turn:1"));
         assert_eq!(spans[0].status, Status::Unset);
         assert_eq!(spans[0].start_unix_nano, spans[0].end_unix_nano);
+        assert_eq!(spans[1].name, "session");
 
         // SubagentStart -> provisional agent span
         let spans = apply(&s, &h.parse(&json!({"hook_event_name":"SubagentStart","session_id":"s","agent_id":"ag1","agent_type":"explore"})).unwrap(), 20).unwrap();
@@ -1649,9 +1788,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             pre.len(),
-            2,
-            "first-sight tool emits itself and its inferred turn"
+            3,
+            "first-sight tool emits itself, its inferred turn, and one-time inferred session"
         );
+        assert_eq!(pre[2].name, "session");
         assert_eq!(pre[0].name, "turn:1");
         assert_eq!(pre[0].span_id, SpanId::derive("cx", "turn:auto1"));
         assert_eq!(
@@ -2762,5 +2902,203 @@ mod tests {
         };
         let bounded = apply(&s, &long_tool, 50).unwrap();
         assert!(bounded.iter().all(|sp| sp.name.len() <= 512));
+    }
+
+    #[test]
+    fn missing_session_start_infers_session_root_once_and_session_end_closes_it() {
+        let (_d, s) = store();
+        let child_start = Antigravity
+            .parse(&json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "child-1",
+                "rootConversationId": "root-1"
+            }))
+            .unwrap();
+        let first = apply(&s, &child_start, 100).unwrap();
+        let inferred = first
+            .iter()
+            .find(|sp| sp.name == "session")
+            .expect("missing root SessionStart must emit SessionInferred");
+        assert_eq!(inferred.span_id, SpanId::derive("root-1", "session"));
+        assert_eq!(inferred.parent_span_id, None);
+        assert_eq!(inferred.start_unix_nano, 100);
+        assert!(inferred
+            .attributes
+            .contains(&("gently.event".into(), "SessionInferred".into())));
+
+        // Subsequent events do not re-emit SessionInferred.
+        let prompt = ClaudeCode
+            .parse(&json!({"hook_event_name": "UserPromptSubmit", "session_id": "root-1"}))
+            .unwrap();
+        let second = apply(&s, &prompt, 200).unwrap();
+        assert!(!second.iter().any(|sp| sp.name == "session"));
+
+        // SessionEnd closes the inferred session with the first-event start time.
+        let end = ClaudeCode
+            .parse(&json!({"hook_event_name": "SessionEnd", "session_id": "root-1"}))
+            .unwrap();
+        let closed = apply(&s, &end, 500).unwrap();
+        let root_span = closed.iter().find(|sp| sp.name == "session").unwrap();
+        assert_eq!(root_span.start_unix_nano, 100);
+        assert_eq!(root_span.end_unix_nano, 500);
+    }
+
+    #[test]
+    fn close_agent_drains_open_child_turns_and_recovers_start_when_subagent_start_missed() {
+        let (_d, s) = store();
+        let h = ClaudeCode;
+        apply(
+            &s,
+            &h.parse(&json!({"hook_event_name":"SessionStart","session_id":"s"}))
+                .unwrap(),
+            10,
+        )
+        .unwrap();
+        apply(
+            &s,
+            &h.parse(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s"}))
+                .unwrap(),
+            20,
+        )
+        .unwrap();
+        // Child runs a tool without a preceding SubagentStart -> infers turn:0 in child scope.
+        apply(
+            &s,
+            &h.parse(&json!({
+                "hook_event_name":"PreToolUse",
+                "session_id":"s",
+                "agent_id":"a1",
+                "tool_name":"Read",
+                "tool_use_id":"tu1"
+            }))
+            .unwrap(),
+            100,
+        )
+        .unwrap();
+        let child_scope = agent_scope("s", "a1");
+        assert!(s.peek_open(&child_scope, "turn:0").unwrap().is_some());
+
+        // SubagentStop must close both agent:a1 (with start=100 from child turn) and child turn:0.
+        let stopped = apply(
+            &s,
+            &h.parse(&json!({
+                "hook_event_name":"SubagentStop",
+                "session_id":"s",
+                "agent_id":"a1"
+            }))
+            .unwrap(),
+            400,
+        )
+        .unwrap();
+        assert!(
+            s.peek_open(&child_scope, "turn:0").unwrap().is_none(),
+            "open child turn must not leak in open_spans"
+        );
+        let agent = stopped
+            .iter()
+            .find(|sp| sp.name == "agent:a1")
+            .expect("agent span emitted");
+        assert_eq!(agent.start_unix_nano, 100);
+        assert_eq!(agent.end_unix_nano, 400);
+        assert_eq!(agent.status, Status::Ok);
+        let child_turn = stopped
+            .iter()
+            .find(|sp| sp.name == "turn:0" && sp.parent_span_id == Some(agent.span_id))
+            .expect("closed child turn emitted");
+        assert_eq!(child_turn.start_unix_nano, 100);
+        assert_eq!(child_turn.end_unix_nano, 400);
+        assert_eq!(child_turn.status, Status::Ok);
+    }
+
+    #[test]
+    fn antigravity_child_stop_updates_agent_duration_across_multiple_turns() {
+        let (_d, s) = store();
+        let h = Antigravity;
+        apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "root",
+                "rootConversationId": "root"
+            }))
+            .unwrap(),
+            10,
+        )
+        .unwrap();
+        apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "child",
+                "rootConversationId": "root"
+            }))
+            .unwrap(),
+            100,
+        )
+        .unwrap();
+        apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "child",
+                "rootConversationId": "root",
+                "invocationNum": 1
+            }))
+            .unwrap(),
+            150,
+        )
+        .unwrap();
+        let stop1 = apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "Stop",
+                "conversationId": "child",
+                "rootConversationId": "root",
+                "invocationNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true,
+                "continuationActive": false
+            }))
+            .unwrap(),
+            300,
+        )
+        .unwrap();
+        let ag1 = stop1.iter().find(|sp| sp.name == "agent:child").unwrap();
+        assert_eq!(ag1.start_unix_nano, 100);
+        assert_eq!(ag1.end_unix_nano, 300);
+        assert_eq!(ag1.status, Status::Ok);
+
+        // Resumed second turn keeps original SessionStart timestamp (100) and advances end to 600.
+        apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "child",
+                "rootConversationId": "root",
+                "invocationNum": 2
+            }))
+            .unwrap(),
+            400,
+        )
+        .unwrap();
+        let stop2 = apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "Stop",
+                "conversationId": "child",
+                "rootConversationId": "root",
+                "invocationNum": 2,
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true,
+                "continuationActive": false
+            }))
+            .unwrap(),
+            600,
+        )
+        .unwrap();
+        let ag2 = stop2.iter().find(|sp| sp.name == "agent:child").unwrap();
+        assert_eq!(ag2.start_unix_nano, 100);
+        assert_eq!(ag2.end_unix_nano, 600);
+        assert_eq!(ag2.status, Status::Ok);
     }
 }

@@ -207,14 +207,25 @@ impl Harness for Antigravity {
                     Some("USER_CANCELED") => Settlement::Interrupted,
                     _ => Settlement::NoResult,
                 };
-                vec![
+                let mut ops = vec![
                     SpanOp::SettleTools {
                         pending: Pending::Turn,
                         outcome,
                         attrs: vec![("gently.settled_by".into(), "Stop".into())],
                     },
-                    SpanOp::CloseTurn { status, attrs },
-                ]
+                    SpanOp::CloseTurn {
+                        status: status.clone(),
+                        attrs: attrs.clone(),
+                    },
+                ];
+                if let Some(child_id) = agent_id.as_ref() {
+                    ops.push(SpanOp::TouchAgent {
+                        agent_id: child_id.clone(),
+                        status,
+                        attrs: antigravity_attrs(raw, event, Some(child_id), agent_tp),
+                    });
+                }
+                ops
             }
             _ => vec![SpanOp::Mark {
                 name: event.into(),
@@ -714,5 +725,29 @@ mod tests {
         assert!(
             matches!(&parsed.ops[..], [SpanOp::OpenTool { tool_name, .. }] if tool_name == "unknown")
         );
+    }
+
+    #[test]
+    fn child_stop_emits_touch_agent_op() {
+        let parsed = Antigravity
+            .parse(&json!({
+                "hookEventName": "Stop",
+                "conversationId": "child-conv",
+                "rootConversationId": "root-conv",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true,
+                "continuationActive": false
+            }))
+            .unwrap();
+        assert_eq!(parsed.session_id, "root-conv");
+        assert_eq!(parsed.agent_id.as_deref(), Some("child-conv"));
+        assert!(matches!(
+            &parsed.ops[..],
+            [
+                SpanOp::SettleTools { .. },
+                SpanOp::CloseTurn { status: Status::Ok, .. },
+                SpanOp::TouchAgent { agent_id, status: Status::Ok, .. }
+            ] if agent_id == "child-conv"
+        ));
     }
 }

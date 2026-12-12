@@ -116,7 +116,8 @@ fn validate_encrypted_schema(connection: &Connection, require_backup_metadata: b
              WHERE type = 'table'
                AND name NOT IN (
                  'open_spans', 'outbox', 'counters', 'turn_ordinals', 'quarantine',
-                 'raw_objects', 'raw_object_dependencies', 'capture_health', 'turn_starts',
+                 'raw_objects', 'raw_object_dependencies', 'raw_object_stats',
+                 'capture_health', 'turn_starts',
                  'transcript_cursors', 'usage_backfill', 'health',
                  'semantic_shards', 'semantic_shard_spans', 'semantic_watermarks',
                  'backup_metadata', 'sqlite_sequence'

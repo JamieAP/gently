@@ -23,23 +23,78 @@ impl Store {
         if !matches!(status, 400 | 409 | 413 | 422) {
             return Err(StoreError::InvalidRawObject);
         }
-        self.conn.execute(
+        let immediate_tx = if self.conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?)
+        } else {
+            None
+        };
+        let prev: Option<(i64, Option<i64>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT synced, rejected_status, length(CAST(object_json AS BLOB))
+                 FROM raw_objects WHERE tenant_id = ?1 AND raw_ref = ?2",
+                rusqlite::params![tenant_id, raw_ref],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let updated = self.conn.execute(
             "UPDATE raw_objects SET rejected_status = ?3, rejected_unix_nano = strftime('%s','now') * 1000000000
              WHERE tenant_id = ?1 AND raw_ref = ?2 AND synced = 0",
             rusqlite::params![tenant_id, raw_ref, status],
         )?;
+        if updated > 0 {
+            if let Some((0, None, bytes)) = prev {
+                self.bump_raw_stats(tenant_id, 0, 0, -1, -bytes, 0, 0, 1, bytes)?;
+            }
+        }
+        if let Some(tx) = immediate_tx {
+            tx.commit()?;
+        }
         Ok(())
     }
 
     /// Explicitly retry retained ciphertext after correcting the collector.
     pub fn raw_objects_retry_quarantined(&self, tenant_id: &str) -> Result<usize> {
-        self.conn
-            .execute(
-                "UPDATE raw_objects SET rejected_status = NULL, rejected_unix_nano = NULL
+        let immediate_tx = if self.conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?)
+        } else {
+            None
+        };
+        let (retrying_count, retrying_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT count(*), COALESCE(SUM(length(CAST(object_json AS BLOB))), 0)
+             FROM raw_objects
              WHERE tenant_id = ?1 AND synced = 0 AND rejected_status IS NOT NULL",
-                [tenant_id],
-            )
-            .map_err(Into::into)
+            [tenant_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let updated = self.conn.execute(
+            "UPDATE raw_objects SET rejected_status = NULL, rejected_unix_nano = NULL
+             WHERE tenant_id = ?1 AND synced = 0 AND rejected_status IS NOT NULL",
+            [tenant_id],
+        )?;
+        if retrying_count > 0 {
+            self.bump_raw_stats(
+                tenant_id,
+                0,
+                0,
+                retrying_count,
+                retrying_bytes,
+                0,
+                0,
+                -retrying_count,
+                -retrying_bytes,
+            )?;
+        }
+        if let Some(tx) = immediate_tx {
+            tx.commit()?;
+        }
+        Ok(updated)
     }
 
     /// Retain locally captured ciphertext until an exporter acknowledges it.
@@ -166,21 +221,43 @@ impl Store {
         }
         // Preserve every object until explicit deletion. A fixed total-store
         // budget would silently stop capture even after successful uploads.
+        // Compute MAX(created_unix_nano) via two O(log N) B-tree right-edge
+        // seeks on `raw_objects_pending (tenant_id, synced, created_unix_nano)`
+        // instead of scanning all rows for `tenant_id`.
+        let max_created: i64 = self.conn.query_row(
+            "SELECT MAX(
+               COALESCE((SELECT MAX(created_unix_nano) FROM raw_objects WHERE tenant_id = ?1 AND synced = 0), -1),
+               COALESCE((SELECT MAX(created_unix_nano) FROM raw_objects WHERE tenant_id = ?1 AND synced = 1), -1)
+             )",
+            [&object.context.tenant_id],
+            |r| r.get(0),
+        )?;
+        let next_min = if max_created >= 0 {
+            max_created.saturating_add(1)
+        } else {
+            0
+        };
         let inserted = self.conn.execute(
             "INSERT INTO raw_objects (tenant_id, raw_ref, object_json, created_unix_nano, synced)
              VALUES (?1, ?2, ?3,
-                     MAX(strftime('%s','now') * 1000000000,
-                         COALESCE((SELECT MAX(created_unix_nano) + 1 FROM raw_objects WHERE tenant_id = ?1), 0)),
-                     ?4)
+                     MAX(strftime('%s','now') * 1000000000, ?4),
+                     ?5)
              ON CONFLICT(tenant_id, raw_ref) DO NOTHING",
             rusqlite::params![
                 object.context.tenant_id,
                 object.context.raw_ref,
                 json,
+                next_min,
                 synced
             ],
         )?;
         if inserted == 1 {
+            let bytes = json.len() as i64;
+            if synced {
+                self.bump_raw_stats(&object.context.tenant_id, 1, bytes, 0, 0, 1, bytes, 0, 0)?;
+            } else {
+                self.bump_raw_stats(&object.context.tenant_id, 1, bytes, 1, bytes, 0, 0, 0, 0)?;
+            }
             return Ok(());
         }
         match self.raw_object_get(&object.context.tenant_id, &object.context.raw_ref)? {
@@ -231,12 +308,50 @@ impl Store {
     /// Acknowledge only the authenticated tenant's successfully uploaded refs.
     pub fn raw_objects_mark_synced(&self, tenant_id: &str, raw_refs: &[String]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        let mut d_pending_n = 0i64;
+        let mut d_pending_b = 0i64;
+        let mut d_delivered_n = 0i64;
+        let mut d_delivered_b = 0i64;
+        let mut d_quar_n = 0i64;
+        let mut d_quar_b = 0i64;
         for raw_ref in raw_refs {
+            let prev: Option<(i64, Option<i64>, i64)> = tx
+                .query_row(
+                    "SELECT synced, rejected_status, length(CAST(object_json AS BLOB))
+                     FROM raw_objects WHERE tenant_id = ?1 AND raw_ref = ?2",
+                    rusqlite::params![tenant_id, raw_ref],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
             tx.execute(
                 "UPDATE raw_objects
                  SET synced = 1, rejected_status = NULL, rejected_unix_nano = NULL
                  WHERE tenant_id = ?1 AND raw_ref = ?2",
                 rusqlite::params![tenant_id, raw_ref],
+            )?;
+            if let Some((0, rej, bytes)) = prev {
+                d_delivered_n += 1;
+                d_delivered_b += bytes;
+                if rej.is_some() {
+                    d_quar_n -= 1;
+                    d_quar_b -= bytes;
+                } else {
+                    d_pending_n -= 1;
+                    d_pending_b -= bytes;
+                }
+            }
+        }
+        if d_delivered_n > 0 {
+            self.bump_raw_stats(
+                tenant_id,
+                0,
+                0,
+                d_pending_n,
+                d_pending_b,
+                d_delivered_n,
+                d_delivered_b,
+                d_quar_n,
+                d_quar_b,
             )?;
         }
         tx.commit()?;
@@ -251,30 +366,167 @@ impl Store {
     }
 
     /// Encoded ciphertext object bytes; excludes SQLite page and WAL overhead.
+    ///
+    /// Served in O(1) from `raw_object_stats` once seeded, avoiding multi-GB
+    /// overflow-page scans on `gently status`. On the first call for a tenant
+    /// after upgrading an existing store, computes and caches the summary once.
     pub fn raw_objects_stats(&self, tenant_id: &str) -> Result<RawObjectStats> {
-        self.conn.query_row(
+        // Rejected objects always have `synced = 0` (`raw_objects_mark_synced`
+        // clears `rejected_status`), so scoping to `synced = 0` uses
+        // `raw_objects_pending` and never scans delivered rows.
+        let last_rejection_status: Option<u16> = self
+            .conn
+            .query_row(
+                "SELECT rejected_status FROM raw_objects
+                 WHERE tenant_id = ?1 AND synced = 0 AND rejected_status IS NOT NULL
+                 ORDER BY rejected_unix_nano DESC, raw_ref DESC LIMIT 1",
+                [tenant_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        if let Some(mut stats) = self.read_cached_raw_stats(tenant_id)? {
+            stats.last_rejection_status = last_rejection_status;
+            return Ok(stats);
+        }
+
+        // Seed the cached summary once (inside an immediate transaction when
+        // autocommitting, so concurrent inserts cannot be double-counted).
+        let immediate_tx = if self.conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?)
+        } else {
+            None
+        };
+        if let Some(mut stats) = self.read_cached_raw_stats(tenant_id)? {
+            if let Some(tx) = immediate_tx {
+                tx.commit()?;
+            }
+            stats.last_rejection_status = last_rejection_status;
+            return Ok(stats);
+        }
+        let mut stats: RawObjectStats = self.conn.query_row(
             "SELECT count(*), COALESCE(SUM(length(CAST(object_json AS BLOB))), 0),
                     COALESCE(SUM(CASE WHEN synced = 0 AND rejected_status IS NULL THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN synced = 0 AND rejected_status IS NULL THEN length(CAST(object_json AS BLOB)) ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN synced = 1 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN synced = 1 THEN length(CAST(object_json AS BLOB)) ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN rejected_status IS NOT NULL THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN rejected_status IS NOT NULL THEN length(CAST(object_json AS BLOB)) ELSE 0 END), 0),
-                    (SELECT rejected_status FROM raw_objects WHERE tenant_id = ?1 AND rejected_status IS NOT NULL
-                     ORDER BY rejected_unix_nano DESC, raw_ref DESC LIMIT 1)
+                    COALESCE(SUM(CASE WHEN rejected_status IS NOT NULL THEN length(CAST(object_json AS BLOB)) ELSE 0 END), 0)
              FROM raw_objects WHERE tenant_id = ?1",
-            [tenant_id], |row| Ok(RawObjectStats {
-                objects: row.get::<_, i64>(0)? as usize,
-                bytes: row.get::<_, i64>(1)? as u64,
-                pending_objects: row.get::<_, i64>(2)? as usize,
-                pending_bytes: row.get::<_, i64>(3)? as u64,
-                delivered_objects: row.get::<_, i64>(4)? as usize,
-                delivered_bytes: row.get::<_, i64>(5)? as u64,
-                quarantined_objects: row.get::<_, i64>(6)? as usize,
-                quarantined_bytes: row.get::<_, i64>(7)? as u64,
-                last_rejection_status: row.get(8)?,
-            }),
-        ).map_err(Into::into)
+            [tenant_id],
+            |row| {
+                Ok(RawObjectStats {
+                    objects: row.get::<_, i64>(0)? as usize,
+                    bytes: row.get::<_, i64>(1)? as u64,
+                    pending_objects: row.get::<_, i64>(2)? as usize,
+                    pending_bytes: row.get::<_, i64>(3)? as u64,
+                    delivered_objects: row.get::<_, i64>(4)? as usize,
+                    delivered_bytes: row.get::<_, i64>(5)? as u64,
+                    quarantined_objects: row.get::<_, i64>(6)? as usize,
+                    quarantined_bytes: row.get::<_, i64>(7)? as u64,
+                    last_rejection_status: None,
+                })
+            },
+        )?;
+        // Only persist the cache row when this tenant already has data (or when
+        // the table is seeded on demand) so read-only checks on unrelated
+        // tenants do not create phantom rows.
+        if stats.objects > 0 {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO raw_object_stats (
+                   tenant_id, objects, bytes, pending_objects, pending_bytes,
+                   delivered_objects, delivered_bytes, quarantined_objects, quarantined_bytes
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    tenant_id,
+                    stats.objects as i64,
+                    stats.bytes as i64,
+                    stats.pending_objects as i64,
+                    stats.pending_bytes as i64,
+                    stats.delivered_objects as i64,
+                    stats.delivered_bytes as i64,
+                    stats.quarantined_objects as i64,
+                    stats.quarantined_bytes as i64,
+                ],
+            )?;
+        }
+        if let Some(tx) = immediate_tx {
+            tx.commit()?;
+        }
+        stats.last_rejection_status = last_rejection_status;
+        Ok(stats)
+    }
+
+    fn read_cached_raw_stats(&self, tenant_id: &str) -> Result<Option<RawObjectStats>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT objects, bytes, pending_objects, pending_bytes,
+                        delivered_objects, delivered_bytes,
+                        quarantined_objects, quarantined_bytes
+                 FROM raw_object_stats WHERE tenant_id = ?1",
+                [tenant_id],
+                |row| {
+                    Ok(RawObjectStats {
+                        objects: row.get::<_, i64>(0)?.max(0) as usize,
+                        bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                        pending_objects: row.get::<_, i64>(2)?.max(0) as usize,
+                        pending_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                        delivered_objects: row.get::<_, i64>(4)?.max(0) as usize,
+                        delivered_bytes: row.get::<_, i64>(5)?.max(0) as u64,
+                        quarantined_objects: row.get::<_, i64>(6)?.max(0) as usize,
+                        quarantined_bytes: row.get::<_, i64>(7)?.max(0) as u64,
+                        last_rejection_status: None,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Apply deltas to an already-seeded `raw_object_stats` row for `tenant_id`.
+    /// If no row exists yet (pre-upgrade DB before first `gently status`), this
+    /// is a no-op and the first `raw_objects_stats` call seeds the exact totals.
+    #[allow(clippy::too_many_arguments)]
+    fn bump_raw_stats(
+        &self,
+        tenant_id: &str,
+        objects: i64,
+        bytes: i64,
+        pending_objects: i64,
+        pending_bytes: i64,
+        delivered_objects: i64,
+        delivered_bytes: i64,
+        quarantined_objects: i64,
+        quarantined_bytes: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE raw_object_stats
+             SET objects = MAX(0, objects + ?2),
+                 bytes = MAX(0, bytes + ?3),
+                 pending_objects = MAX(0, pending_objects + ?4),
+                 pending_bytes = MAX(0, pending_bytes + ?5),
+                 delivered_objects = MAX(0, delivered_objects + ?6),
+                 delivered_bytes = MAX(0, delivered_bytes + ?7),
+                 quarantined_objects = MAX(0, quarantined_objects + ?8),
+                 quarantined_bytes = MAX(0, quarantined_bytes + ?9)
+             WHERE tenant_id = ?1",
+            rusqlite::params![
+                tenant_id,
+                objects,
+                bytes,
+                pending_objects,
+                pending_bytes,
+                delivered_objects,
+                delivered_bytes,
+                quarantined_objects,
+                quarantined_bytes,
+            ],
+        )?;
+        Ok(())
     }
 }
 
@@ -664,5 +916,75 @@ mod tests {
         let stats = store.raw_objects_stats("personal").unwrap();
         assert_eq!(stats.quarantined_objects, 0);
         assert_eq!(stats.last_rejection_status, None);
+    }
+
+    #[test]
+    fn raw_object_stats_cache_tracks_lifecycle_and_lazy_seeding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+
+        // Insert two objects BEFORE the cache row exists (simulating upgraded DB).
+        let r1 = "11111111111111111111111111111111";
+        let r2 = "22222222222222222222222222222222";
+        let r3 = "33333333333333333333333333333333";
+        store
+            .raw_object_put(&object("personal", r1, "first"))
+            .unwrap();
+        store
+            .raw_object_put(&object("personal", r2, "second"))
+            .unwrap();
+
+        // First stats call lazily seeds `raw_object_stats`.
+        let s0 = store.raw_objects_stats("personal").unwrap();
+        assert_eq!(s0.objects, 2);
+        assert_eq!(s0.pending_objects, 2);
+        assert_eq!(s0.delivered_objects, 0);
+        assert_eq!(s0.quarantined_objects, 0);
+        assert!(s0.bytes > 0);
+        assert_eq!(s0.pending_bytes, s0.bytes);
+
+        // Subsequent writes update the cached row incrementally without drift.
+        store
+            .raw_object_put(&object("personal", r3, "third-payload"))
+            .unwrap();
+        let s1 = store.raw_objects_stats("personal").unwrap();
+        assert_eq!(s1.objects, 3);
+        assert_eq!(s1.pending_objects, 3);
+        assert!(s1.bytes > s0.bytes);
+
+        // Quarantine r2, mark r1 synced, then retry quarantined -> verify exact counts/bytes.
+        store.raw_object_quarantine("personal", r2, 413).unwrap();
+        let s2 = store.raw_objects_stats("personal").unwrap();
+        assert_eq!(s2.pending_objects, 2);
+        assert_eq!(s2.quarantined_objects, 1);
+        assert_eq!(s2.delivered_objects, 0);
+        assert_eq!(s2.last_rejection_status, Some(413));
+        assert_eq!(
+            s2.pending_bytes + s2.quarantined_bytes + s2.delivered_bytes,
+            s2.bytes
+        );
+
+        store
+            .raw_objects_mark_synced("personal", &[r1.to_string()])
+            .unwrap();
+        let s3 = store.raw_objects_stats("personal").unwrap();
+        assert_eq!(s3.pending_objects, 1);
+        assert_eq!(s3.delivered_objects, 1);
+        assert_eq!(s3.quarantined_objects, 1);
+        assert_eq!(
+            s3.pending_bytes + s3.quarantined_bytes + s3.delivered_bytes,
+            s3.bytes
+        );
+
+        assert_eq!(store.raw_objects_retry_quarantined("personal").unwrap(), 1);
+        let s4 = store.raw_objects_stats("personal").unwrap();
+        assert_eq!(s4.pending_objects, 2);
+        assert_eq!(s4.delivered_objects, 1);
+        assert_eq!(s4.quarantined_objects, 0);
+        assert_eq!(s4.last_rejection_status, None);
+        assert_eq!(
+            s4.pending_bytes + s4.quarantined_bytes + s4.delivered_bytes,
+            s4.bytes
+        );
     }
 }
