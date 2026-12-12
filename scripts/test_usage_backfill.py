@@ -191,8 +191,10 @@ class UsageBackfillEndToEnd(unittest.TestCase):
         self.case = Path(tempfile.mkdtemp(prefix=self._testMethodName[:40] + "-", dir=self.root))
         self.claude = self.case / "claude"
         self.codex = self.case / "codex"
+        self.gemini = self.case / "gemini"
         (self.claude / "projects").mkdir(parents=True)
         (self.codex / "sessions").mkdir(parents=True)
+        (self.gemini / "antigravity-cli" / "brain").mkdir(parents=True)
 
     def state(self, name="state"):
         """A fresh local store: another run of the same device."""
@@ -220,7 +222,7 @@ class UsageBackfillEndToEnd(unittest.TestCase):
 
     def backfill(self, state, *args, check=True):
         command = [str(BINARY), "usage", "backfill", "--json", "--claude-dir", str(self.claude),
-                   "--codex-home", str(self.codex), *args]
+                   "--codex-home", str(self.codex), "--gemini-dir", str(self.gemini), *args]
         done = subprocess.run(command, env=self.gently_env(state), capture_output=True, timeout=180)
         if check:
             self.assertIn(done.returncode, (0, 3), done.stderr.decode(errors="replace"))
@@ -696,6 +698,128 @@ class UsageBackfillEndToEnd(unittest.TestCase):
         counted = self.counted(session)
         self.assertEqual(len(counted), total)
         self.assertEqual(sum(row["output_tokens"] for row in counted.values()), sum(range(total)))
+
+    # --- Antigravity ----------------------------------------------------------
+
+    def write_ag_transcript(self, conv_id, lines):
+        path = self.gemini / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return path
+
+    def write_ag_summaries(self, rows):
+        db = self.gemini / "antigravity-cli" / "conversation_summaries.db"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries ("
+            "conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT NOT NULL DEFAULT '', "
+            "agent_name TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '')"
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO conversation_summaries "
+            "(conversation_id, parent_conversation_id, agent_name, workspace_uris) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    def test_antigravity_backfill_subagents_checkpoints_exclusions_and_live_convergence(self):
+        at = datetime.now(timezone.utc) - timedelta(hours=1)
+        iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        root_id, child_id, excl_id = "bf-ag-root", "bf-ag-child", "bf-ag-excl"
+        root_path = self.write_ag_transcript(root_id, [
+            {"step_index": 0, "type": "USER_INPUT", "created_at": iso(at), "content": CONTENT},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(at + timedelta(seconds=1)),
+             "model": "model-ag-main", "input_tokens": 12_000, "cache_read_tokens": 0, "output_tokens": 250,
+             "content": CONTENT, "thinking": CONTENT},
+            {"step_index": 4, "type": "CHECKPOINT", "status": "DONE", "created_at": iso(at + timedelta(seconds=2)),
+             "input_tokens": 3_000, "cache_read_tokens": 12_250, "output_tokens": 600, "content": CONTENT},
+        ])
+        self.write_ag_transcript(child_id, [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(at + timedelta(seconds=3)),
+             "model": "model-ag-worker", "input_tokens": 400, "cache_read_tokens": 1_000, "output_tokens": 80,
+             "content": CONTENT},
+        ])
+        self.write_ag_transcript(excl_id, [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(at + timedelta(seconds=4)),
+             "model": "model-ag-main", "input_tokens": 99, "cache_read_tokens": 0, "output_tokens": 11,
+             "content": CONTENT},
+        ])
+        self.write_ag_summaries([
+            (root_id, "", "", json.dumps(["file:///invented/ag-alpha"])),
+            (child_id, root_id, "research", json.dumps(["file:///invented/ag-alpha"])),
+            (excl_id, "", "", json.dumps(["file:///invented/Secret-Client"])),
+        ])
+
+        # Backfill first (excluding Secret-Client).
+        state = self.state("ag-backfill")
+        code, report = self.backfill(state, "--harness", "antigravity", "--exclude-cwd", "secret-client")
+        self.assertEqual(code, 0)
+        ag = self.harness(report, "antigravity")
+        self.assertEqual(ag["files"]["pruned"], 1)
+        self.assertEqual(ag["responses"]["found"], 3)
+        self.assertEqual(ag["responses"]["queued"], 3)
+        self.assertEqual(ag["tokens"], {
+            "input": 15_400, "cache_read": 13_250, "cache_write": 0,
+            "cache_write_5m": 0, "cache_write_1h": 0, "output": 930, "reasoning": 0,
+        })
+        self.export(state)
+        counted = self.counted(root_id)
+        self.assertEqual(len(counted), 3)
+        self.assertEqual(self.counted(excl_id), {})
+        by_key = {row["call_key"]: row for row in counted.values()}
+        root_call = by_key[f"response:ag:{root_id}:1"]
+        cp_call = by_key[f"response:ag:{root_id}:4"]
+        child_call = by_key[f"response:ag:{child_id}:1"]
+        self.assertEqual((root_call["harness"], root_call["model"], root_call["input_tokens"],
+                          root_call["cache_read_tokens"], root_call["output_tokens"], root_call["prompt_tokens"]),
+                         ("antigravity", "model-ag-main", 12_000, 0, 250, 12_000))
+        self.assertEqual((cp_call["model"], cp_call["input_tokens"], cp_call["cache_read_tokens"],
+                          cp_call["output_tokens"], cp_call["prompt_tokens"]),
+                         ("model-ag-main", 3_000, 12_250, 600, 15_250))
+        self.assertEqual((child_call["agent_id"], child_call["agent_type"], child_call["cwd"],
+                          child_call["input_tokens"], child_call["cache_read_tokens"], child_call["prompt_tokens"]),
+                         (child_id, "research", "/invented/ag-alpha", 400, 1_000, 1_400))
+
+        # Re-running backfill queues nothing.
+        code, report = self.backfill(state, "--harness", "antigravity", "--exclude-cwd", "secret-client")
+        self.assertEqual(code, 3)
+
+        # Live capture of the same root conversation (on a fresh device store with a live turn)
+        # upgrades the stored backfill span to carry its live turn_id without duplicating counts.
+        live = self.state("ag-live")
+        live_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+        live_root = "bf-ag-live"
+        live_path = self.write_ag_transcript(live_root, [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(live_at),
+             "model": "model-ag-main", "input_tokens": 500, "cache_read_tokens": 200, "output_tokens": 40,
+             "content": CONTENT},
+        ])
+        self.write_ag_summaries([(live_root, "", "", json.dumps(["file:///invented/ag-live"]))])
+        # Backfill before live hook:
+        code, _ = self.backfill(live, "--harness", "antigravity", "--exclude-cwd", "secret-client")
+        self.assertEqual(code, 0)
+        self.export(live)
+        before = next(iter(self.counted(live_root).values()))
+        self.assertIsNone(before["turn_id"])
+
+        # Now live hook on a separate device store captures the same response with a real turn:
+        live2 = self.state("ag-live-2")
+        self.hook(live2, "antigravity", {"hookEventName": "PreInvocation", "conversationId": live_root,
+                                         "rootConversationId": live_root, "invocationNum": 0,
+                                         "cwd": "/invented/ag-live", "transcriptPath": str(live_path),
+                                         "modelName": "model-ag-main"})
+        self.hook(live2, "antigravity", {"hookEventName": "Stop", "conversationId": live_root,
+                                         "rootConversationId": live_root, "cwd": "/invented/ag-live",
+                                         "transcriptPath": str(live_path), "terminationReason": "NO_TOOL_CALL",
+                                         "modelName": "model-ag-main"})
+        self.export(live2)
+        after_rows = self.counted(live_root)
+        self.assertEqual(len(after_rows), 1, "live + backfill must converge to one counted response")
+        after = next(iter(after_rows.values()))
+        self.assertEqual(after["turn_id"], "turn:1")
+        self.assertEqual((after["input_tokens"], after["cache_read_tokens"], after["output_tokens"]), (500, 200, 40))
+        self.assertTrue(root_path.exists())
 
 
 if __name__ == "__main__":

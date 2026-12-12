@@ -975,6 +975,22 @@ fn init_and_uninstall_antigravity_roundtrip() {
         mcp["mcpServers"]["gently"]["args"],
         serde_json::json!(["mcp"])
     );
+    let config = std::fs::read_to_string(dir.path().join(".gently/config.toml")).unwrap();
+    assert!(
+        config.contains("\ncapture_usage = true"),
+        "antigravity init should enable capture_usage when absent: {config}"
+    );
+    // Re-running init is idempotent and respects an explicit `capture_usage = false`.
+    std::fs::write(
+        dir.path().join(".gently/config.toml"),
+        "capture_usage = false\n",
+    )
+    .unwrap();
+    run_init(dir.path(), "--antigravity");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".gently/config.toml")).unwrap(),
+        "capture_usage = false\n"
+    );
 
     // Uninstall removes the managed gently entries cleanly.
     Command::cargo_bin("gently")

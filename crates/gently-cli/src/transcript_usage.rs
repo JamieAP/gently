@@ -80,8 +80,12 @@ pub fn read(
     limits: Limits,
     parent: &RequestParent,
 ) -> std::io::Result<Batch> {
-    let mut file = crate::local_raw::open_regular_owned_file(path)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mut file = crate::local_raw::open_regular_owned_file(path).map_err(|err| {
+        let kind = err
+            .downcast_ref::<std::io::Error>()
+            .map_or(std::io::ErrorKind::InvalidInput, std::io::Error::kind);
+        std::io::Error::new(kind, err.to_string())
+    })?;
     let file_id = file_id(&mut file)?;
     let len = file.metadata()?.len();
     let start = match known_file {

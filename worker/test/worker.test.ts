@@ -1720,4 +1720,27 @@ describe("span resources", () => {
     expect(negSummary.start).toBe("-9");
     expect(negSummary.last_activity).toBe("-1");
   });
+
+  it("seeks session_id and trace_id indexes in op=traces candidate_traces without full-tenant span scans", async () => {
+    const plan = await env.DB.prepare(`
+      EXPLAIN QUERY PLAN
+      WITH candidate_traces AS MATERIALIZED (
+        SELECT DISTINCT +trace_id AS trace_id
+        FROM spans
+        WHERE tenant_id = ? AND session_id = ?
+      ),
+      grouped AS MATERIALIZED (
+        SELECT ct.trace_id AS trace_id, COUNT(*) AS span_count
+        FROM candidate_traces ct CROSS JOIN spans s ON s.trace_id = ct.trace_id
+        WHERE s.tenant_id = ?
+        GROUP BY ct.trace_id
+      )
+      SELECT * FROM grouped
+    `).bind("personal", "sess-seek", "personal").all<{ detail: string }>();
+    const details = plan.results.map(r => r.detail).join("\n");
+    expect(details).toContain("SEARCH spans USING INDEX idx_spans_session_start");
+    expect(details).toContain("tenant_id=? AND session_id=?");
+    expect(details).toContain("tenant_id=? AND trace_id=?");
+    expect(details).not.toContain("(tenant_id=?)");
+  });
 });

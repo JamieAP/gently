@@ -491,20 +491,22 @@ gently usage backfill --dry-run --json
 ```
 
 Record the token usage the harnesses already wrote to disk: Claude Code
-transcripts and Codex rollouts, which live capture misses for any session that
-ran before install. Running the command is the consent to read those files. It
-neither reads nor changes `capture_usage`. It only reads transcripts and
-rollouts and never writes under the harness directories.
+transcripts, Codex rollouts, and Antigravity transcripts, which live capture
+misses for any session that ran before install. Running the command is the
+consent to read those files. It neither reads nor changes `capture_usage`. It
+only reads transcripts, rollouts, and Antigravity's read-only summary DB and
+never writes under the harness directories.
 
 | Flag | Meaning |
 | --- | --- |
-| `--harness claude\|codex` | Only this harness. Default: both. |
+| `--harness claude\|codex\|antigravity` | Only this harness. Default: all. |
 | `--exclude-cwd VALUE` | Repeatable, case-insensitive substring; see below. |
 | `--since WHEN`, `--until WHEN` | Window `[since, until)`. `WHEN` is `YYYY-MM-DD` (UTC midnight) or `YYYY-MM-DDTHH:MM:SSZ`. |
 | `--dry-run` | Print what would be recorded; write nothing. |
 | `--json` | Print the summary, with per-session counts, as JSON. |
 | `--claude-dir DIR` | Default `$CLAUDE_CONFIG_DIR` or `~/.claude`; reads `projects/`. |
 | `--codex-home DIR` | Default `$CODEX_HOME` or `~/.codex`; reads `sessions/` and `archived_sessions/`, plain `.jsonl` or zstd `.jsonl.zst`. |
+| `--gemini-dir DIR` | Default `~/.gemini` (or a single surface directory containing `brain/`); reads `brain/<conv>/.system_generated/logs/transcript.jsonl` and best-effort read-only `conversation_summaries.db`. |
 
 It records the same `model_request` spans live capture produces. Claude uses
 live capture's own parser and crediting: a response is the span of the line's
@@ -517,9 +519,13 @@ turns Gently recorded locally, never guessed. Codex gets one span per rollout
 `token_usage_record`, keyed by `response_id`; `event_msg/token_count` is never
 read. A spawned subagent's agent id is its thread id and its type its role (or
 `default`), a guardian auto-review's type is `guardian`, and a compaction
-response gets `gently.request_kind = compaction`. A response already captured
-live is one response with the live attribution, in either order. See
-[S10 design](../plans/2026-11-30-capture-completeness.md#s10-usage-backfill).
+response gets `gently.request_kind = compaction`. Antigravity gets one span per
+`PLANNER_RESPONSE` and `CHECKPOINT` line, keyed by `ag:<conv>:<step_index>`,
+with parent-conversation links, subagent `agent_name`, and workspace `cwd`
+resolved read-only from `conversation_summaries.db` (compaction checkpoints get
+`gently.request_kind = compaction` and inherit the preceding model). A response
+already captured live is one response with the live attribution, in either
+order. See [S10 design](../plans/2026-11-30-capture-completeness.md#s10-usage-backfill).
 
 `--exclude-cwd` matches case-insensitively, both as typed and in Claude's
 folder-name encoding (every character that is not a letter or digit becomes

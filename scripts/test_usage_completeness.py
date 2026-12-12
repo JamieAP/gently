@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,45 @@ def rollout(session, cwd, records, at):
                                   "root_turn_id": session + "-turn-1", "response_id": "resp-" + request_id,
                                   "usage": usage, "turn_token_usage": usage, "thread_token_usage": usage}})
     return "".join(json.dumps(line) + "\n" for line in lines)
+
+
+def ag_stamp(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ag_planner(step, at, input_tokens, cache_read, output_tokens, model="model-ag-main", status="DONE"):
+    return json.dumps({
+        "step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": status,
+        "created_at": ag_stamp(at), "model": model, "input_tokens": input_tokens,
+        "cache_read_tokens": cache_read, "output_tokens": output_tokens,
+        "content": CONTENT, "thinking": CONTENT,
+    })
+
+
+def ag_checkpoint(step, at, input_tokens, cache_read, output_tokens):
+    return json.dumps({
+        "step_index": step, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+        "created_at": ag_stamp(at), "input_tokens": input_tokens,
+        "cache_read_tokens": cache_read, "output_tokens": output_tokens,
+        "content": CONTENT,
+    })
+
+
+def write_ag_summaries(surface, rows):
+    db = surface / "conversation_summaries.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE conversation_summaries ("
+        "conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT NOT NULL DEFAULT '', "
+        "agent_name TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '')"
+    )
+    conn.executemany(
+        "INSERT INTO conversation_summaries (conversation_id, parent_conversation_id, agent_name, workspace_uris) "
+        "VALUES (?, ?, ?, ?)",
+        rows,
+    )
+    conn.commit()
+    conn.close()
 
 
 @unittest.skipUnless(BINARY.is_file() and NODE and WRANGLER.is_file(),
@@ -218,6 +258,47 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
         for request_id, usage in (("q1", first), ("q2", second)):
             cls.hook("codex", codex_hook("inv-codex-1", BETA, request_id, usage))
         cls.hook("codex", codex_hook("inv-codex-9", EXCLUDED, "q9", second))
+
+        # Antigravity root conversation + subagent + checkpoint + excluded conversation.
+        gemini = cls.root / "gemini"
+        surface = gemini / "antigravity-cli"
+        ag_root = surface / "brain" / "inv-ag-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        ag_child = surface / "brain" / "inv-ag-child" / ".system_generated" / "logs" / "transcript.jsonl"
+        ag_excl = surface / "brain" / "inv-ag-9" / ".system_generated" / "logs" / "transcript.jsonl"
+        for p in (ag_root, ag_child, ag_excl):
+            p.parent.mkdir(parents=True)
+        write_ag_summaries(surface, [
+            ("inv-ag-1", "", "", json.dumps([f"file://{ALPHA}"])),
+            ("inv-ag-child", "inv-ag-1", "research", json.dumps([f"file://{ALPHA}"])),
+            ("inv-ag-9", "", "", json.dumps([f"file://{EXCLUDED}"])),
+        ])
+        cls.hook("antigravity", {"hookEventName": "PreInvocation", "conversationId": "inv-ag-1",
+                                 "rootConversationId": "inv-ag-1", "invocationNum": 0,
+                                 "cwd": ALPHA, "transcriptPath": str(ag_root), "modelName": "model-ag-main"})
+        cls.hook("antigravity", {"hookEventName": "PreInvocation", "conversationId": "inv-ag-child",
+                                 "rootConversationId": "inv-ag-1", "invocationNum": 0,
+                                 "cwd": ALPHA, "transcriptPath": str(ag_child), "modelName": "model-ag-worker"})
+        ag_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+        ag_root.write_text("\n".join([
+            ag_planner(1, ag_at, 1_000, 0, 200),
+            ag_checkpoint(2, ag_at + timedelta(seconds=1), 500, 1_200, 100),
+        ]) + "\n")
+        ag_child.write_text(ag_planner(1, ag_at + timedelta(seconds=2), 300, 100, 50,
+                                       model="model-ag-worker") + "\n")
+        cls.hook("antigravity", {"hookEventName": "Stop", "conversationId": "inv-ag-child",
+                                 "rootConversationId": "inv-ag-1", "cwd": ALPHA,
+                                 "transcriptPath": str(ag_child), "terminationReason": "NO_TOOL_CALL"})
+        cls.hook("antigravity", {"hookEventName": "Stop", "conversationId": "inv-ag-1",
+                                 "rootConversationId": "inv-ag-1", "cwd": ALPHA,
+                                 "transcriptPath": str(ag_root), "terminationReason": "NO_TOOL_CALL"})
+        cls.hook("antigravity", {"hookEventName": "PreInvocation", "conversationId": "inv-ag-9",
+                                 "rootConversationId": "inv-ag-9", "invocationNum": 0,
+                                 "cwd": EXCLUDED, "transcriptPath": str(ag_excl), "modelName": "model-ag-main"})
+        ag_excl.write_text(ag_planner(1, ag_at + timedelta(seconds=3), 10, 0, 5) + "\n")
+        cls.hook("antigravity", {"hookEventName": "Stop", "conversationId": "inv-ag-9",
+                                 "rootConversationId": "inv-ag-9", "cwd": EXCLUDED,
+                                 "transcriptPath": str(ag_excl), "terminationReason": "NO_TOOL_CALL"})
+
         cls.run_ok([BINARY, "export"], {**cls.gently_env, "GENTLY_TOKEN": INGEST})
 
         now = datetime.now(timezone.utc)
@@ -235,15 +316,17 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
             (day / "rollout-invented-inv-codex-9.jsonl").write_text(
                 rollout("inv-codex-9", EXCLUDED, [("q9", second)], now))
         cls.claude_dir = claude
+        cls.gemini_dir = gemini
         cls.until = datetime.now(timezone.utc) + timedelta(minutes=5)
         cls.db = next(path for path in (cls.root / "d1").rglob("*.sqlite")
                       if "D1DatabaseObject" in str(path) and path.name != "metadata.sqlite")
 
-    def script(self, *args, codex="codex-complete", query=False, exclude=("excluded-project",), claude=None):
+    def script(self, *args, codex="codex-complete", query=False, exclude=("excluded-project",), claude=None, gemini=None):
         source = ["--query", "--gently", str(BINARY)] if query else [str(self.db)]
         command = [sys.executable, str(SCRIPT), *source, "--since", stamp(self.since), "--until", stamp(self.until),
                    *[arg for value in exclude for arg in ("--exclude-cwd", value)],
-                   "--codex-home", str(self.root / codex), "--claude-dir", str(claude or self.claude_dir), *args]
+                   "--codex-home", str(self.root / codex), "--claude-dir", str(claude or self.claude_dir),
+                   "--gemini-dir", str(gemini or self.gemini_dir), *args]
         env = {**self.gently_env, "GENTLY_TOKEN": READ}
         return subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
 
@@ -256,8 +339,9 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
         code, report = self.report()
         self.assertEqual((code, report["verdict"]), (0, "PASS"), report)
         self.assertEqual(report["exclude_cwd"], ["excluded-project"])
-        self.assertEqual(report["excluded_sessions"], 1)
-        codex, claude = report["harnesses"]["codex"], report["harnesses"]["claude-code"]
+        self.assertEqual(report["excluded_sessions"], 2)
+        codex, claude, ag = (report["harnesses"]["codex"], report["harnesses"]["claude-code"],
+                             report["harnesses"]["antigravity"])
         self.assertEqual(codex["responses"], {"truth": 2, "matched": 2, "missing": 0, "extra": 0,
                                               "extra_by_kind": {}, "truth_without_response_id": 0,
                                               "backfilled": 0})
@@ -276,6 +360,14 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
         self.assertEqual((claude["agents"]["subagent_responses"], claude["agents"]["attributed"],
                           claude["agents"]["main_responses_with_agent_id"]), (1, 1, 0))
         self.assertEqual(claude["sessions"], {"total": 2, "with_differences": {}})
+        self.assertEqual(ag["verdict"], "PASS", ag)
+        self.assertEqual((ag["responses"]["truth"], ag["responses"]["matched"]), (3, 3))
+        self.assertEqual({name: row["truth"] for name, row in ag["tokens"].items()},
+                         {"input": 1_800, "cache_read": 1_300, "output": 350})
+        self.assertEqual(ag["turn_id"]["share"], 1.0)
+        self.assertEqual((ag["agents"]["subagent_responses"], ag["agents"]["attributed"],
+                          ag["agents"]["main_responses_with_agent_id"]), (1, 1, 0))
+        self.assertEqual(ag["sessions"], {"total": 1, "with_differences": {}})
         if zstd:
             self.assertEqual(report["files"]["codex:read"], 1)
             self.assertEqual(report["files"]["codex:excluded"], 1)
@@ -288,6 +380,8 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
         self.assertEqual(report["harnesses"]["codex"]["responses"]["truth"], 3)
         self.assertEqual(report["harnesses"]["claude-code"]["responses"]["truth"], 5)
         self.assertEqual(report["harnesses"]["claude-code"]["sessions"]["total"], 3)
+        self.assertEqual(report["harnesses"]["antigravity"]["responses"]["truth"], 4)
+        self.assertEqual(report["harnesses"]["antigravity"]["sessions"]["total"], 2)
         self.assertNotIn("codex:excluded", report["files"])
 
     def test_every_value_excludes_case_insensitively_and_is_never_opened(self):
@@ -310,8 +404,8 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
         self.assertIn(done.returncode, (0, 1), done.stderr)
         report = json.loads(done.stdout)
         self.assertEqual(report["exclude_cwd"], ["excluded-project", "locked-client"])
-        # The excluded Codex rollout is dropped by its cwd; the locked folder was skipped unopened.
-        self.assertEqual(report["excluded_sessions"], 1)
+        # The excluded Codex rollout and Antigravity session are dropped by cwd; the locked folder was skipped unopened.
+        self.assertEqual(report["excluded_sessions"], 2)
         self.assertEqual(report["harnesses"]["codex"]["verdict"], "PASS")
 
     def test_a_missing_response_fails(self):
@@ -337,6 +431,7 @@ class UsageCompletenessEndToEnd(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("codex: FAIL", done.stdout)
         self.assertIn("claude-code: PASS", done.stdout)
+        self.assertIn("antigravity: PASS", done.stdout)
         self.assertIn("Verdict: FAIL", done.stdout)
         self.assertNotIn(CONTENT, done.stdout + done.stderr)
         self.assertNotIn("invented/beta", done.stdout + done.stderr)

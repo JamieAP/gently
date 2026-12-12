@@ -210,6 +210,23 @@ fn insert_shard_with_spans(
 }
 
 fn prune_zombie_shards(conn: &rusqlite::Connection, tenant_id: &str) -> Result<()> {
+    // Reconcile `span_count` for any shard that lost spans when a newer shard
+    // claimed them via `ON CONFLICT(tenant_id, model_id, dim, span_id) DO UPDATE`.
+    conn.execute(
+        "UPDATE semantic_shards
+         SET span_count = (
+               SELECT COUNT(*) FROM semantic_shard_spans s
+               WHERE s.tenant_id = semantic_shards.tenant_id
+                 AND s.shard_id = semantic_shards.shard_id
+             )
+         WHERE tenant_id = ?1
+           AND span_count != (
+               SELECT COUNT(*) FROM semantic_shard_spans s
+               WHERE s.tenant_id = semantic_shards.tenant_id
+                 AND s.shard_id = semantic_shards.shard_id
+             )",
+        params![tenant_id],
+    )?;
     conn.execute(
         "DELETE FROM semantic_shards
          WHERE tenant_id = ?1
@@ -1273,5 +1290,28 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn reassigned_spans_reconcile_source_shard_span_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+
+        let (shard_a, spans_a) =
+            sample_shard("t1", "shard-a", "embed-a", 4, 10, 20, &["sp-1", "sp-2"]);
+        store.semantic_shard_put(&shard_a, &spans_a).unwrap();
+
+        // A newer shard reclaims sp-1; shard-a still owns sp-2, so its
+        // `span_count` must drop from 2 to 1 instead of drifting.
+        let (shard_b, spans_b) = sample_shard("t1", "shard-b", "embed-a", 4, 10, 10, &["sp-1"]);
+        store.semantic_shard_put(&shard_b, &spans_b).unwrap();
+
+        let shards = store
+            .semantic_shards_list("t1", "embed-a", 4, None, None, 10)
+            .unwrap();
+        let a = shards.iter().find(|s| s.shard_id == "shard-a").unwrap();
+        let b = shards.iter().find(|s| s.shard_id == "shard-b").unwrap();
+        assert_eq!(a.span_count, 1);
+        assert_eq!(b.span_count, 1);
     }
 }

@@ -3,6 +3,7 @@
 //! Cloudflare collector, and query them from the CLI or over MCP.
 
 mod antigravity_transcript;
+mod antigravity_usage;
 mod cmd_backfill;
 #[cfg(unix)]
 mod cmd_enrollment;
@@ -431,7 +432,7 @@ enum Command {
         /// Latest call, as a decimal Unix timestamp in nanoseconds.
         #[arg(long)]
         until: Option<String>,
-        /// Only calls from this harness: claude-code or codex.
+        /// Only calls from this harness: claude-code, codex, or antigravity.
         #[arg(long)]
         harness: Option<String>,
         /// Only calls of this exact session id.
@@ -546,14 +547,14 @@ enum SemanticCommand {
 #[derive(Subcommand)]
 enum UsageCommand {
     /// Record the token usage the harnesses already wrote to disk: Claude Code
-    /// transcripts and Codex rollouts, read-only. Running it is the consent to
-    /// read them; `capture_usage` is not changed. Only counts, models, ids and
-    /// enumerations are recorded, with the session's cwd. A response captured
-    /// live, before or after, is one response with the live attribution.
-    /// Exits 0 when done, 2 when some files could not be read, 3 when there
-    /// was nothing to record.
+    /// transcripts, Codex rollouts, and Antigravity transcripts, read-only.
+    /// Running it is the consent to read them; `capture_usage` is not changed.
+    /// Only counts, models, ids and enumerations are recorded, with the
+    /// session's cwd. A response captured live, before or after, is one
+    /// response with the live attribution. Exits 0 when done, 2 when some
+    /// files could not be read, 3 when there was nothing to record.
     Backfill {
-        /// Only this harness (default both).
+        /// Only this harness (default all).
         #[arg(long, value_enum)]
         harness: Option<HarnessKind>,
         /// Leave out every directory, file and session whose path or cwd
@@ -580,6 +581,9 @@ enum UsageCommand {
         /// Codex home (default $CODEX_HOME or ~/.codex).
         #[arg(long, value_name = "DIR")]
         codex_home: Option<std::path::PathBuf>,
+        /// Antigravity root or surface directory (default ~/.gemini).
+        #[arg(long, value_name = "DIR")]
+        gemini_dir: Option<std::path::PathBuf>,
     },
 }
 
@@ -952,6 +956,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                     json,
                     claude_dir,
                     codex_home,
+                    gemini_dir,
                 }),
             ..
         } => {
@@ -959,6 +964,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 harness,
                 claude_dir,
                 codex_home,
+                gemini_dir,
                 exclude: exclude_cwd
                     .iter()
                     .map(|value| value.to_lowercase())

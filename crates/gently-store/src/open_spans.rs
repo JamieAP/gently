@@ -68,6 +68,29 @@ impl Store {
         Ok(())
     }
 
+    /// Remove and return every open `turn:*` span in `session_id` (for closing
+    /// inferred subagent turns when the subagent stops).
+    pub fn take_open_turns(&self, session_id: &str) -> Result<Vec<OpenSpan>> {
+        let mut statement = self.conn.prepare(
+            "SELECT session_id, logical_key, span_id, parent_span_id, name,
+                    kind, start_unix_nano, attrs_json
+             FROM open_spans
+             WHERE session_id = ?1 AND substr(logical_key, 1, 5) = 'turn:'
+             ORDER BY start_unix_nano, logical_key",
+        )?;
+        let rows: Vec<OpenSpan> = statement
+            .query_map([session_id], open_span_from_row)?
+            .collect::<std::result::Result<_, _>>()?;
+        if !rows.is_empty() {
+            self.conn.execute(
+                "DELETE FROM open_spans
+                 WHERE session_id = ?1 AND substr(logical_key, 1, 5) = 'turn:'",
+                [session_id],
+            )?;
+        }
+        Ok(rows)
+    }
+
     /// Inspect an open span without consuming its lifecycle state.
     pub fn peek_open(&self, session_id: &str, logical_key: &str) -> Result<Option<OpenSpan>> {
         let row = self
