@@ -72,13 +72,13 @@ pub fn run_claude(resolve_raw_values: bool) -> Result<()> {
 
     eprintln!("gently: installed {added_hooks} hook event(s) into ~/.claude/settings.json");
     eprintln!("gently: registered MCP server 'gently' in ~/.claude.json");
-    eprintln!("{}", usage.message());
+    eprintln!("{}", usage.message("Claude"));
     eprintln!("gently: config at {}", cfg_path.display());
     eprintln!("gently: set collector_url there or GENTLY_COLLECTOR_URL, and inherit GENTLY_TOKEN from your secret launcher, then restart your session");
     Ok(())
 }
 
-/// What init did about reading Claude transcripts for token usage.
+/// What init did about reading harness transcripts for token usage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UsageCapture {
     /// The key was absent: init turned it on.
@@ -88,16 +88,22 @@ enum UsageCapture {
 }
 
 impl UsageCapture {
-    fn message(self) -> &'static str {
+    fn message(self, harness: &str) -> String {
         match self {
-            Self::Enabled => "gently: enabled Claude transcript usage capture (capture_usage = true in config.toml; token counts, model and ids only); set it to false to turn it off",
-            Self::Kept(true) => "gently: Claude transcript usage capture is on (capture_usage = true)",
-            Self::Kept(false) => "gently: Claude transcript usage capture stays off (capture_usage = false); set it to true to record token usage",
+            Self::Enabled => format!(
+                "gently: enabled {harness} transcript usage capture (capture_usage = true in config.toml; token counts, model and ids only); set it to false to turn it off"
+            ),
+            Self::Kept(true) => {
+                format!("gently: {harness} transcript usage capture is on (capture_usage = true)")
+            }
+            Self::Kept(false) => format!(
+                "gently: {harness} transcript usage capture stays off (capture_usage = false); set it to true to record token usage"
+            ),
         }
     }
 }
 
-/// Init is the owner's consent to read Claude transcripts for usage: an
+/// Init is the owner's consent to read Claude/Antigravity transcripts for usage: an
 /// absent key becomes `capture_usage = true`; an explicit value is kept.
 fn stage_usage_capture(path: &Path) -> Result<(Option<DocumentMut>, UsageCapture)> {
     harden_existing_file(path)?;
@@ -589,7 +595,7 @@ fn scaffold_config(cfg: &Config) -> Result<()> {
         # tenant_id = \"personal\"      # must match the collector principal\n\
         # device_id = \"local\"         # distinct capture host within the tenant\n\
         # capture_raw_values = false  # retain encrypted raw values using public reader policy\n\
-        # capture_usage = false       # read Claude transcripts for token usage; init --claude sets true\n\
+        # capture_usage = false       # read Claude/Antigravity transcripts for token usage; init sets true\n\
         # sync_raw_values = false     # upload opaque ciphertext to the collector\n\
         # resolve_raw_values = false  # decrypt for CLI/MCP on an enrolled reader\n\
         # raw_manifest = \"/path/to/signed-manifest.json\"\n\
@@ -1249,18 +1255,21 @@ pub fn run_antigravity(resolve_raw_values: bool) -> Result<()> {
     scaffold_config(&cfg)?;
     let hooks_path = home.join(".gemini").join("config").join("hooks.json");
     let mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
-    // Stage and validate both files before publishing either edit.
+    let cfg_path = cfg.state_dir.join("config.toml");
+    // Stage and validate all three files before publishing any edit.
     let (hooks_config, added_hooks) = stage_antigravity_hooks(&hooks_path, &exe)?;
     let mcp_config = stage_antigravity_mcp(&mcp_path, &exe, resolve_raw_values)?;
+    let (usage_doc, usage) = stage_usage_capture(&cfg_path)?;
     write_json(&hooks_path, &hooks_config)?;
     write_json(&mcp_path, &mcp_config)?;
+    if let Some(doc) = usage_doc {
+        write_toml_doc(&cfg_path, &doc)?;
+    }
 
     eprintln!("gently: installed {added_hooks} Antigravity hook event(s) into ~/.gemini/config/hooks.json");
     eprintln!("gently: registered MCP server 'gently' in ~/.gemini/config/mcp_config.json");
-    eprintln!(
-        "gently: config at {}",
-        cfg.state_dir.join("config.toml").display()
-    );
+    eprintln!("{}", usage.message("Antigravity"));
+    eprintln!("gently: config at {}", cfg_path.display());
     eprintln!("gently: set collector_url there or GENTLY_COLLECTOR_URL, and inherit GENTLY_TOKEN from your secret launcher, then restart Antigravity");
     Ok(())
 }

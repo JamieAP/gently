@@ -148,8 +148,10 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
     }
     // Usage read from transcripts is queued in rows of its own; the cursors
     // advance only if all of them commit.
-    let usage = match cfg.capture_usage && harness == HarnessKind::Claude {
-        true => read_usage(&store, &value, &parsed),
+    let usage = match cfg.capture_usage
+        && matches!(harness, HarnessKind::Claude | HarnessKind::Antigravity)
+    {
+        true => read_usage(&store, harness, &value, &parsed),
         false => UsageRead::default(),
     };
     // `tmux_pane` is filled from `$TMUX_PANE` inside `Resource::new`; the
@@ -162,10 +164,10 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
     // sees its open record before SubagentStop closes it, and a failure here
     // only leaves the cursor where it was, to be read again by a later event.
     // The event's own transaction never contains usage.
-    if !usage.cursors.is_empty()
+    if (!usage.cursors.is_empty() || !usage.stale_cursors.is_empty())
         && store
             .transaction::<_, anyhow::Error>(|store| {
-                enqueue_usage(store, &cfg, &parsed, &resource, &usage)
+                enqueue_usage(store, &cfg, adapter.name(), &parsed, &resource, &usage)
             })
             .is_err()
     {
@@ -241,15 +243,95 @@ fn process(harness: HarnessKind, strict_capture: bool) -> anyhow::Result<Option<
     Ok(receipt)
 }
 
-/// Transcripts an event makes worth reading. Turn and session ends read the
-/// main transcript (flushed before `Stop`) and catch up every subagent
-/// transcript the session already reads, since a subagent's last lines can
-/// land after its own stop. A subagent stop reads its own.
+/// Transcripts an event makes worth reading.
+///
+/// For Claude Code, turn and session ends read the main transcript (flushed
+/// before `Stop`) and catch up every subagent transcript the session already
+/// reads, since a subagent's last lines can land after its own stop; a
+/// subagent stop reads its own.
+///
+/// For Antigravity, `PostInvocation` and `Stop` read the executing
+/// conversation's `transcriptPath` (root or subagent), and root `Stop` also
+/// catches up any subagent transcripts already being tracked for the session.
+struct UsageSource {
+    cursor: TranscriptCursor,
+    parent: RequestParent,
+    /// True when this cursor came from `store.agent_transcripts` (a previously
+    /// tracked subagent caught up on root stop/end) so a deleted file prunes
+    /// its stale cursor instead of retrying forever.
+    tracked_catchup: bool,
+}
+
+const MAX_DISCOVERED_CLAUDE_SUBAGENTS: usize = 256;
+const MAX_DISCOVERED_CLAUDE_WORKFLOWS: usize = 64;
+
+/// Discover untracked Claude subagent transcripts beside `main_transcript`
+/// (`<session>/subagents/agent-<id>.jsonl` and
+/// `<session>/subagents/workflows/<run>/agent-<id>.jsonl`). Claude does not
+/// fire `SubagentStop` for subagents that exit via `SubagentHandback` or
+/// terminate early, so root `Stop`/`StopFailure`/`SessionEnd` catches them up.
+fn discover_claude_subagents(main_transcript: &str) -> Vec<(String, String)> {
+    let subagents_dir = std::path::Path::new(main_transcript)
+        .with_extension("")
+        .join("subagents");
+    if !std::fs::symlink_metadata(&subagents_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let collect_dir = |dir: &std::path::Path, out: &mut Vec<(String, String)>| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_DISCOVERED_CLAUDE_SUBAGENTS {
+                break;
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(agent_id) = name
+                .strip_prefix("agent-")
+                .and_then(|rest| rest.strip_suffix(".jsonl"))
+                .filter(|id| crate::cmd_backfill::is_id(id))
+            else {
+                continue;
+            };
+            let path = entry.path();
+            if let Some(path_str) = path.to_str() {
+                out.push((path_str.to_owned(), agent_id.to_owned()));
+            }
+        }
+    };
+    collect_dir(&subagents_dir, &mut found);
+    let workflows_dir = subagents_dir.join("workflows");
+    if found.len() < MAX_DISCOVERED_CLAUDE_SUBAGENTS
+        && std::fs::symlink_metadata(&workflows_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
+        if let Ok(runs) = std::fs::read_dir(&workflows_dir) {
+            for run in runs.flatten().take(MAX_DISCOVERED_CLAUDE_WORKFLOWS) {
+                if found.len() >= MAX_DISCOVERED_CLAUDE_SUBAGENTS {
+                    break;
+                }
+                if run.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    collect_dir(&run.path(), &mut found);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 fn usage_sources(
     store: &Store,
+    harness: HarnessKind,
     value: &serde_json::Value,
     parsed: &Parsed,
-) -> anyhow::Result<Vec<(TranscriptCursor, RequestParent)>> {
+) -> anyhow::Result<Vec<UsageSource>> {
     let field = |key: &str| {
         value
             .get(key)
@@ -258,78 +340,214 @@ fn usage_sources(
             .map(str::to_owned)
     };
     let cursor = |path: String, agent_id: Option<String>| -> anyhow::Result<TranscriptCursor> {
-        Ok(store.transcript_cursor(&path)?.unwrap_or(TranscriptCursor {
+        let mut known = store.transcript_cursor(&path)?.unwrap_or(TranscriptCursor {
             path,
-            agent_id,
+            agent_id: agent_id.clone(),
             agent_type: None,
             file_id: None,
             offset: 0,
-        }))
+        });
+        if known.agent_id.is_none() && agent_id.is_some() {
+            known.agent_id = agent_id;
+        }
+        Ok(known)
     };
-    let event = value["hook_event_name"].as_str().unwrap_or_default();
+    let event = parsed.event_name.as_str();
     let mut sources = Vec::new();
-    match event {
-        "Stop" | "StopFailure" | "SessionEnd" if parsed.agent_id.is_none() => {
-            if let Some(path) = field("transcript_path") {
-                sources.push((cursor(path, None)?, RequestParent::Context));
-            }
-            for known in store.agent_transcripts(&parsed.session_id)? {
-                let agent = known.agent_id.clone().unwrap_or_default();
-                sources.push((known, RequestParent::Agent(agent)));
-            }
-        }
-        "SubagentStop" => {
-            let agent = value
-                .get("agent_id")
-                .and_then(serde_json::Value::as_str)
-                .filter(|id| !id.is_empty());
-            if let (Some(path), Some(agent)) = (field("agent_transcript_path"), agent) {
-                let mut known = cursor(path, Some(agent.to_owned()))?;
-                if let Some(kind) = value
-                    .get("agent_type")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|kind| !kind.is_empty())
-                {
-                    known.agent_type = Some(kind.to_owned());
+    match harness {
+        HarnessKind::Claude => match event {
+            "Stop" | "StopFailure" | "SessionEnd" if parsed.agent_id.is_none() => {
+                let mut seen = std::collections::HashSet::new();
+                let main_path = field("transcript_path");
+                if let Some(path) = main_path.clone() {
+                    seen.insert(path.clone());
+                    sources.push(UsageSource {
+                        cursor: cursor(path, None)?,
+                        parent: RequestParent::Context,
+                        tracked_catchup: false,
+                    });
                 }
-                sources.push((known, RequestParent::Agent(agent.to_owned())));
+                for known in store.agent_transcripts(&parsed.session_id)? {
+                    let agent = known.agent_id.clone().unwrap_or_default();
+                    seen.insert(known.path.clone());
+                    sources.push(UsageSource {
+                        cursor: known,
+                        parent: RequestParent::Agent(agent),
+                        tracked_catchup: true,
+                    });
+                }
+                if let Some(main_path) = main_path.as_deref() {
+                    for (path, agent) in discover_claude_subagents(main_path) {
+                        if !seen.insert(path.clone()) {
+                            continue;
+                        }
+                        let mut known = cursor(path, Some(agent.clone()))?;
+                        if known.agent_type.is_none() {
+                            known.agent_type =
+                                crate::cmd_backfill::agent_type(std::path::Path::new(&known.path));
+                        }
+                        sources.push(UsageSource {
+                            cursor: known,
+                            parent: RequestParent::Agent(agent),
+                            tracked_catchup: false,
+                        });
+                    }
+                }
             }
-        }
-        _ => {}
+            "SubagentStop" => {
+                let agent = value
+                    .get("agent_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty());
+                if let (Some(path), Some(agent)) = (field("agent_transcript_path"), agent) {
+                    let mut known = cursor(path, Some(agent.to_owned()))?;
+                    if let Some(kind) = value
+                        .get("agent_type")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|kind| !kind.is_empty())
+                    {
+                        known.agent_type = Some(kind.to_owned());
+                    }
+                    sources.push(UsageSource {
+                        cursor: known,
+                        parent: RequestParent::Agent(agent.to_owned()),
+                        tracked_catchup: false,
+                    });
+                }
+            }
+            _ => {}
+        },
+        HarnessKind::Antigravity => match event {
+            "PostInvocation" | "Stop" => {
+                if let Some(agent_id) = parsed.agent_id.as_deref().filter(|id| !id.is_empty()) {
+                    if let Some(path) = field("transcriptPath") {
+                        let mut known = cursor(path, Some(agent_id.to_owned()))?;
+                        if let Some(kind) = value
+                            .get("agentType")
+                            .or_else(|| value.get("agentName"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|kind| {
+                                (1..=64).contains(&kind.len())
+                                    && kind
+                                        .bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+                            })
+                        {
+                            known.agent_type = Some(kind.to_owned());
+                        }
+                        sources.push(UsageSource {
+                            cursor: known,
+                            parent: RequestParent::Agent(agent_id.to_owned()),
+                            tracked_catchup: false,
+                        });
+                    }
+                } else {
+                    if let Some(path) = field("transcriptPath") {
+                        sources.push(UsageSource {
+                            cursor: cursor(path, None)?,
+                            parent: RequestParent::Context,
+                            tracked_catchup: false,
+                        });
+                    }
+                    if event == "Stop" {
+                        for known in store.agent_transcripts(&parsed.session_id)? {
+                            let agent = known.agent_id.clone().unwrap_or_default();
+                            sources.push(UsageSource {
+                                cursor: known,
+                                parent: RequestParent::Agent(agent),
+                                tracked_catchup: true,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        HarnessKind::Codex => {}
     }
     Ok(sources)
 }
 
-/// Usage read for one event: the cursors to store once its rows commit, and
-/// one group of responses per session that reported them.
+/// Usage read for one event: the cursors to store once its rows commit, stale
+/// cursors whose files vanished from disk to prune, and one group of responses
+/// per session that reported them.
 #[derive(Default)]
 struct UsageRead {
     cursors: Vec<TranscriptCursor>,
+    stale_cursors: Vec<String>,
     groups: Vec<Parsed>,
 }
 
 /// Read usage from every source, skipping (and logging) any transcript that
 /// cannot be read: a missing usage record must never cost the event itself.
-fn read_usage(store: &Store, value: &serde_json::Value, parsed: &Parsed) -> UsageRead {
-    let sources = match usage_sources(store, value, parsed) {
+fn read_usage(
+    store: &Store,
+    harness: HarnessKind,
+    value: &serde_json::Value,
+    parsed: &Parsed,
+) -> UsageRead {
+    let sources = match usage_sources(store, harness, value, parsed) {
         Ok(sources) => sources,
-        Err(_) => {
+        Err(_err) => {
             tracing::warn!("transcript cursors unavailable; usage not read for this event");
             return UsageRead::default();
         }
     };
     let mut read = UsageRead::default();
-    for (cursor, parent) in sources {
-        let batch = match crate::transcript_usage::read(
-            std::path::Path::new(&cursor.path),
-            cursor.offset,
-            cursor.file_id.as_deref(),
-            crate::transcript_usage::LIMITS,
-            &parent,
-        ) {
+    let fallback_model = value.get("modelName").and_then(serde_json::Value::as_str);
+    let second_precision = harness == HarnessKind::Antigravity;
+    for UsageSource {
+        cursor,
+        parent,
+        tracked_catchup,
+    } in sources
+    {
+        let batch = match harness {
+            HarnessKind::Claude => crate::transcript_usage::read(
+                std::path::Path::new(&cursor.path),
+                cursor.offset,
+                cursor.file_id.as_deref(),
+                crate::transcript_usage::LIMITS,
+                &parent,
+            ),
+            HarnessKind::Antigravity => {
+                let conv_id = match &parent {
+                    RequestParent::Agent(id) if !id.is_empty() => id.as_str(),
+                    _ => parsed.session_id.as_str(),
+                };
+                // Only apply the hook's `modelName` fallback to the executing
+                // conversation itself — never when root `Stop` catches up a
+                // child subagent transcript that may run a different model.
+                let is_executing = match (&parsed.agent_id, &parent) {
+                    (None, RequestParent::Context) => true,
+                    (Some(exec), RequestParent::Agent(id)) => exec == id,
+                    _ => false,
+                };
+                crate::antigravity_usage::read(
+                    std::path::Path::new(&cursor.path),
+                    cursor.offset,
+                    cursor.file_id.as_deref(),
+                    crate::transcript_usage::LIMITS,
+                    conv_id,
+                    &parent,
+                    is_executing.then_some(fallback_model).flatten(),
+                )
+            }
+            HarnessKind::Codex => continue,
+        };
+        let batch = match batch {
             Ok(batch) => batch,
-            Err(_) => {
-                tracing::warn!("a transcript could not be read for usage records");
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if tracked_catchup {
+                    read.stale_cursors.push(cursor.path);
+                    tracing::debug!("pruning stale cursor for removed subagent transcript");
+                } else {
+                    tracing::debug!("transcript not yet present on disk for usage read");
+                }
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(kind = ?err.kind(), "a transcript could not be read for usage records");
                 continue;
             }
         };
@@ -339,6 +557,7 @@ fn read_usage(store: &Store, value: &serde_json::Value, parsed: &Parsed) -> Usag
             parsed,
             cursor.agent_type.as_deref(),
             batch.responses,
+            second_precision,
         );
         read.cursors.push(TranscriptCursor {
             offset: batch.next_offset,
@@ -356,9 +575,16 @@ fn group_responses(
     parsed: &Parsed,
     agent_type: Option<&str>,
     responses: Vec<crate::transcript_usage::Response>,
+    second_precision: bool,
 ) {
     for response in responses {
-        let Credited { owner, op, .. } = credit(store, &parsed.session_id, agent_type, response);
+        let Credited { owner, op, .. } = credit_with_precision(
+            store,
+            &parsed.session_id,
+            agent_type,
+            response,
+            second_precision,
+        );
         match groups.iter_mut().find(|group| group.session_id == owner) {
             Some(group) => group.ops.push(op),
             None => groups.push(Parsed {
@@ -392,23 +618,65 @@ pub(crate) fn credit(
     store: &Store,
     reader: &str,
     agent_type: Option<&str>,
+    response: crate::transcript_usage::Response,
+) -> Credited {
+    credit_with_precision(store, reader, agent_type, response, false)
+}
+
+pub(crate) fn credit_with_precision(
+    store: &Store,
+    reader: &str,
+    agent_type: Option<&str>,
     mut response: crate::transcript_usage::Response,
+    second_precision: bool,
 ) -> Credited {
     let owner = response
         .session_id
         .clone()
         .unwrap_or_else(|| reader.to_owned());
-    let at = match &response.op {
-        SpanOp::ModelRequest { at_unix_nano, .. } => *at_unix_nano,
-        _ => None,
+    let (at, agent_id) = match &response.op {
+        SpanOp::ModelRequest {
+            at_unix_nano,
+            parent,
+            ..
+        } => {
+            let agent = match parent {
+                RequestParent::Agent(id) if !id.is_empty() => Some(id.clone()),
+                _ => None,
+            };
+            (*at_unix_nano, agent)
+        }
+        _ => (None, None),
     };
     let copied = owner != reader;
     match (copied, at) {
-        (false, Some(at)) => match store.turn_at(reader, at) {
-            Ok(Some(turn)) => crate::transcript_usage::stamp_turn(&mut response, &turn),
-            Ok(None) => {}
-            Err(_) => tracing::warn!("turn boundaries unavailable; usage left without a turn"),
-        },
+        (false, Some(at)) => {
+            // Antigravity transcript timestamps have 1-second resolution
+            // (floored to the second), whereas PreInvocation records turn
+            // starts with nanosecond precision. Look up using the end of that
+            // second so a call starting later in the same second matches its
+            // own turn.
+            let lookup_at = if second_precision && at % 1_000_000_000 == 0 {
+                at.saturating_add(999_999_999)
+            } else {
+                at
+            };
+            let turn = agent_id
+                .as_deref()
+                .and_then(|id| {
+                    let scope = format!("{}:{reader}:agent:{}:{id}", reader.len(), id.len());
+                    store.turn_at(&scope, lookup_at).ok().flatten()
+                })
+                .map_or_else(
+                    || store.turn_at(reader, lookup_at),
+                    |turn| Ok(Some(turn)),
+                );
+            match turn {
+                Ok(Some(turn)) => crate::transcript_usage::stamp_turn(&mut response, &turn),
+                Ok(None) => {}
+                Err(_err) => tracing::warn!("turn boundaries unavailable; usage left without a turn"),
+            }
+        }
         (false, None) => {}
         // The collector records a copy only when nothing is stored for
         // that response, so it never displaces the original's turn,
@@ -585,6 +853,7 @@ fn resolved_turn_id(parsed: &Parsed, spans: &[Span]) -> Option<String> {
 fn enqueue_usage(
     store: &Store,
     cfg: &Config,
+    harness_name: &str,
     parsed: &Parsed,
     resource: &Resource,
     usage: &UsageRead,
@@ -594,11 +863,14 @@ fn enqueue_usage(
         let spans = apply(store, group, now)?;
         let resource = match group.session_id == parsed.session_id {
             true => resource.clone(),
-            false => Resource::new(&group.session_id, "claude-code", &group.cwd),
+            false => Resource::new(&group.session_id, harness_name, &group.cwd),
         };
         for row in rows(vec![spans], |spans| envelope(cfg, &resource, spans))? {
             store.outbox_enqueue(&row)?;
         }
+    }
+    for path in &usage.stale_cursors {
+        store.delete_transcript_cursor(path)?;
     }
     advance_cursors(store, &parsed.session_id, &usage.cursors)
 }

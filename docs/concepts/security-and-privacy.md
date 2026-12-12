@@ -16,10 +16,15 @@ activity patterns, so choose where that metadata may be sent.
 
 Token usage comes from the Codex `PostModelRequest` hook (Codex hands the
 counts to the hook; no file is read) and, only when `capture_usage = true`,
-from Claude transcripts. By default Gently does not read transcripts: `gently
-init --claude` writes `capture_usage = true` (and Antigravity `PreInvocation`/`Stop` only read bounded `transcriptPath` tail records when `capture_raw_values = true` for opt-in encrypted capture), and an explicit `false` keeps transcript reads off. When on for Claude usage, the hook reads new transcript lines in memory and
-keeps only an allowlist of counts, the model, the stop reason and
-message/request ids; usage-only reads never store, seal or export transcript content.
+from Claude Code and Antigravity transcripts. By default Gently does not read
+transcripts: `gently init --claude` and `gently init --antigravity` write
+`capture_usage = true` (and Antigravity `PreInvocation`/`Stop` only read
+bounded `transcriptPath` tail records for prompt/assistant text when
+`capture_raw_values = true` for opt-in encrypted capture), and an explicit
+`false` keeps transcript usage reads off. When on for usage, the hook reads new
+transcript lines in memory and keeps only an allowlist of counts, the model,
+the stop reason/status and message/response/request ids; usage-only reads never
+store, seal or export transcript content.
 
 Public content hashes are not emitted, even when capture is disabled. Random
 raw references do not reveal whether two captured values are equal. Byte
@@ -28,10 +33,12 @@ remain visible. Encryption does not make that metadata anonymous.
 
 ## Backfilling past usage
 
-`gently usage backfill` reads Claude transcripts and Codex rollouts that
-already exist. Running it is the consent: it neither reads nor changes
-`capture_usage`, and it needs no other setting. It opens those files read-only
-and never writes under the harness directories.
+`gently usage backfill` reads Claude transcripts, Codex rollouts, and
+Antigravity transcripts (plus Antigravity's read-only `conversation_summaries.db`
+for parent-conversation lineage and workspace `cwd`) that already exist. Running
+it is the consent: it neither reads nor changes `capture_usage`, and it needs no
+other setting. It opens those files read-only and never writes under the harness
+directories.
 
 It keeps what live capture keeps: counts, the model, identifiers and
 enumerations, with the working directory spans already carry and, for Claude,

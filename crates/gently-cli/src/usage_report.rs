@@ -189,16 +189,17 @@ pub enum Coverage {
 
 pub const NEVER_RECORDED: &str = "No token usage has been recorded for this tenant. Usage \
     capture needs this release on the capturing machine with capture_usage enabled (Claude \
-    Code), Codex 0.172.0 or later re-initialised with `gently init --codex`, and a collector \
-    started from this release. Sessions before that have no usage.";
+    Code / Antigravity), Codex 0.172.0 or later re-initialised with `gently init --codex`, and a \
+    collector started from this release. Sessions before that have no usage.";
 pub const NO_MATCH: &str = "No model requests match these filters.";
 
-/// Said wherever usage is shown while this device does not read Claude
-/// transcripts, so missing Claude usage is never mistaken for none spent.
-pub const CAPTURE_OFF: &str = "Claude Code usage capture is off on this device \
-    (capture_usage is unset or false), so Claude sessions captured here record no token \
-    usage. Turn it on with `capture_usage = true` in config.toml or `gently init --claude` \
-    (GENTLY_CAPTURE_USAGE=1 for one process). Codex usage does not depend on it.";
+/// Said wherever usage is shown while this device does not read Claude or
+/// Antigravity transcripts, so missing usage is never mistaken for none spent.
+pub const CAPTURE_OFF: &str = "Transcript usage capture (Claude Code / Antigravity) is off on \
+    this device (capture_usage is unset or false), so Claude and Antigravity sessions captured \
+    here record no token usage. Turn it on with `capture_usage = true` in config.toml or \
+    `gently init --claude` / `gently init --antigravity` (GENTLY_CAPTURE_USAGE=1 for one \
+    process). Codex usage does not depend on it.";
 
 /// Add the capture-off hint to a JSON report when this device reads no
 /// Claude transcripts.

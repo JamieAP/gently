@@ -124,7 +124,7 @@ pub fn run(json: bool, check: bool) -> Result<()> {
     t.add_row(vec![
         Cell::new("usage_capture"),
         Cell::new(match cfg.capture_usage {
-            true => "on (Claude transcripts are read for token usage)".to_string(),
+            true => "on (Claude and Antigravity transcripts are read for token usage)".to_string(),
             false => format!("off \u{2014} {}", crate::usage_report::CAPTURE_OFF),
         }),
     ]);
