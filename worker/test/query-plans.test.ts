@@ -129,20 +129,24 @@ describe("query plan fuzz audit across all endpoints", () => {
     }
   });
 
-  it("seeks selective indexes in op=traces without full-tenant scans", async () => {
-    const cases: Array<[string, Parameters<typeof traces>[2], RegExp]> = [
-      ["session_id", { session_id: SESSION_ID }, /idx_spans_session_start(?:_key)? \(tenant_id=\? AND session_id=\?\)/],
-      ["session_id+harness+since", { session_id: SESSION_ID, harness: "codex", since: SINCE }, /idx_spans_session_start_key \(tenant_id=\? AND session_id=\?/],
-      ["harness", { harness: "codex" }, /idx_spans_harness_start(?:_key)? \(tenant_id=\? AND harness=\?\)/],
-      ["since", { since: SINCE }, /idx_spans_start_key \(tenant_id=\? AND <expr>>\?\)/],
-      ["has_errors=true", { has_errors: "true" }, /idx_spans_status_start(?:_key)? \(tenant_id=\? AND status=\?\)/],
+  it("reads compact trace_summaries in op=traces without scanning spans", async () => {
+    const cases: Array<[string, Parameters<typeof traces>[2], RegExp, boolean]> = [
+      ["default", {}, /SEARCH t USING INDEX idx_trace_summaries_start \(tenant_id=\?\)/, false],
+      ["last_activity", { order: "last_activity_desc" }, /SEARCH t USING INDEX idx_trace_summaries_last_activity \(tenant_id=\?\)/, false],
+      ["session_id", { session_id: SESSION_ID }, /idx_trace_summaries_session \(tenant_id=\? AND session_id=\?\)/, false],
+      ["session_id+harness+since", { session_id: SESSION_ID, harness: "codex", since: SINCE }, /idx_trace_summaries_session \(tenant_id=\? AND session_id=\?\)/, false],
+      ["harness", { harness: "codex" }, /idx_trace_summaries_harness \(tenant_id=\? AND harness=\?\)/, false],
+      ["since", { since: SINCE }, /idx_trace_summaries_(?:max_start|start) \(tenant_id=\?/, false],
+      ["has_errors=true", { has_errors: "true" }, /idx_trace_summaries_start \(tenant_id=\?\)/, false],
+      ["since+until", { since: SINCE, until: UNTIL }, /idx_spans_trace_start_key \(tenant_id=\? AND trace_id=\?/, true],
     ];
-    for (const [label, params, expectedIndex] of cases) {
+    for (const [label, params, expectedIndex, mayTouchSpans] of cases) {
       const details = await explainAll((e) => traces(e, TENANT, params));
       const joined = details.join("\n");
       expect(joined, `traces:${label}:\n${joined}`).toMatch(expectedIndex);
-      expect(joined, `traces:${label} must join grouped via trace_id:\n${joined}`).toContain("tenant_id=? AND trace_id=?");
-      expect(joined, `traces:${label} must not scan all tenant spans:\n${joined}`).not.toMatch(/SEARCH (spans|s) USING INDEX [^\n]*\(tenant_id=\?\)/);
+      if (!mayTouchSpans) {
+        expect(joined, `traces:${label} must not touch spans:\n${joined}`).not.toMatch(/\bspans\b/);
+      }
     }
   });
 
@@ -174,7 +178,11 @@ describe("query plan fuzz audit across all endpoints", () => {
     }
   });
 
-  it("seeks trace_id / turn_id indexes in op=stats instead of scanning all tool spans", async () => {
+  it("serves global op=stats from tool_stats_summary and seeks trace_id/turn_id when scoped", async () => {
+    const globalPlan = (await explainAll((e) => stats(e, TENANT, {}))).join("\n");
+    expect(globalPlan).toContain("idx_tool_stats_summary_count (tenant_id=? AND span_count>?)");
+    expect(globalPlan).not.toMatch(/\bspans\b/);
+
     const tracePlan = (await explainAll((e) => stats(e, TENANT, { trace_id: TRACE_ID }))).join("\n");
     expect(tracePlan).toContain("tenant_id=? AND trace_id=?");
     expect(tracePlan).not.toContain("idx_spans_tool_start");
@@ -186,6 +194,52 @@ describe("query plan fuzz audit across all endpoints", () => {
     const bothPlan = (await explainAll((e) => stats(e, TENANT, { trace_id: TRACE_ID, turn_id: TURN_ID }))).join("\n");
     expect(bothPlan).toContain("tenant_id=? AND trace_id=? AND turn_id=?");
     expect(bothPlan).not.toContain("idx_spans_tool_start");
+  });
+
+  it("keeps trace_summaries and tool_stats_summary in parity across INSERT, UPDATE, and DELETE", async () => {
+    const tid = "b2".repeat(16);
+    await env.DB.prepare(
+      `INSERT INTO spans (tenant_id, span_id, source_device_id, trace_id, name, kind, start_unix_nano, end_unix_nano, status, session_id, harness, tool_name, turn_id, attrs_json, resource_json, ingested_unix_nano)
+       VALUES (?, ?, 'mac', ?, 'Bash', 3, '1700000000000000000', '1700000000000000000', 0, 'sess-parity', 'claude-code', 'Bash', 'turn:1', ?, ?, '1700000000000000000')`,
+    ).bind(
+      TENANT, "b200000000000001", tid,
+      JSON.stringify([{ key: "gently.tool_state", value: { stringValue: "open" } }, { key: "gently.model", value: { stringValue: "claude-opus-4-6" } }]),
+      JSON.stringify([{ key: "gently.cwd", value: { stringValue: "/work/parity" } }]),
+    ).run();
+
+    // Open tool has span_count=1, avg_duration_ms=null.
+    let globalStats = await stats(env, TENANT, {});
+    expect(globalStats.find(r => r.tool_name === "Bash")).toEqual({ tool_name: "Bash", span_count: 1, error_count: 0, avg_duration_ms: null });
+
+    // Finalize the tool with duration 250ms and status=2 (error) + second turn span.
+    await env.DB.prepare(
+      `UPDATE spans SET end_unix_nano = '1700000000250000000', status = 2, attrs_json = ? WHERE tenant_id = ? AND span_id = ?`,
+    ).bind(
+      JSON.stringify([{ key: "gently.tool_state", value: { stringValue: "closed" } }, { key: "gently.model", value: { stringValue: "claude-opus-4-6" } }]),
+      TENANT, "b200000000000001",
+    ).run();
+    globalStats = await stats(env, TENANT, {});
+    const bashStat = globalStats.find(r => r.tool_name === "Bash")!;
+    expect(bashStat).toMatchObject({ tool_name: "Bash", span_count: 1, error_count: 1 });
+    expect(bashStat.avg_duration_ms).toBeCloseTo(250, 2);
+
+    let traceRows = await traces(env, TENANT, { session_id: "sess-parity" });
+    expect(traceRows).toHaveLength(1);
+    expect(traceRows[0]).toMatchObject({
+      trace_id: tid,
+      cwd: "/work/parity",
+      models: ["claude-opus-4-6"],
+      span_count: 1,
+      tool_count: 1,
+      error_count: 1,
+      turn_count: 1,
+    });
+    expect(traceRows[0].duration_ms).toBeCloseTo(250, 2);
+
+    // Delete the span -> both projections drop the row cleanly.
+    await env.DB.prepare("DELETE FROM spans WHERE tenant_id = ? AND span_id = ?").bind(TENANT, "b200000000000001").run();
+    expect(await traces(env, TENANT, { session_id: "sess-parity" })).toEqual([]);
+    expect((await stats(env, TENANT, {})).find(r => r.tool_name === "Bash")).toBeUndefined();
   });
 
   it("seeks trace/turn/position indexes in op=trace, op=turns, and raw_values PK in GET /v1/raw-values", async () => {

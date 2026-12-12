@@ -307,7 +307,10 @@ impl Store {
 
     /// Acknowledge only the authenticated tenant's successfully uploaded refs.
     pub fn raw_objects_mark_synced(&self, tenant_id: &str, raw_refs: &[String]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let mut d_pending_n = 0i64;
         let mut d_pending_b = 0i64;
         let mut d_delivered_n = 0i64;
@@ -371,23 +374,25 @@ impl Store {
     /// overflow-page scans on `gently status`. On the first call for a tenant
     /// after upgrading an existing store, computes and caches the summary once.
     pub fn raw_objects_stats(&self, tenant_id: &str) -> Result<RawObjectStats> {
-        // Rejected objects always have `synced = 0` (`raw_objects_mark_synced`
-        // clears `rejected_status`), so scoping to `synced = 0` uses
-        // `raw_objects_pending` and never scans delivered rows.
-        let last_rejection_status: Option<u16> = self
-            .conn
-            .query_row(
-                "SELECT rejected_status FROM raw_objects
-                 WHERE tenant_id = ?1 AND synced = 0 AND rejected_status IS NOT NULL
-                 ORDER BY rejected_unix_nano DESC, raw_ref DESC LIMIT 1",
-                [tenant_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
+        let fetch_last_rejection = || -> Result<Option<u16>> {
+            Ok(self
+                .conn
+                .query_row(
+                    "SELECT rejected_status FROM raw_objects
+                     WHERE tenant_id = ?1 AND synced = 0 AND rejected_status IS NOT NULL
+                     ORDER BY rejected_unix_nano DESC, raw_ref DESC LIMIT 1",
+                    [tenant_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten())
+        };
 
         if let Some(mut stats) = self.read_cached_raw_stats(tenant_id)? {
-            stats.last_rejection_status = last_rejection_status;
+            // Skip scanning pending rows when zero objects are quarantined.
+            if stats.quarantined_objects > 0 {
+                stats.last_rejection_status = fetch_last_rejection()?;
+            }
             return Ok(stats);
         }
 
@@ -405,7 +410,9 @@ impl Store {
             if let Some(tx) = immediate_tx {
                 tx.commit()?;
             }
-            stats.last_rejection_status = last_rejection_status;
+            if stats.quarantined_objects > 0 {
+                stats.last_rejection_status = fetch_last_rejection()?;
+            }
             return Ok(stats);
         }
         let mut stats: RawObjectStats = self.conn.query_row(
@@ -457,7 +464,9 @@ impl Store {
         if let Some(tx) = immediate_tx {
             tx.commit()?;
         }
-        stats.last_rejection_status = last_rejection_status;
+        if stats.quarantined_objects > 0 {
+            stats.last_rejection_status = fetch_last_rejection()?;
+        }
         Ok(stats)
     }
 
