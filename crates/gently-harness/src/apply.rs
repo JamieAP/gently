@@ -54,15 +54,20 @@ pub fn apply(
         let mut op_turn_id = parsed.turn_id.clone();
         match op {
             SpanOp::OpenSession { attrs } => {
+                let parent = parsed.agent_id.as_deref().map(|child_id| {
+                    match attr(attrs, "gently.parent_agent_id")
+                        .filter(|pid| !pid.is_empty() && pid != root && pid != child_id)
+                    {
+                        Some(pid) => SpanId::derive(root, &format!("agent:{pid}")),
+                        None => SpanId::derive(root, "session"),
+                    }
+                });
                 emitted.push(open_provisional(
                     store,
                     root,
                     trace_id,
                     &session_key,
-                    parsed
-                        .agent_id
-                        .as_ref()
-                        .map(|_| SpanId::derive(root, "session")),
+                    parent,
                     &session_key,
                     SpanKind::Internal,
                     now_nanos,
@@ -404,6 +409,12 @@ pub fn apply(
                 attrs,
             } => {
                 let key = format!("agent:{agent_id}");
+                let fallback_parent = || match attr(attrs, "gently.parent_agent_id")
+                    .filter(|pid| !pid.is_empty() && pid != root && pid != agent_id)
+                {
+                    Some(pid) => SpanId::derive(root, &format!("agent:{pid}")),
+                    None => SpanId::derive(root, "session"),
+                };
                 let existing = store.peek_open(root, &key)?;
                 let span = match existing {
                     Some(existing) => {
@@ -419,9 +430,7 @@ pub fn apply(
                             attrs,
                             None,
                         );
-                        span.parent_span_id = span
-                            .parent_span_id
-                            .or_else(|| Some(SpanId::derive(root, "session")));
+                        span.parent_span_id = span.parent_span_id.or_else(|| Some(fallback_parent()));
                         span
                     }
                     None => {
@@ -431,7 +440,7 @@ pub fn apply(
                             .map(|s| s.start_unix_nano)
                             .min()
                             .unwrap_or(now_nanos);
-                        let parent = SpanId::derive(root, "session");
+                        let parent = fallback_parent();
                         let span_id = SpanId::derive(root, &key);
                         store.open_span(&open(
                             &key,
@@ -3100,5 +3109,64 @@ mod tests {
         assert_eq!(ag2.start_unix_nano, 100);
         assert_eq!(ag2.end_unix_nano, 600);
         assert_eq!(ag2.status, Status::Ok);
+    }
+
+    #[test]
+    fn nested_antigravity_subagent_parents_under_its_parent_agent_span() {
+        let (_d, s) = store();
+        let h = Antigravity;
+        apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "root",
+                "rootConversationId": "root"
+            }))
+            .unwrap(),
+            10,
+        )
+        .unwrap();
+        let mid_spans = apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "mid",
+                "rootConversationId": "root",
+                "parentConversationId": "root",
+                "agentName": "teamwork_orchestrator"
+            }))
+            .unwrap(),
+            20,
+        )
+        .unwrap();
+        assert_eq!(
+            mid_spans[0].parent_span_id,
+            Some(SpanId::derive("root", "session"))
+        );
+        assert!(mid_spans[0]
+            .attributes
+            .contains(&("gently.agent_type".into(), "teamwork_orchestrator".into())));
+
+        let leaf_spans = apply(
+            &s,
+            &h.parse(&json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "leaf",
+                "rootConversationId": "root",
+                "parentConversationId": "mid",
+                "agentName": "research"
+            }))
+            .unwrap(),
+            30,
+        )
+        .unwrap();
+        assert_eq!(
+            leaf_spans[0].parent_span_id,
+            Some(SpanId::derive("root", "agent:mid")),
+            "nested subagent must parent under its parent agent span, not session"
+        );
+        assert!(leaf_spans[0]
+            .attributes
+            .contains(&("gently.agent_type".into(), "research".into())));
     }
 }

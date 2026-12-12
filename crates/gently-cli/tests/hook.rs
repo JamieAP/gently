@@ -2712,3 +2712,305 @@ fn claude_root_stop_discovers_untracked_subagents_and_prunes_deleted_cursors() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].agent_id.as_deref(), Some("a22222222"));
 }
+
+#[test]
+fn antigravity_live_subagent_enriches_agent_type_and_nested_parent_from_summaries_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let surface = dir.path().join("antigravity-cli");
+    let leaf_logs = surface
+        .join("brain")
+        .join("leaf-conv")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&leaf_logs).unwrap();
+
+    // Seed conversation_summaries.db with nested hierarchy: root -> mid -> leaf.
+    let db_path = surface.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            agent_name TEXT
+        );
+        INSERT INTO conversation_summaries VALUES ('root-conv', NULL, '');
+        INSERT INTO conversation_summaries VALUES ('mid-conv', 'root-conv', 'teamwork_orchestrator');
+        INSERT INTO conversation_summaries VALUES ('leaf-conv', 'mid-conv', 'research');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let leaf_tr = leaf_logs.join("transcript.jsonl");
+    std::fs::write(
+        &leaf_tr,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-04-01T12:00:05Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 500,
+                "cache_read_tokens": 1000,
+                "output_tokens": 75
+            })
+        ),
+    )
+    .unwrap();
+
+    let run = |payload: serde_json::Value| {
+        Command::cargo_bin("gently")
+            .unwrap()
+            .args(["hook", "--harness", "antigravity"])
+            .env("GENTLY_STATE_DIR", &state)
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env("GENTLY_CAPTURE_USAGE", "1")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+    };
+
+    // Hook payloads omit agentName and parentConversationId (real Antigravity behavior).
+    run(serde_json::json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "leaf-conv",
+        "rootConversationId": "root-conv",
+        "cwd": "/w",
+        "transcriptPath": leaf_tr.display().to_string()
+    }));
+    run(serde_json::json!({
+        "hookEventName": "Stop",
+        "conversationId": "leaf-conv",
+        "rootConversationId": "root-conv",
+        "cwd": "/w",
+        "transcriptPath": leaf_tr.display().to_string(),
+        "terminationReason": "NO_TOOL_CALL"
+    }));
+
+    let db = state
+        .join("tenants")
+        .join("personal")
+        .join("devices")
+        .join("capture-host")
+        .join("state.db");
+    let store = gently_store::Store::open(&db).unwrap();
+    let all_spans: Vec<serde_json::Value> = store
+        .outbox_take_batch(100)
+        .unwrap()
+        .into_iter()
+        .flat_map(|(_, row)| {
+            let v: serde_json::Value = serde_json::from_str(&row).unwrap();
+            v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let attr = |span: &serde_json::Value, key: &str| -> Option<String> {
+        span["attributes"].as_array()?.iter().find_map(|kv| {
+            (kv["key"].as_str() == Some(key))
+                .then(|| kv["value"]["stringValue"].as_str().map(str::to_owned))
+                .flatten()
+        })
+    };
+
+    let expected_parent = gently_core::SpanId::derive("root-conv", "agent:mid-conv").to_hex();
+    let agent_span = all_spans
+        .iter()
+        .find(|s| s["name"] == "agent:leaf-conv")
+        .expect("agent:leaf-conv span");
+    assert_eq!(
+        agent_span["parentSpanId"].as_str(),
+        Some(expected_parent.as_str()),
+        "nested subagent should parent under agent:mid-conv"
+    );
+    assert_eq!(attr(agent_span, "gently.agent_type").as_deref(), Some("research"));
+
+    let usage_span = all_spans
+        .iter()
+        .find(|s| s["name"] == "model_request")
+        .expect("model_request usage span");
+    assert_eq!(attr(usage_span, "gently.agent_id").as_deref(), Some("leaf-conv"));
+    assert_eq!(attr(usage_span, "gently.agent_type").as_deref(), Some("research"));
+}
+
+#[test]
+fn claude_subagent_stop_catches_up_trailing_main_transcript_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let main_tr = dir.path().join("sess-trail.jsonl");
+    let sub_tr = dir.path().join("agent-sub1.jsonl");
+    std::fs::write(
+        &main_tr,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-trail",
+                "timestamp": "2026-04-01T12:00:01Z",
+                "message": {
+                    "id": "msg_before_stop",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(&sub_tr, "").unwrap();
+
+    let run = |payload: serde_json::Value| {
+        Command::cargo_bin("gently")
+            .unwrap()
+            .args(["hook", "--harness", "claude"])
+            .env("GENTLY_STATE_DIR", &state)
+            .env("GENTLY_TENANT_ID", "personal")
+            .env("GENTLY_DEVICE_ID", "capture-host")
+            .env("GENTLY_CAPTURE_USAGE", "1")
+            .env_remove("GENTLY_TOKEN")
+            .env_remove("GENTLY_COLLECTOR_URL")
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+    };
+
+    run(serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": "sess-trail",
+        "cwd": "/w",
+        "transcript_path": main_tr.display().to_string()
+    }));
+    // Append a trailing main response AFTER Stop, before SubagentStop fires.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&main_tr).unwrap();
+    use std::io::Write;
+    writeln!(
+        f,
+        "{}",
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-trail",
+            "timestamp": "2026-04-01T12:00:03Z",
+            "message": {
+                "id": "msg_after_stop",
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 20, "output_tokens": 15}
+            }
+        })
+    )
+    .unwrap();
+    run(serde_json::json!({
+        "hook_event_name": "SubagentStop",
+        "session_id": "sess-trail",
+        "cwd": "/w",
+        "agent_id": "sub1",
+        "agent_type": "Explore",
+        "transcript_path": main_tr.display().to_string(),
+        "agent_transcript_path": sub_tr.display().to_string()
+    }));
+
+    let spans = usage_spans(&state);
+    let ids: Vec<String> = spans
+        .iter()
+        .filter_map(|s| {
+            s["attributes"].as_array()?.iter().find_map(|kv| {
+                (kv["key"].as_str() == Some("gently.message.id"))
+                    .then(|| kv["value"]["stringValue"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+        })
+        .collect();
+    assert!(ids.contains(&"msg_before_stop".to_string()));
+    assert!(
+        ids.contains(&"msg_after_stop".to_string()),
+        "SubagentStop must catch up trailing main transcript lines: {ids:?}"
+    );
+}
+
+#[test]
+fn codex_stop_catches_up_compaction_usage_from_rollout_incrementally() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let rollout = dir.path().join("rollout-codex-1.jsonl");
+    std::fs::write(
+        &rollout,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-04-01T12:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": "cx-sess", "session_id": "cx-sess", "cwd": "/w", "source": "cli"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-04-01T12:00:01Z",
+                "type": "turn_context",
+                "payload": {"turn_id": "t1", "model": "gpt-6.3-astra", "cwd": "/w"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-04-01T12:00:02Z",
+                "type": "token_usage_record",
+                "payload": {
+                    "response_id": "resp_compact_1",
+                    "session_id": "cx-sess",
+                    "thread_id": "cx-sess",
+                    "turn_id": "t1",
+                    "usage": {
+                        "input_tokens": 5000,
+                        "cached_input_tokens": 4000,
+                        "output_tokens": 200,
+                        "reasoning_output_tokens": 50,
+                        "total_tokens": 5200
+                    }
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-04-01T12:00:03Z",
+                "type": "compacted",
+                "payload": {"compaction_response_id": "resp_compact_1"}
+            }),
+        ),
+    )
+    .unwrap();
+
+    Command::cargo_bin("gently")
+        .unwrap()
+        .args(["hook", "--harness", "codex"])
+        .env("GENTLY_STATE_DIR", &state)
+        .env("GENTLY_TENANT_ID", "personal")
+        .env("GENTLY_DEVICE_ID", "capture-host")
+        .env("GENTLY_CAPTURE_USAGE", "1")
+        .env_remove("GENTLY_TOKEN")
+        .env_remove("GENTLY_COLLECTOR_URL")
+        .write_stdin(
+            serde_json::json!({
+                "hook_event_name": "Stop",
+                "session_id": "cx-sess",
+                "turn_id": "t1",
+                "cwd": "/w",
+                "transcript_path": rollout.display().to_string()
+            })
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    let spans = usage_spans(&state);
+    assert_eq!(spans.len(), 1);
+    let attr = |key: &str| -> Option<String> {
+        spans[0]["attributes"].as_array()?.iter().find_map(|kv| {
+            (kv["key"].as_str() == Some(key))
+                .then(|| kv["value"]["stringValue"].as_str().map(str::to_owned))
+                .flatten()
+        })
+    };
+    assert_eq!(attr("gently.response_id").as_deref(), Some("resp_compact_1"));
+    assert_eq!(attr("gently.request_kind").as_deref(), Some("compaction"));
+    assert_eq!(attr("gently.model").as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(attr("gently.usage.copied").as_deref(), Some("true"));
+    assert_eq!(attr("gently.usage.backfill").as_deref(), Some("original"));
+}

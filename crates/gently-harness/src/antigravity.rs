@@ -257,6 +257,22 @@ fn antigravity_attrs(
     }
     if let Some(id) = agent_id {
         attrs.push(("gently.agent_id".into(), id.into()));
+        if let Some(kind) = str_field(raw, "agentType")
+            .or_else(|| str_field(raw, "agentName"))
+            .filter(|k| {
+                (1..=64).contains(&k.len())
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            })
+        {
+            attrs.push(("gently.agent_type".into(), kind));
+        }
+        let root_id = str_field(raw, "rootConversationId");
+        if let Some(parent_id) = str_field(raw, "parentConversationId").filter(|p| {
+            !p.is_empty() && p != id && root_id.as_deref() != Some(p.as_str())
+        }) {
+            attrs.push(("gently.parent_agent_id".into(), parent_id));
+        }
     }
     if let Some(path) = agent_transcript_path {
         attrs.push(("gently.agent_transcript_path".into(), path.into()));

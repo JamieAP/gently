@@ -857,6 +857,62 @@ fn classify_antigravity(brain: &Path, path: &Path) -> Option<String> {
     }
 }
 
+/// Best-effort single-row PK lookup of `(parent_conversation_id, agent_name)`
+/// for a live Antigravity subagent from `<surface>/conversation_summaries.db`.
+/// Derives `<surface>` by walking up from `<surface>/brain/<conv>/.system_generated/logs/transcript.jsonl`.
+pub(crate) fn lookup_antigravity_summary(
+    transcript_path: &Path,
+    conv_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    if !is_id(conv_id) {
+        return None;
+    }
+    // `<surface>/brain/<conv>/.system_generated/logs/transcript.jsonl` -> 5 parents up = `<surface>`
+    let surface = transcript_path
+        .ancestors()
+        .find(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("brain"))
+        .and_then(Path::parent)?;
+    let db_path = surface.join("conversation_summaries.db");
+    if crate::local_raw::open_regular_owned_file(&db_path).is_err() {
+        return None;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let query_one = |conn: &rusqlite::Connection| -> Option<(Option<String>, Option<String>)> {
+        let _ = conn.busy_timeout(Duration::from_millis(200));
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
+        let (parent_id, agent_name): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT parent_conversation_id, agent_name
+                 FROM conversation_summaries WHERE conversation_id = ?1",
+                [conv_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok()?;
+        let parent_id = parent_id.filter(|id| !id.is_empty() && id != conv_id && is_id(id));
+        let agent_name = agent_name.filter(|kind| {
+            (1..=64).contains(&kind.len())
+                && kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        });
+        Some((parent_id, agent_name))
+    };
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) {
+        if let Some(found) = query_one(&conn) {
+            return Some(found);
+        }
+    }
+    let uri = format!("file:{}?immutable=1", encode_sqlite_uri_path(&db_path));
+    let uri_flags = flags | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(&uri, uri_flags) {
+        if let Some(found) = query_one(&conn) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Best-effort read-only load of parent links, subagent names, and workspace
 /// cwds from `<surface>/conversation_summaries.db`. Missing or unreadable DBs
 /// fall back to standalone conversations with empty `cwd`.

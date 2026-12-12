@@ -17,6 +17,8 @@ use gently_core::Status;
 use gently_harness::{Attrs, RequestIdentity, RequestParent, SpanOp};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 /// What kind of thread a rollout records, from its first `session_meta`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,7 +313,9 @@ fn response(
     let parent = match &kind {
         Some(ThreadKind::Main) => RequestParent::Context,
         Some(ThreadKind::Spawned { role: name } | ThreadKind::Internal { name }) => {
-            attrs.push(("gently.agent_type".into(), name.clone()));
+            if !name.is_empty() {
+                attrs.push(("gently.agent_type".into(), name.clone()));
+            }
             RequestParent::Agent(thread_id.clone())
         }
         None => RequestParent::Agent(thread_id.clone()),
@@ -334,6 +338,130 @@ fn response(
             status: Status::Ok,
             attrs,
         },
+    })
+}
+
+/// One bounded incremental read of a live Codex rollout `.jsonl`.
+pub struct RolloutBatch {
+    pub responses: Vec<Response>,
+    pub next_offset: u64,
+    pub file_id: String,
+}
+
+/// Incrementally read complete lines of a Codex rollout `.jsonl` from `from`
+/// (or 0 if the file rotated/shrank), up to `limits`. Captures compaction and
+/// internal `token_usage_record` calls that do not emit `PostModelRequest` hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn read(
+    path: &Path,
+    from: u64,
+    known_file: Option<&str>,
+    limits: crate::transcript_usage::Limits,
+    session_id: &str,
+    agent_id: Option<&str>,
+    cwd: &str,
+    fallback_model: Option<&str>,
+) -> std::io::Result<RolloutBatch> {
+    let mut file = crate::local_raw::open_regular_owned_file(path).map_err(|err| {
+        let kind = err
+            .downcast_ref::<std::io::Error>()
+            .map_or(std::io::ErrorKind::InvalidInput, std::io::Error::kind);
+        std::io::Error::new(kind, err.to_string())
+    })?;
+    let file_id = crate::transcript_usage::file_id(&mut file)?;
+    let len = file.metadata()?.len();
+    let start = match known_file {
+        Some(known) if known == file_id && from <= len => from,
+        _ => 0,
+    };
+    if start == len {
+        return Ok(RolloutBatch {
+            responses: Vec::new(),
+            next_offset: start,
+            file_id,
+        });
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.take(limits.bytes.min(len - start))
+        .read_to_end(&mut buf)?;
+
+    let mut rollout = Rollout::default();
+    let mut record_count = 0usize;
+    let mut consumed = 0usize;
+    while let Some(end) = buf[consumed..].iter().position(|b| *b == b'\n') {
+        let line = &buf[consumed..consumed + end];
+        let interesting = [
+            &b"\"session_meta\""[..],
+            b"\"turn_context\"",
+            b"\"token_usage_record\"",
+            b"\"compacted\"",
+        ]
+        .iter()
+        .any(|marker| line.windows(marker.len()).any(|w| w == *marker));
+        if interesting {
+            if let Ok(val) = serde_json::from_slice::<Value>(line) {
+                let classified = classify(&val);
+                if matches!(classified, Line::Record(_)) {
+                    if record_count == limits.responses {
+                        break;
+                    }
+                    record_count += 1;
+                }
+                rollout.push(classified);
+            }
+        }
+        consumed += end + 1;
+    }
+    let consumed = match consumed {
+        0 if buf.len() as u64 >= limits.bytes && !buf.contains(&b'\n') => buf.len(),
+        n => n,
+    };
+    // Incremental reads starting past line 0 missed `session_meta`; seed from hook context.
+    if rollout.thread.is_none() && !session_id.is_empty() {
+        rollout.thread = Some(Thread {
+            id: agent_id.unwrap_or(session_id).to_owned(),
+            session_id: session_id.to_owned(),
+            cwd: cwd.to_owned(),
+            kind: match agent_id {
+                None => ThreadKind::Main,
+                Some(_) => ThreadKind::Spawned {
+                    role: String::new(),
+                },
+            },
+        });
+    }
+    let fallback_model = fallback_model
+        .filter(|m| {
+            (1..=128).contains(&m.len())
+                && m.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@".contains(&b))
+        })
+        .map(str::to_owned);
+    let mut responses = rollout.finish();
+    for resp in &mut responses {
+        if resp.cwd.is_empty() {
+            resp.cwd = cwd.to_owned();
+        }
+        if let SpanOp::ModelRequest { attrs, .. } = &mut resp.op {
+            if let Some(model) = &fallback_model {
+                if !attrs.iter().any(|(k, _)| k == "gently.model") {
+                    attrs.push(("gently.model".into(), model.clone()));
+                }
+            }
+            // Mark as rollout-origin so live PostModelRequest hooks (rank 2)
+            // always take precedence while compaction / internal calls still land.
+            attrs.push(("gently.usage.copied".into(), "true".into()));
+            attrs.push((
+                "gently.usage.backfill".into(),
+                if resp.own { "original" } else { "copy" }.into(),
+            ));
+        }
+    }
+    Ok(RolloutBatch {
+        responses,
+        next_offset: start + consumed as u64,
+        file_id,
     })
 }
 
